@@ -24,20 +24,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             artifact: kibo-linux-x86_64
+            arch: x86_64
           - os: windows-2025-vs2026
             artifact: kibo-windows-x86_64
+            arch: x86_64
           - os: windows-11-arm
-            artifact: kibo-windows-11-arm64
+            artifact: kibo-windows-arm64
+            arch: aarch64
           - os: macos-latest
             artifact: kibo-macos-arm64
+            arch: aarch64
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Install Linux system dependencies
+      - name: Install Linux packaging and desktop dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -45,9 +49,11 @@ jobs:
             pkg-config \
             cmake \
             bubblewrap \
+            dpkg-dev \
             rpm \
             desktop-file-utils \
             fonts-liberation \
+            fonts-liberation2 \
             libfontconfig1-dev \
             libfreetype-dev \
             libx11-dev \
@@ -78,60 +84,168 @@ jobs:
             python3 tools/verify_packaging.py
           fi
 
-      - name: Build release binary (Unix)
-        if: runner.os != 'Windows'
-        run: sh build-sandbox.sh
+      - name: Install WiX 3.14 (Windows x64)
+        if: runner.os == 'Windows' && matrix.arch == 'x86_64'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "wix314-binaries.zip"
+          Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath "target/wix314" -Force
+          Remove-Item -Force $zip
 
-      - name: Build release binary (Windows)
+      - name: Setup .NET & WiX v4 CLI (Windows ARM64)
+        if: runner.os == 'Windows' && matrix.arch == 'aarch64'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install WiX v4 tool and UI extension (Windows ARM64)
+        if: runner.os == 'Windows' && matrix.arch == 'aarch64'
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.0.6
+          wix extension add --global WixToolset.UI.wixext/4.0.6
+
+      - name: Prepare Windows Authenticode certificate (if configured)
+        id: win_cert
         if: runner.os == 'Windows'
-        shell: cmd
-        run: build-rust.cmd
+        shell: pwsh
+        env:
+          KIBO_WIN_CERT_B64: ${{ secrets.KIBO_WIN_CERT_B64 }}
+          KIBO_WIN_CERT_PASSWORD: ${{ secrets.KIBO_WIN_CERT_PASSWORD }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:KIBO_WIN_CERT_B64) -and -not [string]::IsNullOrWhiteSpace($env:KIBO_WIN_CERT_PASSWORD)) {
+            $pfx = Join-Path $env:RUNNER_TEMP "kibo-codesign.pfx"
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:KIBO_WIN_CERT_B64))
+            "KIBO_WIN_CERT_PFX=$pfx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Host "No Windows Authenticode secrets configured; producing unsigned artifacts."
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
 
-      - name: Build RPM package (Linux)
-        if: runner.os == 'Linux'
+      - name: Prepare macOS Developer ID certificate & notarization (if configured)
+        id: mac_cert
+        if: runner.os == 'macOS'
         shell: bash
+        env:
+          KIBO_APPLE_CERT_P12_B64: ${{ secrets.KIBO_APPLE_CERT_P12_B64 }}
+          KIBO_APPLE_CERT_PASSWORD: ${{ secrets.KIBO_APPLE_CERT_PASSWORD }}
+          KIBO_SIGNING_IDENTITY: ${{ secrets.KIBO_SIGNING_IDENTITY }}
+          KIBO_INSTALLER_IDENTITY: ${{ secrets.KIBO_INSTALLER_IDENTITY }}
+          KIBO_APPLE_ID: ${{ secrets.KIBO_APPLE_ID }}
+          KIBO_APPLE_TEAM_ID: ${{ secrets.KIBO_APPLE_TEAM_ID }}
+          KIBO_APPLE_APP_PASSWORD: ${{ secrets.KIBO_APPLE_APP_PASSWORD }}
         run: |
           set -euo pipefail
-          VERSION="$(python3 -c 'import json, subprocess; m = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"])); print([p["version"] for p in m["packages"] if p["name"] == "kibo"][0])')"
-          ARCH="$(uname -m)"
-          WORK="$(mktemp -d -t kibo-rpm-XXXXXX)"
-          trap 'rm -rf "$WORK"' EXIT
-          PAYLOAD="$WORK/payload"
-          install -Dm755 dist/kibo "$PAYLOAD/opt/kibo/kibo"
-          mkdir -p "$PAYLOAD/usr/local/bin"
-          ln -s /opt/kibo/kibo "$PAYLOAD/usr/local/bin/kibo"
-          install -Dm644 LICENSE "$PAYLOAD/usr/share/licenses/kibo/LICENSE"
-          install -Dm644 tools/packaging/kibo.desktop "$PAYLOAD/usr/share/applications/kibo.desktop"
-          desktop-file-validate "$PAYLOAD/usr/share/applications/kibo.desktop"
-          install -Dm644 assets/kibo_256.png "$PAYLOAD/usr/share/icons/hicolor/256x256/apps/kibo.png"
-          rpmbuild -bb \
-            --define "_topdir $WORK" \
-            --define "_sourcedir $PAYLOAD" \
-            --define "app_version $VERSION" \
-            --define "debug_package %{nil}" \
-            tools/packaging/kibo.spec
-          RPM="$(find "$WORK/RPMS/$ARCH" -name 'kibo-*.rpm' | head -n 1)"
-          test -n "$RPM"
-          rpm -K --nosignature "$RPM"
-          cp "$RPM" dist/
-          (cd dist && sha256sum "$(basename "$RPM")" > "$(basename "$RPM").sha256")
-
-      - name: Generate SHA-256 checksum
-        shell: bash
-        run: |
-          cd dist
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            shasum -a 256 kibo > "${{ matrix.artifact }}.sha256"
-          elif [ "${{ runner.os }}" = "Windows" ]; then
-            sha256sum kibo.exe > "${{ matrix.artifact }}.sha256"
+          if [ -n "$KIBO_APPLE_CERT_P12_B64" ] && [ -n "$KIBO_APPLE_CERT_PASSWORD" ] && [ -n "$KIBO_SIGNING_IDENTITY" ] && [ -n "$KIBO_INSTALLER_IDENTITY" ]; then
+            KEYCHAIN="$RUNNER_TEMP/kibo-signing.keychain-db"
+            KEYCHAIN_PW="$(openssl rand -hex 24)"
+            P12="$RUNNER_TEMP/kibo-developer-id.p12"
+            echo "$KIBO_APPLE_CERT_P12_B64" | base64 --decode > "$P12"
+            security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+            security import "$P12" -P "$KIBO_APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+            security list-keychain -d user -s "$KEYCHAIN"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PW" "$KEYCHAIN"
+            rm -f "$P12"
+            echo "KIBO_SIGNING_IDENTITY=$KIBO_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+            echo "KIBO_INSTALLER_IDENTITY=$KIBO_INSTALLER_IDENTITY" >> "$GITHUB_ENV"
+            if [ -n "$KIBO_APPLE_ID" ] && [ -n "$KIBO_APPLE_TEAM_ID" ] && [ -n "$KIBO_APPLE_APP_PASSWORD" ]; then
+              xcrun notarytool store-credentials "kibo-notary" \
+                --apple-id "$KIBO_APPLE_ID" \
+                --team-id "$KIBO_APPLE_TEAM_ID" \
+                --password "$KIBO_APPLE_APP_PASSWORD" \
+                --keychain "$KEYCHAIN"
+              echo "KIBO_APPLE_NOTARY_PROFILE=kibo-notary" >> "$GITHUB_ENV"
+            fi
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
-            sha256sum kibo > "${{ matrix.artifact }}.sha256"
+            echo "No macOS Developer ID secrets configured; producing ad-hoc signed local package."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Upload release artifact
+      - name: Build portable binary and native installers
+        shell: bash
+        env:
+          CI: "true"
+          DEBEMAIL: ${{ vars.DEBEMAIL || 'maintainers@integrione.example' }}
+          KIBO_TARGET_ARCH: ${{ matrix.arch }}
+          WIX_BIN: target/wix314
+          KIBO_WIN_CERT_PASSWORD: ${{ secrets.KIBO_WIN_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            python tools/package.py
+          else
+            python3 tools/package.py
+          fi
+          rm -rf release-out
+          mkdir -p release-out
+          find dist -maxdepth 1 -type f \( \
+            -name 'kibo-*.exe' -o \
+            -name 'kibo-*.msi' -o \
+            -name 'kibo_*.deb' -o \
+            -name 'kibo-*.rpm' -o \
+            -name 'kibo-*.pkg' -o \
+            -name 'kibo-*-linux-*' -o \
+            -name 'kibo-*-macos-*' -o \
+            -name '*.sha256' \
+          \) -exec cp {} release-out/ \;
+          ls -lh release-out/
+
+      - name: Remove temporary signing certificate (Windows)
+        if: always() && runner.os == 'Windows' && steps.win_cert.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "kibo-codesign.pfx"
+          if (Test-Path $pfx) { Remove-Item -Force $pfx }
+
+      - name: Remove temporary signing keychain (macOS)
+        if: always() && runner.os == 'macOS' && steps.mac_cert.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/kibo-signing.keychain-db"
+          if [ -f "$KEYCHAIN" ]; then
+            security delete-keychain "$KEYCHAIN" || true
+          fi
+
+      - name: Upload build artifact
         uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.artifact }}
-          path: dist/
+          path: release-out/
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt *.sha256
+          sha256sum * | sort -k 2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release and attach assets
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/*
