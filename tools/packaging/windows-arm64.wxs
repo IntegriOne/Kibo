@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Kibo"
+           Language="1033"
+           Manufacturer="Kibo"
+           Version="$(var.Version)"
+           UpgradeCode="E2B8D4F1-6C93-4A57-91E2-4F7C0A8B3D21"
+           ProductCode="$(var.Product)"
+           Scope="perUser"
+           InstallerVersion="500"
+           Compressed="yes">
+    <Launch Condition="NOT ALLUSERS" Message="Kibo installs for the current user only." />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Kibo is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="App.ico" SourceFile="assets\kibo.ico" />
+    <Property Id="ARPPRODUCTICON" Value="App.ico" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <ui:WixUI Id="WixUI_Minimal" />
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLDIR" Name="Kibo">
+          <Component Id="Desktop" Guid="7D9C2E41-3F85-4B16-A923-5E1C8B4F2A07" Bitness="always64">
+            <RegistryValue Root="HKCU" Key="Software\Kibo\Desktop" Name="InstallDir"
+                           Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+            <File Id="DesktopFile" Source="dist\kibo.exe" />
+            <Shortcut Id="Kibo" Directory="ProgramMenuFolder" Name="Kibo"
+                      Target="[#DesktopFile]" WorkingDirectory="INSTALLDIR" Icon="App.ico" />
+            <ProgId Id="Kibo.Project" Description="Kibo Project" Icon="DesktopFile">
+              <Extension Id="osrust" ContentType="application/x-kibo-project">
+                <Verb Id="open" Command="Open in Kibo" TargetFile="DesktopFile" Argument="&quot;%1&quot;" />
+              </Extension>
+            </ProgId>
+            <RemoveFolder Id="RemoveEmptyInstallDir" On="uninstall" />
+          </Component>
+          <Component Id="License" Guid="B4A6F1C8-92D3-47E5-8C41-0F6D2E9B7A54" Bitness="always64">
+            <RegistryValue Root="HKCU" Key="Software\Kibo\Desktop" Name="License"
+                           Type="string" Value="[#LicenseFile]" KeyPath="yes" />
+            <File Id="LicenseFile" Source="LICENSE" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Complete" Title="Kibo" Level="1">
+      <ComponentRef Id="Desktop" />
+      <ComponentRef Id="License" />
+    </Feature>
+  </Package>
+</Wix>
