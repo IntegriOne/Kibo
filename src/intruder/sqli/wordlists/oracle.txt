@@ -1,0 +1,14 @@
+# Tab-separated lines: title, error (label, regular expression) and probe
+# (technique, context, pair, role, delay, priority, note, payload).
+# Priority 1 is the most likely to show something, 9 the least; lists run from 1 up.
+# Detection only: no second statement, no data read, delays of 3 seconds.
+title	Oracle
+error	Oracle error code	ORA-[0-9]{5}
+error	Oracle unclosed quote	quoted string not properly terminated
+error	Oracle syntax error	SQL command not properly ended
+error	Oracle driver error	Oracle error|oracle\.jdbc|Oracle.{0,20}Driver
+probe	ERROR	number				2	a text value where a number is needed makes Oracle complain	 AND TO_NUMBER('x')=1
+probe	BOOLEAN	single	or-concat	TRUE		3	string joining with two bars is true	' AND 'ab'='a'||'b
+probe	BOOLEAN	single	or-concat	FALSE		3	string joining with two bars is false	' AND 'ab'='a'||'c
+probe	TIME	single			3	5	waits 3 seconds if the string is run as SQL	' AND 1=DBMS_PIPE.RECEIVE_MESSAGE('a',3) AND '1'='1
+probe	TIME	number			3	5	waits 3 seconds if the number is run as SQL	 AND 1=DBMS_PIPE.RECEIVE_MESSAGE('a',3)

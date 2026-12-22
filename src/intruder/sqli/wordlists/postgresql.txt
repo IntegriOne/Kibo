@@ -1,0 +1,15 @@
+# Tab-separated lines: title, error (label, regular expression) and probe
+# (technique, context, pair, role, delay, priority, note, payload).
+# Priority 1 is the most likely to show something, 9 the least; lists run from 1 up.
+# Detection only: no second statement, no data read, delays of 3 seconds.
+title	PostgreSQL
+error	PostgreSQL error	PostgreSQL.{0,20}ERROR|PSQLException
+error	PostgreSQL unterminated string	unterminated quoted string at or near
+error	PostgreSQL syntax error	syntax error at or near
+error	PostgreSQL type error	invalid input syntax for (type )?(integer|numeric)
+error	PostgreSQL function error	pg_query\(\)|pg_exec\(\)
+probe	ERROR	number				2	a text value where a number is needed makes PostgreSQL complain	 AND CAST('x' AS INTEGER)=1
+probe	BOOLEAN	single	pg-concat	TRUE		3	string joining with two bars is true	' AND 'ab'='a'||'b
+probe	BOOLEAN	single	pg-concat	FALSE		3	string joining with two bars is false	' AND 'ab'='a'||'c
+probe	TIME	single			3	5	waits 3 seconds if the string is run as SQL	' AND 1=(SELECT 1 FROM PG_SLEEP(3)) AND '1'='1
+probe	TIME	number			3	5	waits 3 seconds if the number is run as SQL	 AND 1=(SELECT 1 FROM PG_SLEEP(3))

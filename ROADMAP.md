@@ -1,0 +1,63 @@
+# Kibo Roadmap
+
+This roadmap tracks what is **actually implemented in the repository today** alongside planned next steps. All completed items reflect verified code in `src/`, `tests/`, and `tools/`.
+
+---
+
+## Completed Milestones
+
+### 1. Proxy Listener & Core Security Workbench ✅
+- [x] Pure-Rust `iced 0.14` desktop workbench covering core security tabs (`Dashboard`, `Target`, `Proxy`, `Intruder`, `Repeater`, `Collaborator`, `Sequencer`, `Decoder`, `Comparer`, `Logger`, `Organizer`, `Mcp`, `Discover`, `Chat`).
+- [x] Local HTTP/1.1, HTTP/2, and WebSocket MITM listener (`src/proxy/local_listener/`) with local CA generation (`rcgen`), custom cert loading, SPKI fingerprinting, upstream proxy chaining, and live WebSocket socket tracking.
+- [x] Intercept queue, match/replace rules, response modifiers, project scope rules, HAR import/export, and archive queue.
+- [x] Repeater with HTTP/1.1, HTTP/2, and WebSocket tabs (1-based UI numbering) and synchronized group send (`SinglePacketH2` / `LastByteRelease` / `SendMode::Parallel`).
+- [x] OS-sandboxed Intruder (`kibo --type=intruder-worker`) supporting Sniper, Battering Ram, Pitchfork, Cluster Bomb, payload generators/processors, SQLi wordlists, grep match/extract, and baseline `#0` deltas.
+- [x] Passive & active scan engine (`src/engine/`, `src/scanner/`), Decoder (`codec`), Comparer, Sequencer, Organizer, Discover/Spider, and reporting (HTML/JSON/XML/HAR).
+- [x] Offline Collaborator log reviewer (`src/collaborator/`).
+
+### 2. Native AI Agents, Orchestrator & Memory ✅
+- [x] 7 provider integrations (`OpenAI`, `Anthropic`, `GLM / Z.ai`, `DeepSeek`, `Custom API`, `Codex` CLI, `Claude` CLI) with persistent per-provider/per-endpoint config (`provider_store.rs`).
+- [x] Encrypted API key vault (`ChaCha20-Poly1305` under owner-only `vault.key` via `Zeroizing<String>`).
+- [x] **27 live internal tools** (`src/agents/tools.rs`): 7 memory, 4 proxy, 5 repeater, 2 group/single-packet, and 9 intruder tools (`SUBAGENT_READONLY_SPECS` = 13).
+- [x] Orchestrator & dynamic model routing (`src/agents/orchestrator.rs`): `Orchestrator`/`Easy`/`Medium`/`Complex` roles, adaptive reasoning per model, pricing metadata, `OrchestratorPhase` (`Full`, `ReconPassive`, `ReconWithFetch`, `Testing`, `DiscoveryExpansion`), `ReconStage` 1–6, `ReconProgress`, `TestingProgress`, and `DeadEndReason`.
+- [x] Hardened `PhaseLoopGuard`: dry-run-safe `fetch_web_assets`, scoped `seen_calls` invalidation, `sync_index` non-reset, `stagnant_fetch_rounds` detection, `#fragment`-normalized bootloader URL tracking, and `record_test` settlement enforcement.
+- [x] Global LZ4-compressed per-target memory (`.kmem.lz4`) with knowledge graph, test-coverage matrix, provenance, and secret rejection.
+- [x] Project-scoped Web Memory (`web_memory.rs`), SQLite FTS5/BM25 metadata index (`web_index.rs`) with freshness digests and strict error propagation, and static JavaScript AST call graph (`js_call_graph.rs`: `js_symbols`, `callers`, `callees`, `js_trace`).
+- [x] Click-to-resume SQLite session store (`sessions.db`) with secret redaction, `legacy_key` + `deleted_legacy` tombstone migration from `chats.json`, `/clear` boundary persistence, and `Ask First` consent reset on resume.
+- [x] Dedicated English **`Examples`** sub-tab in Chat with live Target URL substitution, `Copy`, and `Use in chat` (review before send).
+- [x] Untrusted output framing (`wrap_untrusted_http_output`) across active HTTP/WS/JS/Repeater/Intruder object-returning tools.
+
+### 3. Built-in MCP Server ✅
+- [x] **34 MCP tools** exposed via loopback Streamable HTTP (`http://127.0.0.1:<port>/mcp`) with 43-char Base64URL bearer auth (`src/mcp/mcp_server.rs`, `src/iced_ui/tools/mcp.rs`).
+- [x] `DesktopMcpBridge` enforcing `Project::scope`, optional wildcard `auto_approve_targets`, and explicit `allow_active_http` (default `false`).
+- [x] Headless stdio mode (`kibo --mcp-stdio <project.osrust> [--allow-http]`) and `mcp_stdio` loopback relay bridge.
+- [x] Bounded search filter (`mcp_search.rs`) for history and Organizer queries.
+
+---
+
+## Planned / Next Milestones
+
+### 4. Extensions (On hold)
+
+Implementation is paused.
+
+### 5. Packaging & Public GitHub Releases (High Priority)
+- [ ] Extend `.github/workflows/release.yml` to build and attach **Windows `.msi` (WiX 3.14)**, **Windows portable `.exe` (x64 & ARM64)**, **Linux `.deb`**, **Linux `.rpm`**, **Linux portable binary**, and **macOS binary / `.pkg`** directly to **GitHub Releases** on `v*` tags (with unified `SHA256SUMS.txt`).
+- [ ] Pin Linux release builds to an LTS base (`ubuntu-22.04` / `24.04`) for broader `glibc` compatibility.
+- [ ] Add code signing (Windows Authenticode) and Apple Developer ID signing + notarization when certificates are configured.
+- [ ] Add Windows ARM64 `.msi` target once WiX ARM64 packaging is validated.
+
+### 6. MCP Server Evolution
+- [ ] Optionally expose Kibo's **Target Memory (`.kmem.lz4`)**, **Web Memory**, **JS AST call graph** (`js_symbols`/`callers`/`callees`/`js_trace`), **Intruder**, and **single-packet group** tools over MCP (guarded by the same `Scope` and `allow_active_http` policy).
+- [ ] Expand MCP integration tests across live UI desktop sync and headless `--mcp-stdio` clients.
+- [ ] Evaluate an optional MCP client/upstream connector (for importing external read-only MCP tools with explicit per-tool approval).
+
+### 7. Orchestrator & Test Coverage Hardening
+- [ ] Re-wire or retire the 16 `#[ignore]` legacy tests in `src/iced_ui/chat/tests.rs` tied to pre-reset tool names.
+- [ ] Add optional UI/catalog pricing editors and per-model reasoning capability tables in the Orchestrator page.
+- [ ] Add an optional startup chat-list load trigger so saved sessions are visible immediately before switching to the `Chat` tab.
+- [ ] Keep `cargo fmt --check` green across the entire repository in CI.
+
+### 8. Advanced Tooling & External Integrations
+- [ ] Evaluate optional typed external recon wrappers (strict binary allowlist, no free-form shell) for active DNS/subdomain enumeration and mass HTTP probing.
+- [ ] Evaluate an optional self-hosted OAST/Collaborator callback listener alongside the existing offline reviewer.

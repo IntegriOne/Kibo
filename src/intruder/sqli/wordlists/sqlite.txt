@@ -1,0 +1,13 @@
+# Tab-separated lines: title, error (label, regular expression) and probe
+# (technique, context, pair, role, delay, priority, note, payload).
+# Priority 1 is the most likely to show something, 9 the least; lists run from 1 up.
+# Detection only: no second statement, no data read, delays of 3 seconds.
+title	SQLite
+error	SQLite driver error	SQLite/JDBCDriver|SQLite\.Exception|System\.Data\.SQLite\.SQLiteException
+error	SQLite syntax error	near ".{0,40}": syntax error
+error	SQLite token error	unrecognized token
+error	SQLite error code	SQLITE_ERROR|sqlite3\.OperationalError
+# No time probes: SQLite has no delay function.
+probe	ERROR	number				3	an overflow makes SQLite complain	 AND ABS(-9223372036854775808)=1
+probe	BOOLEAN	single	sq-concat	TRUE		3	string joining with two bars is true	' AND 'ab'='a'||'b
+probe	BOOLEAN	single	sq-concat	FALSE		3	string joining with two bars is false	' AND 'ab'='a'||'c

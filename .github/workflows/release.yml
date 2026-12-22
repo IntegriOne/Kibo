@@ -1,0 +1,137 @@
+name: Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: kibo-linux-x86_64
+          - os: windows-2025-vs2026
+            artifact: kibo-windows-x86_64
+          - os: windows-11-arm
+            artifact: kibo-windows-11-arm64
+          - os: macos-latest
+            artifact: kibo-macos-arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            cmake \
+            bubblewrap \
+            rpm \
+            desktop-file-utils \
+            fonts-liberation \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libgtk-3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+
+      - name: Verify packaging manifests
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            python tools/verify_packaging.py
+          else
+            python3 tools/verify_packaging.py
+          fi
+
+      - name: Build release binary (Unix)
+        if: runner.os != 'Windows'
+        run: sh build-sandbox.sh
+
+      - name: Build release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: build-rust.cmd
+
+      - name: Build RPM package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import json, subprocess; m = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"])); print([p["version"] for p in m["packages"] if p["name"] == "kibo"][0])')"
+          ARCH="$(uname -m)"
+          WORK="$(mktemp -d -t kibo-rpm-XXXXXX)"
+          trap 'rm -rf "$WORK"' EXIT
+          PAYLOAD="$WORK/payload"
+          install -Dm755 dist/kibo "$PAYLOAD/opt/kibo/kibo"
+          mkdir -p "$PAYLOAD/usr/local/bin"
+          ln -s /opt/kibo/kibo "$PAYLOAD/usr/local/bin/kibo"
+          install -Dm644 LICENSE "$PAYLOAD/usr/share/licenses/kibo/LICENSE"
+          install -Dm644 tools/packaging/kibo.desktop "$PAYLOAD/usr/share/applications/kibo.desktop"
+          desktop-file-validate "$PAYLOAD/usr/share/applications/kibo.desktop"
+          install -Dm644 assets/kibo_256.png "$PAYLOAD/usr/share/icons/hicolor/256x256/apps/kibo.png"
+          rpmbuild -bb \
+            --define "_topdir $WORK" \
+            --define "_sourcedir $PAYLOAD" \
+            --define "app_version $VERSION" \
+            --define "debug_package %{nil}" \
+            tools/packaging/kibo.spec
+          RPM="$(find "$WORK/RPMS/$ARCH" -name 'kibo-*.rpm' | head -n 1)"
+          test -n "$RPM"
+          rpm -K --nosignature "$RPM"
+          cp "$RPM" dist/
+          (cd dist && sha256sum "$(basename "$RPM")" > "$(basename "$RPM").sha256")
+
+      - name: Generate SHA-256 checksum
+        shell: bash
+        run: |
+          cd dist
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            shasum -a 256 kibo > "${{ matrix.artifact }}.sha256"
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            sha256sum kibo.exe > "${{ matrix.artifact }}.sha256"
+          else
+            sha256sum kibo > "${{ matrix.artifact }}.sha256"
+          fi
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

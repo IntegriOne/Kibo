@@ -1,0 +1,213 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "ci/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (Ubuntu Latest / 26.04)
+            os: ubuntu-latest
+          - name: Windows (x64 VS 2026)
+            os: windows-2025-vs2026
+          - name: Windows 11 (ARM64 VS 2026)
+            os: windows-11-arm
+          - name: macOS (Latest)
+            os: macos-latest
+          - name: macOS (Xcode 27)
+            os: xcode-27
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            cmake \
+            bubblewrap \
+            fonts-liberation \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libgtk-3-dev \
+            xvfb
+          if ! bwrap --ro-bind / / /bin/true >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+
+      - name: Verify packaging manifests
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            python tools/verify_packaging.py
+          else
+            python3 tools/verify_packaging.py
+          fi
+        shell: bash
+
+      - name: Check all targets
+        run: cargo check --locked --all-targets
+
+      - name: Build kibo worker binary
+        run: cargo build --locked -p kibo --bin kibo
+
+      - name: Run library unit tests
+        run: cargo test --locked -p kibo --lib -- --test-threads=1
+
+      - name: Run UI binary tests (Linux headless Xvfb)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test --locked -p kibo --bin kibo -- --test-threads=1
+
+      - name: Run UI binary tests (Windows & macOS)
+        if: runner.os != 'Linux'
+        run: cargo test --locked -p kibo --bin kibo -- --test-threads=1
+
+      - name: Run integration tests
+        run: cargo test --locked --tests -- --test-threads=1
+
+  fedora-rpm:
+    name: Linux (Fedora Latest + RPM)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+      options: --privileged
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Fedora build, test, and RPM dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            ca-certificates \
+            curl \
+            git \
+            tar \
+            gzip \
+            gcc \
+            gcc-c++ \
+            make \
+            pkgconf-pkg-config \
+            cmake \
+            python3 \
+            rpm \
+            rpm-build \
+            desktop-file-utils \
+            bubblewrap \
+            liberation-sans-fonts \
+            liberation-mono-fonts \
+            fontconfig-devel \
+            freetype-devel \
+            libX11-devel \
+            libxcb-devel \
+            libXcursor-devel \
+            libXi-devel \
+            libXrandr-devel \
+            libxkbcommon-devel \
+            libxkbcommon-x11-devel \
+            wayland-devel \
+            gtk3-devel \
+            xorg-x11-server-Xvfb
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: fedora-latest
+
+      - name: Verify packaging manifests
+        run: python3 tools/verify_packaging.py
+
+      - name: Build kibo worker binary
+        run: cargo build --locked -p kibo --bin kibo
+
+      - name: Build, validate, and install RPM package
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import json, subprocess; m = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"])); print([p["version"] for p in m["packages"] if p["name"] == "kibo"][0])')"
+          ARCH="$(uname -m)"
+          WORK="$(mktemp -d -t kibo-rpm-XXXXXX)"
+          trap 'rm -rf "$WORK"' EXIT
+          PAYLOAD="$WORK/payload"
+          install -Dm755 target/debug/kibo "$PAYLOAD/opt/kibo/kibo"
+          mkdir -p "$PAYLOAD/usr/local/bin"
+          ln -s /opt/kibo/kibo "$PAYLOAD/usr/local/bin/kibo"
+          install -Dm644 LICENSE "$PAYLOAD/usr/share/licenses/kibo/LICENSE"
+          install -Dm644 tools/packaging/kibo.desktop "$PAYLOAD/usr/share/applications/kibo.desktop"
+          desktop-file-validate "$PAYLOAD/usr/share/applications/kibo.desktop"
+          install -Dm644 assets/kibo_256.png "$PAYLOAD/usr/share/icons/hicolor/256x256/apps/kibo.png"
+          rpmbuild -bb \
+            --define "_topdir $WORK" \
+            --define "_sourcedir $PAYLOAD" \
+            --define "app_version $VERSION" \
+            --define "debug_package %{nil}" \
+            tools/packaging/kibo.spec
+          RPM="$(find "$WORK/RPMS/$ARCH" -name 'kibo-*.rpm' | head -n 1)"
+          test -n "$RPM"
+          rpm -K --nosignature "$RPM"
+          rpm -qpl "$RPM"
+          rpm -qpR "$RPM"
+          dnf install -y --nogpgcheck --setopt=install_weak_deps=False "$RPM"
+          test -L /usr/local/bin/kibo
+          test -x /usr/local/bin/kibo
+          rpm -V kibo
+          dnf remove -y kibo
+
+      - name: Run library unit tests
+        run: cargo test --locked -p kibo --lib -- --test-threads=1
+
+      - name: Run UI binary tests (Fedora headless Xvfb)
+        run: xvfb-run -a cargo test --locked -p kibo --bin kibo -- --test-threads=1
+
+      - name: Run integration tests
+        run: |
+          if ! bwrap --ro-bind / / /bin/true >/dev/null 2>&1; then
+            echo "::warning::bubblewrap unavailable inside Fedora container; skipping sandbox check note"
+          fi
+          cargo test --locked --tests -- --test-threads=1

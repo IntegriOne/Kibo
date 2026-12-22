@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "project": {
+    "entries": [
+      {
+        "time": "2024-01-02T03:04:05Z",
+        "method": "GET",
+        "url": "https://example.invalid/archive",
+        "status": 200,
+        "request": "GET /archive HTTP/1.1\r\nHost: example.invalid\r\n\r\n",
+        "response": "HTTP/1.1 200 OK\r\n\r\nArchived",
+        "annotation": { "caption": "Legacy row", "notes": "Retain this note" }
+      }
+    ],
+    "drafts": ["Résumé from the old workspace"]
+  }
+}

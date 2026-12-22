@@ -1,0 +1,16 @@
+# Tab-separated lines: title, error (label, regular expression) and probe
+# (technique, context, pair, role, delay, priority, note, payload).
+# Priority 1 is the most likely to show something, 9 the least; lists run from 1 up.
+# Detection only: no second statement, no data read, delays of 3 seconds.
+title	MySQL and MariaDB
+error	MySQL syntax error	You have an error in your SQL syntax
+error	MySQL or MariaDB version text	check the manual that corresponds to your (MySQL|MariaDB) server version
+error	MySQL function warning	Warning.{0,40}mysqli?_
+error	MySQL driver error	com\.mysql\.jdbc|MySqlException|MySQLSyntaxErrorException
+probe	BOOLEAN	single	my-hash-single	TRUE		3	a true condition, the rest ended with a hash comment	' AND 1=1#
+probe	BOOLEAN	single	my-hash-single	FALSE		3	a false condition, the rest ended with a hash comment	' AND 1=2#
+probe	BOOLEAN	number	my-hash-num	TRUE		3	a true condition on a number, hash comment	 AND 1=1#
+probe	BOOLEAN	number	my-hash-num	FALSE		3	a false condition on a number, hash comment	 AND 1=2#
+probe	TIME	single			3	5	waits 3 seconds if the string is run as SQL	' AND SLEEP(3) AND '1'='1
+probe	TIME	number			3	5	waits 3 seconds if the number is run as SQL	 AND SLEEP(3)
+probe	TIME	double			3	6	waits 3 seconds if the string is run as SQL	" AND SLEEP(3) AND "1"="1

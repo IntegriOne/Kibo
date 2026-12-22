@@ -1,0 +1,2046 @@
+use super::super::{View, widgets::*};
+use super::*;
+use Action as A;
+use journal::Event as J;
+fn book(e: J) -> M {
+    msg(A::Journal(e))
+}
+use iced::{
+    Border, Center, Color, Fill, Theme,
+    widget::{
+        canvas, checkbox, column, container, markdown, pick_list, pin, row, scrollable, space,
+        stack, text_input,
+    },
+};
+use kibo::agents::context::SCOPES;
+
+pub(super) const MUTED: Color = Color::from_rgb8(107, 107, 107);
+const READING_WIDTH: f32 = 760.;
+
+impl std::fmt::Display for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Page::Chat => "Chat",
+            Page::Provider => "Provider",
+            Page::Settings => "Settings",
+            Page::Context => "Tools",
+            Page::History => "Sessions",
+            Page::Help => "Help",
+            Page::Permissions => "Tool permissions",
+            Page::WorkflowHelp => "Workflow help",
+            Page::Goals => "Workflow",
+            Page::Orchestrator => "Orchestrator",
+            Page::Examples => "Examples",
+            Page::Usage => "Usage",
+            Page::Library => "Memory & skills",
+            Page::Notes => "Notes",
+        })
+    }
+}
+
+pub(super) fn panel<'a>(body: impl Into<View<'a>>) -> iced::widget::Container<'a, M> {
+    container(body)
+        .padding(12)
+        .width(Fill)
+        .style(|theme| container::Style {
+            background: Some(surface(theme, BG).into()),
+            border: Border::default()
+                .rounded(9)
+                .width(1)
+                .color(surface(theme, LINE)),
+            ..Default::default()
+        })
+}
+
+// The tab and dock share destinations. Detail pages belong to their parent
+// section so selecting Notes never skips the library's scope picker.
+impl Page {
+    fn section(self) -> Self {
+        match self {
+            Self::Notes => Self::Library,
+            Self::Permissions => Self::Help,
+            Self::WorkflowHelp => Self::Goals,
+            page => page,
+        }
+    }
+}
+
+pub(super) fn navigation_pages(compact: bool, sidebar: bool) -> (Vec<Page>, Vec<Page>) {
+    use Page::*;
+    [
+        Chat,
+        History,
+        Goals,
+        Orchestrator,
+        Context,
+        Settings,
+        Provider,
+        Library,
+        Examples,
+        Usage,
+        Help,
+    ]
+    .into_iter()
+    .filter(|&page| page != History || !sidebar)
+    .partition(|page| match page {
+        Chat | History | Provider => true,
+        Goals | Context | Settings => !compact,
+        _ => false,
+    })
+}
+
+fn navigation(current: Page, compact: bool, sidebar: bool, plain: bool) -> View<'static> {
+    let section = current.section();
+    let (primary, more) = navigation_pages(compact, sidebar);
+    let mut tabs = row![].spacing(3).align_y(Center);
+    for page in primary {
+        let active = section == page;
+        let name = if plain && page == Page::Goals {
+            "Goals".to_owned()
+        } else {
+            page.to_string()
+        };
+        let caption = if active {
+            bold(name).tone(ACCENT)
+        } else {
+            label(name)
+        };
+        tabs = tabs.push(
+            control(
+                caption.size(13),
+                msg(A::Page(page)),
+                if active { SELECTED } else { CLEAR },
+            )
+            .padding([7, if compact { 6 } else { 9 }]),
+        );
+    }
+    let selected = more.contains(&section).then_some(section);
+    if compact {
+        tabs = tabs.push(space().width(Fill));
+    }
+    tabs.push(
+        pick_list(more, selected, |page| msg(A::Page(page)))
+            .placeholder("More")
+            .text_size(13)
+            .padding([6, 8])
+            .style(move |theme: &Theme, status| {
+                let mut style = pick_list::default(theme, status);
+                style.background =
+                    surface(theme, if selected.is_some() { SELECTED } else { BG }).into();
+                style.placeholder_color = theme.palette().text;
+                style.border = Border::default()
+                    .rounded(6)
+                    .width(1)
+                    .color(surface(theme, LINE));
+                style
+            }),
+    )
+    .into()
+}
+
+struct TypingDots(iced::time::Instant);
+
+impl canvas::Program<M> for TypingDots {
+    type State = ();
+
+    fn update(
+        &self,
+        _: &mut (),
+        event: &canvas::Event,
+        _: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Option<canvas::Action<M>> {
+        // Only the mounted indicator requests frames. No chat-wide timer.
+        if let iced::Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            return Some(canvas::Action::request_redraw_at(
+                *now + iced::time::Duration::from_millis(50),
+            ));
+        }
+        None
+    }
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        theme: &Theme,
+        bounds: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let t = self.0.elapsed().as_secs_f32();
+        for i in 0..3 {
+            let phase = (t - i as f32 * 0.14) * std::f32::consts::TAU / 1.2;
+            let lift = phase.sin().max(0.0).powi(2);
+            let center = iced::Point::new(5.0 + 10.0 * i as f32, 12.0 - 4.0 * lift);
+            frame.fill(
+                &canvas::Path::circle(center, 2.8),
+                theme.palette().text.scale_alpha(0.35 + lift * 0.55),
+            );
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+pub(super) fn chat_markdown(theme: &Theme) -> markdown::Settings {
+    let style = markdown::Style {
+        font: FACE,
+        inline_code_color: theme.palette().text,
+        inline_code_padding: [1, 3].into(),
+        inline_code_highlight: markdown::Highlight {
+            background: surface(theme, HEAD).into(),
+            border: Border::default()
+                .color(surface(theme, LINE))
+                .width(1)
+                .rounded(4),
+        },
+        link_color: theme.extended_palette().primary.strong.color,
+        ..theme.into()
+    };
+    markdown::Settings {
+        code_size: 14.into(),
+        h1_size: 22.into(),
+        h2_size: 20.into(),
+        h3_size: 18.into(),
+        h4_size: 16.into(),
+        spacing: 8.into(),
+        ..markdown::Settings::with_text_size(15, style)
+    }
+}
+
+struct ChatMarkdown;
+
+impl<'a> markdown::Viewer<'a, M> for ChatMarkdown {
+    fn on_link_click(url: markdown::Uri) -> M {
+        M::Copy(url)
+    }
+
+    fn paragraph(&self, settings: markdown::Settings, text: &markdown::Text) -> View<'a> {
+        iced::widget::rich_text(text.spans(settings.style))
+            .size(settings.text_size)
+            .line_height(1.5)
+            .on_link_click(Self::on_link_click)
+            .into()
+    }
+
+    fn code_block(
+        &self,
+        settings: markdown::Settings,
+        language: Option<&'a str>,
+        code: &'a str,
+        lines: &'a [markdown::Text],
+    ) -> View<'a> {
+        let header = row![
+            bold(language.unwrap_or("Code")).size(12).width(Fill),
+            quiet("Copy code", M::Copy(code.to_owned())),
+        ]
+        .align_y(Center);
+        column![
+            paper(header, HEAD).padding([3, 10]).width(Fill),
+            markdown::code_block(settings, lines, Self::on_link_click),
+        ]
+        .into()
+    }
+}
+
+fn message_body<'a>(
+    raw: &'a str,
+    items: &'a [markdown::Item],
+    settings: markdown::Settings,
+) -> View<'a> {
+    // Preserve Shift+Enter line breaks in unformatted chat messages.
+    let plain = matches!(items, [markdown::Item::Paragraph(text)] if
+        text.spans(settings.style).iter().all(|span|
+            span.font == Some(FACE) && span.link.is_none()
+                && span.highlight.is_none() && !span.strikethrough));
+    if items.is_empty() || plain {
+        return label(raw).size(settings.text_size).line_height(1.5).into();
+    }
+    markdown::view_with(items, settings, &ChatMarkdown)
+}
+
+fn user_message<'a>(
+    input: &'a str,
+    time: &'a str,
+    edit: Option<usize>,
+    items: &'a [markdown::Item],
+    settings: markdown::Settings,
+) -> View<'a> {
+    let mut user = row![
+        bold("You"),
+        label(time).size(12).tone(MUTED),
+        quiet("Copy", M::Copy(input.to_owned()))
+    ]
+    .spacing(6)
+    .align_y(Center);
+    if let Some(index) = edit {
+        user = user.push(quiet("Edit", book(J::Revise(index))));
+    }
+    let bubble = container(message_body(input, items, settings))
+        .max_width(560)
+        .padding([10, 14])
+        .style(|theme| container::Style {
+            background: Some(surface(theme, SELECTED).into()),
+            border: Border::default().rounded(12),
+            ..Default::default()
+        });
+    column![user, bubble]
+        .align_x(iced::Right)
+        .width(Fill)
+        .spacing(4)
+        .into()
+}
+
+fn muted_color(theme: &Theme) -> Color {
+    if theme.extended_palette().is_dark {
+        Color::from_rgb8(175, 175, 175)
+    } else {
+        MUTED
+    }
+}
+
+pub(super) fn quiet<'a>(name: &'static str, action: M) -> iced::widget::Button<'a, M> {
+    control(label(name).size(13), action, CLEAR).padding([4, 7])
+}
+
+/// Keep the return action in view even when the page is scrolled in the dock.
+pub(super) fn detail_page<'a>(heading: &'static str, body: impl Into<View<'a>>) -> View<'a> {
+    column![
+        row![
+            title(heading).size(19).width(Fill),
+            quiet("Back to chat", msg(A::Page(Page::Chat))),
+        ]
+        .align_y(Center)
+        .spacing(8),
+        scrollable(container(body).width(Fill))
+            .spacing(5)
+            .height(Fill),
+    ]
+    .spacing(10)
+    .width(Fill)
+    .height(Fill)
+    .into()
+}
+
+pub(super) fn permissions_link<'a>() -> iced::widget::Button<'a, M> {
+    btn("Tool permissions", msg(A::Page(Page::Permissions)))
+}
+
+fn risk_tag(risk: RiskTier) -> &'static str {
+    match risk {
+        RiskTier::ReadOnly => "Read",
+        RiskTier::MutateWorkspace => "Write",
+        RiskTier::NetworkActive => "Active",
+        RiskTier::DestructiveOrDisk => "Disk",
+    }
+}
+
+fn tool_summary<'a>() -> View<'a> {
+    let tools = all_tool_specs();
+    let mut counts = row![].spacing(4);
+    for risk in [
+        RiskTier::ReadOnly,
+        RiskTier::MutateWorkspace,
+        RiskTier::NetworkActive,
+        RiskTier::DestructiveOrDisk,
+    ] {
+        let count = tools.iter().filter(|spec| spec.risk == risk).count();
+        counts = counts.push(
+            column![
+                label(risk_tag(risk)).size(12).tone(MUTED),
+                bold(count.to_string()).size(17),
+            ]
+            .width(Fill)
+            .spacing(2),
+        );
+    }
+    column![
+        bold(format!("{} internal tools registered", tools.len())),
+        counts,
+    ]
+    .spacing(8)
+    .into()
+}
+
+fn empty_chat(plain: bool) -> View<'static> {
+    let bubble = |bg, ink| {
+        container(column![bar(ink, 24, 2), bar(ink, 15, 2)].spacing(4))
+            .padding([9, 10])
+            .style(move |theme| container::Style {
+                background: Some(surface(theme, bg).into()),
+                border: Border::default().rounded(8),
+                ..Default::default()
+            })
+    };
+    let mark = stack![
+        space().width(66).height(44),
+        pin(bubble(SELECTED, ACCENT)),
+        pin(bubble(ACCENT, SELECTED)).x(22).y(18)
+    ];
+    let (heading, hint) = if plain {
+        (
+            "Text chat",
+            "Type / to explore commands or start with a message.",
+        )
+    } else {
+        (
+            "Ask about your project",
+            "Start a conversation or type / to browse commands.",
+        )
+    };
+    let welcome = column![
+        mark,
+        title(heading).size(22).align_x(Center),
+        label(hint).size(14).tone(MUTED).align_x(Center),
+    ]
+    .align_x(Center)
+    .spacing(12)
+    .max_width(370);
+    container(welcome).center(Fill).clip(true).into()
+}
+
+fn input<'a>(hint: &str, value: &str, f: Field) -> iced::widget::TextInput<'a, M> {
+    field(hint, value, move |v| msg(A::Set(f, Zeroizing::new(v))))
+}
+
+fn responsible_use_notice() -> View<'static> {
+    let notice = card(
+        column![
+            bold("KIBO  /  CHAT").size(12),
+            title("Welcome, white hat testers!").size(20),
+            label("Test ethically. Get explicit permission and stay within the agreed scope."),
+            label("You are responsible for your actions. To the extent permitted by law, Kibo's developers accept no liability for misuse."),
+        ]
+        .spacing(12),
+    )
+    .max_width(520);
+    let body = paper(notice, WHITE).padding(12).center_x(Fill);
+    paper(scrollable(body).width(Fill), WHITE)
+        .center_y(Fill)
+        .into()
+}
+
+impl App {
+    pub(crate) fn chat_view(&self, dock: bool) -> View<'_> {
+        let state = &self.chat;
+        if state.notice_remaining > 0 {
+            return responsible_use_notice();
+        }
+        if state.loading() {
+            return paper(label("Opening local chats and skills..."), WHITE)
+                .center(Fill)
+                .into();
+        }
+        let s = &state.sessions[state.index];
+        let theme = self.settings.store.current.theme();
+        let busy = s.pending.is_some();
+        let width = self.width / self.zoom;
+        let wide = !dock && width >= 950.;
+        let sidebar = wide && !state.sessions_hidden;
+        let compact = dock || width < 730.;
+        let top = row![
+            btn("+ New", msg(A::New)),
+            if dock {
+                quiet("Expand", M::Select(Tab::Chat))
+            } else {
+                quiet("Dock", msg(A::Dock))
+            },
+        ]
+        .spacing(6)
+        .align_y(Center);
+        let tabs = navigation(state.page, compact, sidebar, s.plain());
+        let header: View<'_> = if compact {
+            column![
+                row![
+                    title(format!("Chat #{}", state.index + 1)),
+                    space().width(Fill),
+                    top
+                ]
+                .align_y(Center),
+                tabs
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            let mut header = row![tabs, space().width(Fill)].align_y(Center).spacing(6);
+            if wide && !sidebar {
+                header = header.push(quiet("Show sessions", msg(A::ToggleSessions)));
+            }
+            header.push(top).into()
+        };
+        let body = match state.page {
+            Page::Provider => s.provider_view(state.response_options_open),
+            Page::Settings => s.settings_view(state, &self.project, compact),
+            Page::Chat => s.conversation(state, compact, &theme),
+            Page::Context => s.context_view(state),
+            Page::History if sidebar => {
+                scrollable(container(state.session_actions(&theme)).center_x(Fill))
+                    .height(Fill)
+                    .into()
+            }
+            Page::History => state.history(false, &theme),
+            Page::Library => s.library_view(),
+            Page::Notes => state.notes.view(),
+            Page::Permissions => s.permissions_view(),
+            Page::Orchestrator => s.orchestrator_view(state),
+            Page::Examples => s.examples_view(state, &self.project),
+            page => s.details(state, &self.project, page),
+        };
+        let reading_page = match state.page {
+            Page::Provider
+            | Page::Orchestrator
+            | Page::Library
+            | Page::Notes
+            | Page::Examples
+            | Page::Usage
+            | Page::Help
+            | Page::Permissions
+            | Page::History => true,
+            Page::Goals => s.plain() || state.show_writing_goal,
+            _ => false,
+        };
+        let body = if reading_page {
+            container(container(body).width(Fill).max_width(READING_WIDTH))
+                .center_x(Fill)
+                .height(Fill)
+                .into()
+        } else {
+            body
+        };
+        let mut content = column![header, hline(), body]
+            .spacing(if compact { 7 } else { 12 })
+            .padding(if compact { 10 } else { 16 })
+            .width(Fill)
+            .height(Fill);
+        if let Some(error) = state.journal.db_error {
+            content = content.push(label(error).width(Fill));
+        }
+        if let Some(error) = state.storage.error {
+            content = content.push(
+                row![
+                    label(error).width(Fill),
+                    btn(
+                        "Retry saving skills",
+                        msg(A::Library(library::Action::RetrySave))
+                    )
+                ]
+                .spacing(6),
+            );
+        } else if let Some(error) = state.workflow.error {
+            let retry_label = if state.workflow.load_blocked {
+                "Retry loading workflow"
+            } else {
+                "Retry saving workflow"
+            };
+            content = content.push(
+                row![
+                    label(error).width(Fill),
+                    btn(retry_label, msg(A::RetryWorkflowSave)),
+                ]
+                .spacing(6),
+            );
+        } else if state.page != Page::History
+            && let Some(error) = state.journal.error
+        {
+            let mut warning = row![label(error).width(Fill)].align_y(Center);
+            if state.journal.path.is_some() {
+                warning = warning.push(btn("Retry save", book(J::Retry)));
+            }
+            content = content.push(warning);
+        }
+        let inline_stop = busy && state.page == Page::Chat && s.outgoing.is_some();
+        if !inline_stop && (busy || !s.status.is_empty()) {
+            let mut status = row![label(&s.status).width(Fill)].align_y(Center);
+            if busy {
+                status = status.push(btn("Stop", msg(A::Stop)));
+            }
+            content = content.push(status);
+        }
+        let workspace: View<'_> = if sidebar {
+            row![
+                paper(state.history(true, &theme), BG)
+                    .width(252)
+                    .height(Fill)
+                    .padding(14),
+                vline(),
+                paper(content, WHITE)
+            ]
+            .into()
+        } else {
+            paper(content, WHITE).into()
+        };
+        container(workspace)
+            .style(|theme: &Theme| container::Style::default().color(theme.palette().text))
+            .into()
+    }
+}
+
+impl State {
+    fn history(&self, sidebar: bool, theme: &Theme) -> View<'_> {
+        let j = &self.journal;
+        let current = &self.sessions[self.index];
+        let mut heading = row![
+            title(if sidebar { "Sessions" } else { "Chat history" }),
+            space().width(Fill),
+            quiet("+ Text chat", book(J::NewText)),
+        ]
+        .align_y(Center);
+        if sidebar {
+            heading = heading.push(quiet("Hide", msg(A::ToggleSessions)));
+        }
+        let mut search = row![field("Search chats", &j.search, |v| book(J::Filter(v))).width(Fill)]
+            .align_y(Center);
+        if !j.search.is_empty() {
+            search = search.push(quiet("Clear", book(J::Filter(String::new()))));
+        }
+        let filter_row = row![
+            control(
+                label("All").size(12),
+                msg(A::SessionFilter(sessions_db::SessionFilter::All)),
+                if self.session_filter == sessions_db::SessionFilter::All {
+                    SELECTED
+                } else {
+                    CLEAR
+                },
+            ),
+            control(
+                label("Agent").size(12),
+                msg(A::SessionFilter(sessions_db::SessionFilter::Agent)),
+                if self.session_filter == sessions_db::SessionFilter::Agent {
+                    SELECTED
+                } else {
+                    CLEAR
+                },
+            ),
+            control(
+                label("Text").size(12),
+                msg(A::SessionFilter(sessions_db::SessionFilter::Text)),
+                if self.session_filter == sessions_db::SessionFilter::Text {
+                    SELECTED
+                } else {
+                    CLEAR
+                },
+            ),
+            control(
+                label("Archived").size(12),
+                msg(A::SessionFilter(sessions_db::SessionFilter::Archived)),
+                if self.session_filter == sessions_db::SessionFilter::Archived {
+                    SELECTED
+                } else {
+                    CLEAR
+                },
+            ),
+        ]
+        .spacing(4);
+        let filters = column![heading, search, filter_row].spacing(8);
+        let mut sessions = column![].spacing(3).width(Fill);
+        let mut has_sessions = false;
+        let filter = j.search.trim().to_lowercase();
+        let ascii_filter = filter.is_ascii();
+        let matches_filter = |text: &str| -> bool {
+            if filter.is_empty() {
+                return true;
+            }
+            if ascii_filter {
+                let needle = filter.as_bytes();
+                let hay = text.as_bytes();
+                hay.len() >= needle.len()
+                    && hay
+                        .windows(needle.len())
+                        .any(|w| w.eq_ignore_ascii_case(needle))
+            } else {
+                text.to_lowercase().contains(&filter)
+            }
+        };
+        // The database returns newest first. Render oldest first and anchor to
+        // the bottom so prepending an older page preserves the reading position.
+        let now = chrono::Local::now().timestamp();
+        for saved in self.saved_sessions.iter().rev() {
+            has_sessions = true;
+            let selected = current.db_id == Some(saved.id);
+            let kind = if saved.tools_enabled { "Agent" } else { "Text" };
+            let subtitle = saved
+                .target_host
+                .as_deref()
+                .filter(|host| !host.trim().is_empty())
+                .unwrap_or(&saved.provider);
+            let age = sessions_db::format_relative_time(saved.updated_at, now);
+            let title = if selected {
+                bold(saved.title.as_str()).tone(ACCENT)
+            } else {
+                label(saved.title.as_str())
+            };
+            let entry = control(
+                column![
+                    title,
+                    row![
+                        label(format!("{kind} · {subtitle}"))
+                            .size(12)
+                            .tone(MUTED)
+                            .width(Fill),
+                        label(age).size(12).tone(MUTED),
+                    ]
+                    .spacing(4)
+                    .align_y(Center)
+                ]
+                .spacing(3),
+                msg(A::OpenSavedSession(saved.id)),
+                if selected { SELECTED } else { CLEAR },
+            )
+            .padding([8, 10])
+            .width(Fill);
+            let mut item = row![entry].spacing(2).align_y(Center);
+            if !self.sessions.iter().any(|s| s.db_id == Some(saved.id)) {
+                item = item.push(quiet("×", msg(A::DeleteSavedSession(saved.id))));
+            }
+            sessions = sessions.push(item);
+        }
+        // Only drafts and local-only chats need a separate in-memory row.
+        for (i, s) in self.sessions.iter().enumerate() {
+            if s.db_id.is_some() || s.record.archived != j.archived {
+                continue;
+            }
+            if self.session_filter == sessions_db::SessionFilter::Agent && !s.tools_enabled
+                || self.session_filter == sessions_db::SessionFilter::Text && s.tools_enabled
+            {
+                continue;
+            }
+            let name = s.display_name(theme);
+            if !matches_filter(&name)
+                && !s
+                    .turns
+                    .iter()
+                    .any(|t| matches_filter(&t.input) || matches_filter(&t.output))
+            {
+                continue;
+            }
+            has_sessions = true;
+            let kind = if s.tools_enabled { "Agent" } else { "Text" };
+            sessions = sessions.push(
+                control(
+                    column![
+                        if i == self.index {
+                            bold(name).tone(ACCENT)
+                        } else {
+                            label(name)
+                        },
+                        label(format!("{kind} · {}", s.profile.provider))
+                            .size(12)
+                            .tone(MUTED),
+                    ]
+                    .spacing(3),
+                    msg(A::Open(i)),
+                    if i == self.index { SELECTED } else { CLEAR },
+                )
+                .padding([8, 10])
+                .width(Fill),
+            );
+        }
+        if !has_sessions {
+            let hint = if !filter.is_empty() {
+                "No matching chats"
+            } else if j.archived {
+                "No archived chats"
+            } else {
+                "No active chats"
+            };
+            sessions = sessions.push(label(hint).tone(MUTED));
+        }
+        let mut history = scrollable(sessions)
+            .id(HISTORY_ID)
+            .anchor_bottom()
+            .spacing(2)
+            .height(Fill);
+        if j.has_more
+            && j.loading_older.is_none()
+            && let Some(oldest) = self.saved_sessions.last()
+        {
+            let id = oldest.id;
+            history = history.on_scroll(move |viewport| {
+                if viewport.absolute_offset().y > 0. && viewport.absolute_offset_reversed().y < 240.
+                {
+                    msg(A::HistoryNearTop(id))
+                } else {
+                    M::Ignore
+                }
+            });
+        }
+        if !sidebar {
+            return column![
+                filters,
+                history.height(iced::Length::FillPortion(3)),
+                hline(),
+                scrollable(self.session_actions(theme)).height(iced::Length::FillPortion(2)),
+            ]
+            .spacing(12)
+            .height(Fill)
+            .into();
+        }
+        let storage = if current.tools_enabled {
+            if current.save_sqlite {
+                "Local saving enabled (redacted SQLite)"
+            } else {
+                "Conversation in memory only"
+            }
+        } else if current.record.keep && !current.private_history {
+            "Local saving enabled (plain text)"
+        } else {
+            "Conversation in memory only"
+        };
+        let body = column![
+            label(storage).size(12).tone(MUTED),
+            if self.page == Page::History {
+                btn("Back to chat", msg(A::Page(Page::Chat)))
+            } else {
+                btn("Manage chat", msg(A::Page(Page::History)))
+            }
+            .width(Fill)
+        ]
+        .spacing(8);
+        column![filters, history, hline(), body]
+            .spacing(12)
+            .height(Fill)
+            .into()
+    }
+
+    fn session_actions(&self, theme: &Theme) -> View<'_> {
+        let j = &self.journal;
+        let current = &self.sessions[self.index];
+        // Keep the controls above the variable-height title in short docks.
+        let controls = if let Some(text) = &j.renaming {
+            row![
+                field("Chat name", text, |v| book(J::Title(v)))
+                    .width(Fill)
+                    .on_submit(book(J::CommitTitle)),
+                btn("Save name", book(J::CommitTitle)),
+            ]
+        } else {
+            let archive = if current.record.archived {
+                "Restore"
+            } else {
+                "Archive"
+            };
+            row![
+                bold("Current session").size(12).tone(MUTED).width(Fill),
+                btn("Rename", book(J::Rename)),
+                btn(archive, book(J::Archive)),
+            ]
+        };
+        let mut actions = column![
+            controls.spacing(4).align_y(Center),
+            title(current.display_name(theme)).size(19)
+        ]
+        .spacing(10)
+        .max_width(520);
+        if current.plain() || current.record.keep {
+            actions = actions
+                .push(
+                    checkbox(current.record.keep)
+                        .label("Save locally")
+                        .on_toggle(|on| book(J::Keep(on))),
+                )
+                .push(
+                    label(if current.record.keep && !current.private_history {
+                        "Plain text on this device. Only save non-sensitive chats."
+                    } else {
+                        "Conversation in memory only (not written to chats.json or sessions.db)."
+                    })
+                    .size(12),
+                );
+        } else if current.tools_enabled {
+            actions = actions
+                .push(
+                    checkbox(current.save_sqlite)
+                        .label("Save redacted history (SQLite)")
+                        .on_toggle(|on| msg(A::ToggleSaveSqlite(on))),
+                )
+                .push(
+                    label(if current.save_sqlite {
+                        "Redacted history saved to sessions.db (not written to chats.json)"
+                    } else {
+                        "Conversation in memory only (not written to chats.json or sessions.db)"
+                    })
+                    .size(12),
+                );
+        } else {
+            actions = actions.push(
+                label("Conversation in memory only (not written to chats.json or sessions.db)")
+                    .size(12),
+            );
+        }
+        if !(current.plain() || current.record.keep) {
+            if self.workflow.load_blocked {
+                actions = actions.push(
+                    label("Workflow progress: unreadable file on disk (not overwritten)").size(12),
+                );
+            } else if self.workflow.error.is_some() {
+                let status = if self.workflow.has_file {
+                    "Workflow progress: save failed (latest changes unsaved)"
+                } else {
+                    "Workflow progress: save failed (not saved to disk)"
+                };
+                actions = actions.push(label(status).size(12));
+            } else if self.workflow.has_file {
+                actions = actions.push(
+                    label("Workflow progress stays with this project. Skills are global.").size(12),
+                );
+            } else {
+                actions = actions.push(
+                    label("Workflow progress: none saved (skills/memory live in .kibo)").size(12),
+                );
+            }
+        }
+        if let Some(error) = j.error {
+            actions = actions.push(label(error));
+            if j.path.is_some() {
+                actions = actions.push(btn("Retry save", book(J::Retry)))
+            }
+        }
+        if let Some(error) = self.workflow.error {
+            let retry_label = if self.workflow.load_blocked {
+                "Retry load"
+            } else {
+                "Retry save"
+            };
+            actions = actions.push(
+                row![
+                    label(error).width(Fill),
+                    btn(retry_label, msg(A::RetryWorkflowSave)),
+                ]
+                .spacing(6),
+            );
+        }
+        if self.workflow.has_file
+            || (current.workflow_active
+                && (!current.record.plan.goals.is_empty()
+                    || current.evidence_ledger.total_proofs() > 0))
+        {
+            actions = actions.push(btn("Clear saved progress", msg(A::ClearWorkflow)));
+        }
+        actions = actions
+            .push(btn("Export chat (.md)", msg(A::Export)))
+            .push(hline())
+            .push(btn("Delete current chat", msg(A::Delete)))
+            .push(
+                label("Deletes only this chat. Skills and workflow progress are kept.")
+                    .size(12)
+                    .tone(MUTED),
+            );
+        container(panel(actions).padding(16)).max_width(552).into()
+    }
+}
+impl Session {
+    fn display_name(&self, theme: &Theme) -> String {
+        if self.record.title.is_empty()
+            && self.first_rendered == 0
+            && let Some(markdown::Item::Paragraph(text) | markdown::Item::Heading(_, text)) =
+                self.rendered.first().and_then(|turn| turn.input.first())
+        {
+            let spans = text.spans(chat_markdown(theme).style);
+            let mut chars = spans.iter().flat_map(|span| span.text.chars());
+            let mut name: String = chars.by_ref().take(26).collect();
+            if chars.next().is_some() {
+                name.push('…');
+            }
+            return name;
+        }
+        let mut title = self.name();
+        if self.record.title.is_empty()
+            && let Some(line) = self
+                .turns
+                .first()
+                .and_then(|turn| turn.input.lines().next())
+            && line.len() > title.len()
+        {
+            title.push('…');
+        }
+        title
+    }
+
+    fn model_picker(&self) -> View<'_> {
+        let selected = self
+            .models
+            .options()
+            .iter()
+            .find(|m| m.id == self.profile.model);
+        let hint = if self.profile.provider.cli().is_some() {
+            "CLI default"
+        } else if !self.profile.model.trim().is_empty() && selected.is_none() {
+            self.profile.model.as_str()
+        } else if self.models.options().is_empty() {
+            "Load models to select"
+        } else {
+            "Search models"
+        };
+        let picker = iced::widget::combo_box(&self.models, hint, selected, |model| {
+            msg(A::PickModel(model))
+        })
+        .size(13)
+        .padding([6, 9])
+        .input_style(|theme: &Theme, status| {
+            let mut style = text_input::default(theme, status);
+            style.background = surface(theme, WHITE).into();
+            style.placeholder = muted_color(theme);
+            style.border.radius = 5.into();
+            style
+        })
+        .width(Fill);
+        let mut form = column![
+            row![
+                label("Model"),
+                picker,
+                quiet("Refresh", msg(A::RefreshModels))
+            ]
+            .spacing(6)
+            .align_y(Center)
+        ]
+        .spacing(4);
+        if let Some(model) = selected {
+            let mut parts = Vec::new();
+            if let Some(n) = model.context_tokens {
+                parts.push(format!("Context {n} tokens"));
+            }
+            if let Some(n) = model.max_output_tokens {
+                parts.push(format!("Output {n} tokens"));
+            }
+            if !parts.is_empty() {
+                form = form.push(label(parts.join(" / ")).size(12).tone(MUTED));
+            }
+        }
+        form.into()
+    }
+
+    fn provider_view(&self, response_options_open: bool) -> View<'_> {
+        let p = &self.profile;
+        let mut form = column![bold("Provider")]
+            .spacing(8)
+            .max_width(READING_WIDTH);
+        if self.turns.is_empty() {
+            form = form.push(
+                pick_list(Provider::ALL, Some(p.provider), |v| msg(A::Choose(v))).width(Fill),
+            );
+        } else {
+            form = form.push(label(format!(
+                "{}  /  New chat to change provider",
+                p.provider
+            )));
+        }
+        if let Some(cli) = p.provider.cli() {
+            let codex = p.provider == Provider::Codex;
+            form = form
+                .push(bold(format!("Official {cli} executable")))
+                .push(input("Absolute path", &self.path, Field::Path));
+            if self.login.is_some() {
+                form = form.push(btn("Disconnect", msg(A::Disconnect)));
+            } else if let Some(prompt) = &self.prompt {
+                if let Some(code) = prompt.code() {
+                    form = form
+                        .push(bold("Enter this code at auth.openai.com/codex/device"))
+                        .push(title(code).size(22))
+                        .push(label(
+                            "Only enter a code you requested here. Never share it in chat.",
+                        ));
+                } else {
+                    form = form.push(bold("Complete sign-in in your browser."));
+                }
+                form = form.push(btn("Open again", msg(A::ReopenSignIn)));
+            } else if self.pending.is_none() {
+                if !codex {
+                    form = form.push(label("Sign in to Claude Code using claude auth login."));
+                }
+                form=form.push(label("Allow the selected CLI to use its account for this chat. Send shares your conversation and attachments with the provider and uses your plan."))
+                    .push(primary("Allow for this chat",msg(A::Connect)));
+                if codex {
+                    form=form.push(hline()).push(bold("Need to sign in to ChatGPT?"))
+                        .push(label("Both options open OpenAI and authorize this chat. Signing in can change the account shared by Codex and your IDE."))
+                        .push(row![btn("Device code",msg(A::SignIn(SignIn::Device))),btn("Browser login",msg(A::SignIn(SignIn::Browser)))].spacing(6))
+                        .push(label("Device code login must be enabled in ChatGPT security or workspace settings."));
+                }
+            }
+        } else {
+            if self.turns.is_empty() || self.reconnecting {
+                form = form
+                    .push(bold("Protocol"))
+                    .push(
+                        pick_list(
+                            [Format::Chat, Format::Messages, Format::Responses],
+                            Some(p.format),
+                            |v| msg(A::Format(v)),
+                        )
+                        .width(Fill),
+                    )
+                    .push(bold("Endpoint"))
+                    .push(input(
+                        "Full URL including the API route",
+                        &p.url,
+                        Field::Url,
+                    ));
+            } else {
+                form = form.push(label(&p.url));
+            }
+            let key_status = if p.key.is_empty() {
+                "Missing key — enter API key or set provider env var"
+            } else {
+                "Key saved (encrypted vault / env)"
+            };
+            form = form
+                .push(bold("API key"))
+                .push(
+                    input("API key (stored encrypted in Kibo vault)", &p.key, Field::Key)
+                        .secure(true)
+                        .on_submit(msg(A::RefreshModels)),
+                )
+                .push(label(key_status).size(12).tone(MUTED));
+        }
+        form = form.push(self.model_picker());
+        let input_limit = column![
+            label("Max input bytes"),
+            input("65536", &p.context, Field::Context)
+        ]
+        .spacing(4);
+        if p.provider.cli().is_some() {
+            form = form.push(input_limit);
+        } else {
+            let caption = if response_options_open {
+                "Hide response options"
+            } else {
+                "Response options"
+            };
+            form = form.push(btn(caption, msg(A::ToggleResponseOptions)));
+            if response_options_open {
+                form = form.push(panel(
+                    column![
+                        row![
+                            input_limit.width(Fill),
+                            column![
+                                label("Max output tokens"),
+                                input("2048", &p.output, Field::Output)
+                            ]
+                            .spacing(4)
+                            .width(Fill)
+                        ]
+                        .spacing(8),
+                        label("Temperature"),
+                        input("Default", &p.temperature, Field::Temperature),
+                        checkbox(p.stream)
+                            .label("Stream response")
+                            .on_toggle(|v| msg(A::Stream(v))),
+                    ]
+                    .spacing(8),
+                ));
+            }
+        }
+        form = form.push(hline()).push(
+            checkbox(self.tools_enabled)
+                .label("Enable Kibo API tools")
+                .on_toggle(|v| msg(A::ToggleTools(v))),
+        );
+        if self.tools_enabled {
+            let mode = self.autonomy_policy;
+            let mode_hint = match mode {
+                AutonomyPolicy::Manual => {
+                    "Read-only tools run automatically; active actions ask for confirmation."
+                }
+                AutonomyPolicy::InScopeAuto => {
+                    "Tools run automatically inside Target Scope. Out-of-scope & destructive routes stay blocked."
+                }
+                AutonomyPolicy::AutoTest => {
+                    "YOLO Mode: full autonomous pentest inside Target Scope with automatic budgets & safety guard."
+                }
+            };
+            let mode_btn = |label_text: &'static str, target: AutonomyPolicy| {
+                if mode == target {
+                    primary(label_text, msg(A::SetAutonomyPolicy(target)))
+                } else {
+                    btn(label_text, msg(A::SetAutonomyPolicy(target)))
+                }
+            };
+            form = form
+                .push(
+                    row![
+                        label("Mode"),
+                        mode_btn("Ask first", AutonomyPolicy::Manual),
+                        mode_btn("Auto in scope", AutonomyPolicy::InScopeAuto),
+                        mode_btn("YOLO Mode", AutonomyPolicy::AutoTest),
+                        quiet("Open Agent Settings", msg(A::Page(Page::Settings))),
+                    ]
+                    .spacing(6)
+                    .align_y(Center),
+                )
+                .push(label(mode_hint).size(12).tone(MUTED));
+        }
+        form = form.push(primary("Back to chat", msg(A::Page(Page::Chat))));
+        scrollable(form).height(Fill).into()
+    }
+
+    fn permissions_view(&self) -> View<'_> {
+        let mut guide = column![
+            row![btn("Chat commands", msg(A::Page(Page::Help))), btn("Settings", msg(A::Page(Page::Settings)))].spacing(6),
+            panel(column![
+                bold(if self.tools_enabled { "Tools enabled for this chat" } else { "Tools disabled for this chat" }),
+                label("These counts describe the catalog. Opening this guide does not grant permissions or run a tool.").size(13).tone(MUTED),
+                hline(),
+                tool_summary(),
+            ].spacing(8)),
+            title("What the labels mean"),
+        ].spacing(10);
+        for (risk, meaning) in [
+            (
+                RiskTier::ReadOnly,
+                "Can inspect data. The result may still contain private information.",
+            ),
+            (
+                RiskTier::MutateWorkspace,
+                "Can change workspace items or saved notes.",
+            ),
+            (RiskTier::NetworkActive, "Can send data over the network."),
+            (
+                RiskTier::DestructiveOrDisk,
+                "Can affect files or make changes that are hard to undo.",
+            ),
+        ] {
+            guide = guide.push(
+                row![
+                    bold(risk_tag(risk)).size(13).width(62),
+                    label(meaning).width(Fill),
+                ]
+                .spacing(8),
+            );
+        }
+        guide = guide.push(hline()).push(title("Registered tools"));
+        for spec in all_tool_specs() {
+            let meaning = tool_permission_note(spec.name).unwrap_or(spec.description);
+            guide = guide.push(
+                column![
+                    row![
+                        mono(spec.name).width(Fill),
+                        label(risk_tag(spec.risk)).size(12).tone(MUTED)
+                    ]
+                    .align_y(Center),
+                    label(meaning).size(13),
+                ]
+                .spacing(3),
+            );
+        }
+        guide = guide.push(hline())
+            .push(title("Before you share"))
+            .push(label("Review attachments and remove secrets before sending. Your provider can receive the conversation and attached data."))
+            .push(label("Local chat history is plain text. Check transcripts before exporting or sharing them."))
+            .push(label("If you are unsure what a requested action will change, decline it and review the permissions in Settings."));
+        detail_page("Tool permissions", guide)
+    }
+
+    fn settings_view<'a>(
+        &'a self,
+        state: &'a State,
+        project: &'a kibo::Project,
+        compact: bool,
+    ) -> View<'a> {
+        let mode_box = |target: AutonomyPolicy,
+                        badge: &'static str,
+                        heading: &'static str,
+                        summary: &'static str,
+                        detail: &'static str|
+         -> View<'a> {
+            let selected = self.autonomy_policy == target;
+            let status_text = if selected {
+                format!("{badge}  ·  ACTIVE")
+            } else {
+                badge.to_owned()
+            };
+            let inner = column![
+                if selected {
+                    bold(status_text).size(11).tone(ACCENT)
+                } else {
+                    bold(status_text).size(11).tone(MUTED)
+                },
+                if selected {
+                    title(heading).size(16).tone(ACCENT)
+                } else {
+                    title(heading).size(16)
+                },
+                label(summary).size(12),
+                label(detail).size(11).tone(MUTED),
+            ]
+            .spacing(6)
+            .width(Fill);
+
+            let card_btn = iced::widget::button(container(inner).padding(12).width(Fill))
+                .on_press(msg(A::SetAutonomyPolicy(target)))
+                .padding(0)
+                .width(Fill)
+                .style(move |theme: &Theme, status| {
+                    let hovered = matches!(status, iced::widget::button::Status::Hovered);
+                    let border_color = if selected || hovered {
+                        surface(theme, ACCENT)
+                    } else {
+                        surface(theme, LINE)
+                    };
+                    let bg = if selected {
+                        surface(theme, SELECTED)
+                    } else {
+                        surface(theme, WHITE)
+                    };
+                    iced::widget::button::Style {
+                        background: Some(bg.into()),
+                        text_color: theme.palette().text,
+                        border: Border::default()
+                            .color(border_color)
+                            .width(if selected { 2.0 } else { 1.0 })
+                            .rounded(8),
+                        ..Default::default()
+                    }
+                });
+            card_btn.into()
+        };
+
+        let box_safe = mode_box(
+            AutonomyPolicy::Manual,
+            "SAFE DEFAULT",
+            "Ask First",
+            "Read-only tools run automatically; Repeater, Intruder, network fetches, and edits ask approval first.",
+            "Best for interactive manual testing where you review every active request.",
+        );
+        let box_auto = mode_box(
+            AutonomyPolicy::InScopeAuto,
+            "RECOMMENDED",
+            "Auto in Scope",
+            "Runs registered Proxy, Repeater, Intruder, and Memory tools automatically inside Target Scope.",
+            "Blocks out-of-scope hosts, /logout, /delete-account, and path traversal.",
+        );
+        let box_yolo = mode_box(
+            AutonomyPolicy::AutoTest,
+            "FULL AUTO",
+            "YOLO Mode",
+            "Maximum autonomous execution of registered tools inside Target Scope with automatic time/request budgets.",
+            "Zero confirmation prompts inside scope; Hardline Safety Floor & circuit breaker stay on.",
+        );
+
+        let mode_boxes: View<'a> = if compact {
+            column![box_safe, box_auto, box_yolo]
+                .spacing(8)
+                .width(Fill)
+                .into()
+        } else {
+            row![box_safe, box_auto, box_yolo]
+                .spacing(10)
+                .width(Fill)
+                .into()
+        };
+
+        let intro_box = panel(
+            column![
+                title("How Agentic Pentest Workflows Work").size(16),
+                label("The selected mode affects when the agent asks for approval. Check permissions and project scope before sharing data or allowing changes.").size(13),
+                checkbox(self.tools_enabled)
+                    .label("Enable Kibo API tools")
+                    .on_toggle(|v| msg(A::ToggleTools(v))),
+                hline(),
+                tool_summary(),
+                permissions_link(),
+            ]
+            .spacing(7),
+        )
+        .width(Fill);
+
+        // Target Scope & Workflow Defaults box
+        let include_rules: Vec<&str> = project
+            .scope
+            .rules()
+            .iter()
+            .filter(|r| r.enabled && !r.exclude)
+            .map(|r| r.prefix())
+            .collect();
+        let scope_summary = match include_rules.len() {
+            0 => "No Target Scope configured yet — enter a target URL below to authorize it."
+                .to_owned(),
+            1 => format!("Active Target Scope: {}", include_rules[0]),
+            n => format!(
+                "Active Target Scope: {} (+{} more)",
+                include_rules[0],
+                n - 1
+            ),
+        };
+        let add_scope_msg = msg(A::AddWorkflowScopeTarget);
+        let scope_box = card(
+            column![
+                bold("TARGET SCOPE & WORKFLOW DEFAULTS")
+                    .size(11)
+                    .tone(MUTED),
+                label(scope_summary).size(13),
+                row![
+                    field(
+                        "https://target.local or http://127.0.0.1:8080",
+                        &state.workflow_target,
+                        |u| msg(A::WorkflowTarget(u)),
+                    )
+                    .on_submit(add_scope_msg.clone()),
+                    primary("Add to Scope", add_scope_msg),
+                ]
+                .spacing(6)
+                .align_y(Center),
+                checkbox(self.strict_verify)
+                    .label("Verify tool evidence before finishing a pentest workflow")
+                    .on_toggle(|v| msg(A::ToggleStrictVerify(v))),
+                row![
+                    primary("Open Workflow", msg(A::Page(Page::Goals))),
+                    btn("Tools", msg(A::Page(Page::Context))),
+                    btn("Provider & API Key", msg(A::Page(Page::Provider))),
+                    btn("Workflow Help", msg(A::Page(Page::WorkflowHelp))),
+                ]
+                .spacing(6),
+            ]
+            .spacing(8),
+        )
+        .width(Fill);
+
+        let page = column![
+            intro_box,
+            bold("Execution mode").size(14),
+            mode_boxes,
+            scope_box,
+        ]
+        .spacing(12)
+        .max_width(860)
+        .width(Fill);
+
+        container(container(detail_page("Agent & Workflow Settings", page)).max_width(860))
+            .center_x(Fill)
+            .height(Fill)
+            .into()
+    }
+
+    fn transcript(&self, theme: &Theme) -> View<'_> {
+        if self.turns.is_empty()
+            && self.pending.is_none()
+            && self.partial.raw.is_empty()
+            && self.tool_log.is_empty()
+            && self.pending_tools.is_none()
+            && self.suggestion.is_none()
+        {
+            return empty_chat(self.plain());
+        }
+        let markdown = chat_markdown(theme);
+        let mut feed = column![].spacing(18).width(Fill).padding([8, 6]);
+        for (index, turn) in self.turns.iter().enumerate().skip(self.first_rendered) {
+            let edit = (self.plain() && self.pending.is_none()).then_some(index);
+            let rendered = self.rendered.get(index - self.first_rendered);
+            feed = feed.push(user_message(
+                &turn.input,
+                &turn.time,
+                edit,
+                rendered.map_or(&[], |r| &r.input),
+                markdown,
+            ));
+            let mut reply = column![
+                row![
+                    bold("Assistant").tone(ACCENT),
+                    quiet("Copy", M::Copy(turn.output.clone()))
+                ]
+                .align_y(Center)
+                .spacing(6)
+            ]
+            .spacing(8)
+            .width(Fill);
+            reply = reply.push(message_body(
+                &turn.output,
+                rendered.map_or(&[], |r| &r.output),
+                markdown,
+            ));
+            if self.plain() && self.pending.is_none() && index + 1 == self.turns.len() {
+                reply = reply.push(link("Regenerate in new chat", book(J::Regenerate(index))));
+            }
+            feed = feed.push(reply);
+        }
+        if let Some(sent) = &self.outgoing {
+            feed = feed.push(user_message(
+                sent.draft.trim(),
+                &sent.time,
+                None,
+                &sent.rendered,
+                markdown,
+            ));
+        }
+        if !self.partial.raw.trim().is_empty() {
+            let body = message_body(&self.partial.raw, self.partial.content.items(), markdown);
+            feed = feed.push(column![bold("Assistant").tone(ACCENT), body].spacing(8));
+        } else if let Some(sent) = &self.outgoing
+            && self.pending.is_some()
+        {
+            feed = feed.push(
+                column![
+                    bold("Assistant").tone(ACCENT),
+                    canvas(TypingDots(sent.started)).width(30).height(20),
+                ]
+                .spacing(8),
+            );
+        }
+        if !self.tool_log.is_empty() {
+            let mut trace = column![bold("Tool execution")].spacing(3);
+            for line in &self.tool_log {
+                trace = trace.push(label(line).size(12));
+            }
+            feed = feed.push(paper(trace, BG).width(Fill).padding(8));
+        }
+        if let Some(batch) = &self.pending_tools
+            && batch.in_flight.is_empty()
+            && !batch.calls.is_empty()
+        {
+            let mut card = column![bold("Kibo tool approval required")].spacing(6);
+            for call in &batch.calls {
+                let risk = find_tool_spec(&call.name).map_or("Action", |sp| sp.risk.label());
+                card = card.push(label(format!(
+                    "• {} [{}]: {}",
+                    call.name,
+                    risk,
+                    cap_tool_json(call.arguments.clone())
+                )));
+            }
+            card = card.push(
+                row![
+                    primary(
+                        "Approve & run",
+                        msg(A::ApprovePendingTools {
+                            always_allow: false
+                        })
+                    ),
+                    btn(
+                        "Always allow in chat",
+                        msg(A::ApprovePendingTools { always_allow: true })
+                    ),
+                    btn("Deny", msg(A::DenyPendingTools)),
+                ]
+                .spacing(6),
+            );
+            feed = feed.push(paper(card, SELECTED).width(Fill).padding(9));
+        }
+        if let Some((proposal, _)) = &self.suggestion {
+            let scope = match proposal.action {
+                Intent::RepeaterOpen => Some(Scope::Repeater),
+                Intent::IntruderOpen => Some(Scope::Intruder),
+                Intent::ProjectOpen => Some(Scope::Project),
+                Intent::HttpOpen => Some(Scope::Http),
+                Intent::WebSocketOpen => Some(Scope::WebSocket),
+                Intent::OrganizerOpen => Some(Scope::Organizer),
+                _ => None,
+            };
+            feed = feed.push(btn(
+                "Review suggested action",
+                msg(scope.map_or(A::Page(Page::Context), A::Navigate)),
+            ));
+        }
+        let mut transcript = scrollable(feed)
+            .id(TRANSCRIPT_ID)
+            .spacing(2)
+            .anchor_bottom()
+            .height(Fill);
+        if let Some(id) = self.db_id
+            && self.first_rendered > 0
+        {
+            let first = self.first_rendered;
+            transcript = transcript.on_scroll(move |viewport| {
+                if viewport.absolute_offset().y > 0. && viewport.absolute_offset_reversed().y < 240.
+                {
+                    msg(A::EarlierMessages(id, first))
+                } else {
+                    M::Ignore
+                }
+            });
+        }
+        transcript.into()
+    }
+
+    fn conversation<'a>(&'a self, state: &'a State, compact: bool, theme: &Theme) -> View<'a> {
+        let p = &self.profile;
+        let provider: View<'_> = if self.turns.is_empty() {
+            pick_list(Provider::ALL, Some(p.provider), |p| msg(A::Choose(p)))
+                .text_size(13)
+                .padding([6, 9])
+                .style(|theme: &Theme, status| {
+                    let mut style = pick_list::default(theme, status);
+                    style.background = surface(theme, BG).into();
+                    style.border.radius = 5.into();
+                    style
+                })
+                .width(Fill)
+                .into()
+        } else {
+            bold(p.provider.to_string()).width(Fill).into()
+        };
+        let mode_badge = match self.autonomy_policy {
+            AutonomyPolicy::Manual => "Mode: Ask First",
+            AutonomyPolicy::InScopeAuto => "Mode: Auto in Scope",
+            AutonomyPolicy::AutoTest => "Mode: YOLO",
+        };
+        let mode = quiet(mode_badge, msg(A::Page(Page::Settings)));
+        let phase_picker: Option<View<'_>> = self.tools_enabled.then(|| {
+            pick_list(
+                kibo::agents::orchestrator::OrchestratorPhase::ALL,
+                Some(self.phase_guard.phase),
+                |ph| msg(A::SetPhase(ph)),
+            )
+            .text_size(12)
+            .padding([5, 8])
+            .width(142)
+            .into()
+        });
+        let mut col = column![]
+            .spacing(if compact { 6 } else { 10 })
+            .width(Fill)
+            .height(Fill);
+        if compact {
+            let mut top_row = row![provider, mode].align_y(Center).spacing(6);
+            if let Some(pp) = phase_picker {
+                top_row = top_row.push(pp);
+            }
+            col = col.push(top_row).push(self.model_picker());
+        } else {
+            let mut top_row = row![container(provider).width(164), self.model_picker(), mode]
+                .spacing(8)
+                .align_y(Center);
+            if let Some(pp) = phase_picker {
+                top_row = top_row.push(pp);
+            }
+            col = col.push(top_row);
+        }
+        if let Some(pending) = &state.pending_blueprint {
+            col = col.push(
+                paper(
+                    row![
+                        label(format!(
+                            "Blueprint '{}' ready: {}",
+                            pending.name, pending.context
+                        ))
+                        .size(12)
+                        .width(Fill),
+                        primary("Run", msg(A::RunPendingBlueprint)),
+                        quiet("Dismiss", msg(A::DismissPendingBlueprint)),
+                    ]
+                    .spacing(6)
+                    .align_y(Center),
+                    SELECTED,
+                )
+                .padding([5, 8])
+                .width(Fill),
+            );
+        }
+        let orch_cfg = state
+            .orchestrator
+            .for_provider_endpoint(self.profile.provider, &self.profile.url);
+        if let Some(strip) = self.goal_strip(&orch_cfg) {
+            col = col.push(strip)
+        }
+        // Keep the composer in the same widget slot as command suggestions open and close.
+        let mut messages = column![self.transcript(theme)].height(Fill);
+        if let Some(menu) = self.suggestions() {
+            messages = messages.push(menu);
+        }
+        col = col.push(messages).push(self.composer(compact));
+        container(col.max_width(READING_WIDTH))
+            .center_x(Fill)
+            .height(Fill)
+            .into()
+    }
+
+    fn composer(&self, compact: bool) -> View<'_> {
+        let mut form = column![].spacing(6);
+        if let Some(snapshot) = &self.snapshot {
+            form = form.push(
+                row![
+                    label(format!("Attached {} bytes", snapshot.json().len())).size(13),
+                    quiet("Remove", msg(A::Detach))
+                ]
+                .spacing(8)
+                .align_y(Center),
+            );
+        }
+        let mut editor = text_editor(&self.editor)
+            .placeholder("Write a message or type / for commands")
+            .font(FACE)
+            .size(15)
+            .key_binding(self.command_key())
+            .line_height(1.45)
+            .height(if compact { 60 } else { 78 })
+            .padding(8)
+            .style(|theme: &Theme, status| {
+                let mut style = text_editor::default(theme, status);
+                style.background = surface(theme, WHITE).into();
+                style.border = Border::default().rounded(6);
+                style.placeholder = muted_color(theme);
+                style
+            });
+        let editable = self.pending.is_none() && self.pending_tools.is_none();
+        if editable {
+            editor = editor.on_action(|a| msg(A::Edit(a)));
+        }
+        let bytes = self.context_bytes();
+        let mut actions = row![
+            quiet("Attach", msg(A::Page(Page::Context))),
+            quiet("🎯 Goals", msg(A::Page(Page::Goals))),
+            label(format!("{} / {} bytes", bytes, self.profile.context))
+                .size(12)
+                .tone(MUTED)
+                .width(Fill)
+                .align_x(iced::Right),
+        ]
+        .spacing(12)
+        .align_y(Center);
+        if editable {
+            actions = actions.push(primary("Send", msg(A::Send)));
+        } else if self.pending.is_some() && self.outgoing.is_some() {
+            actions = actions.push(primary("Stop", msg(A::Stop)));
+        }
+        container(form.push(editor).push(hline()).push(actions))
+            .width(Fill)
+            .padding(8)
+            .style(|theme| container::Style {
+                background: Some(surface(theme, WHITE).into()),
+                border: Border::default()
+                    .rounded(12)
+                    .width(1)
+                    .color(surface(theme, LINE)),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn context_view(&self, state: &State) -> View<'_> {
+        let specs = all_tool_specs();
+        let total_tools = specs.len();
+        let filter = state.tool_filter.trim().to_ascii_lowercase();
+        let mut col = column![permissions_link()].spacing(8).width(Fill);
+        let mut catalog = column![
+            row![
+                bold(format!("Kibo Agent Tools ({total_tools})")).width(Fill),
+                quiet(
+                    if state.show_tool_catalog {
+                        "Hide list"
+                    } else {
+                        "Show list"
+                    },
+                    msg(A::ToggleToolCatalog)
+                )
+            ]
+            .align_y(Center),
+            label("Live tools backed directly by Kibo's Proxy, Repeater, Intruder, and Memory.")
+                .size(12)
+                .tone(MUTED),
+        ]
+        .spacing(6);
+        if state.show_tool_catalog {
+            catalog = catalog.push(field(
+                "Filter tools (e.g. memory, proxy, repeater, intruder)...",
+                &state.tool_filter,
+                |q| msg(A::FilterTools(q)),
+            ));
+            let mut list = column![].spacing(4).width(Fill);
+            let mut shown = 0usize;
+            for spec in specs {
+                if !filter.is_empty()
+                    && !spec.name.to_ascii_lowercase().contains(&filter)
+                    && !spec.description.to_ascii_lowercase().contains(&filter)
+                {
+                    continue;
+                }
+                shown += 1;
+                let tag = risk_tag(spec.risk);
+                list = list.push(
+                    row![
+                        label(format!("[{tag}]")).size(11).tone(MUTED).width(52),
+                        column![
+                            bold(spec.name).size(12),
+                            label(spec.description).size(11).tone(MUTED),
+                        ]
+                        .spacing(1)
+                        .width(Fill),
+                    ]
+                    .spacing(6),
+                );
+            }
+            if shown == 0 {
+                list = list.push(label("No tools match your filter.").size(12).tone(MUTED));
+            }
+            catalog = catalog
+                .push(
+                    label(format!("Showing {shown} of {total_tools} tools"))
+                        .size(11)
+                        .tone(MUTED),
+                )
+                .push(scrollable(list).height(240));
+        }
+        col = col
+            .push(paper(catalog, BG).padding(10).width(Fill))
+            .push(hline())
+            .push(bold("Project context"))
+            .push(label(
+                "Choose metadata to preview and attach. Request bodies, URLs and cookies stay out of the snapshot.",
+            ));
+        for (scope, name) in SCOPES {
+            let mut r = row![
+                checkbox(self.scopes.contains(&scope))
+                    .label(name)
+                    .on_toggle(move |v| msg(A::Toggle(scope, v))),
+                space().width(Fill)
+            ]
+            .align_y(Center)
+            .spacing(4);
+            if let Some(older) = self.snapshot.as_ref().and_then(|s| s.older(scope)) {
+                r = r.push(btn("Older", msg(A::Preview(older))));
+            }
+            col = col.push(r.push(btn("Open", msg(A::Navigate(scope)))));
+        }
+        col = col
+            .push(
+                row![
+                    label("Repeater / Intruder tab"),
+                    input("1", &self.tab, Field::Tab).width(76)
+                ]
+                .spacing(6)
+                .align_y(Center),
+            )
+            .push(
+                row![
+                    btn("Preview latest", msg(A::Preview(Cursor::default()))),
+                    btn("Detach", msg(A::Detach))
+                ]
+                .spacing(6),
+            );
+        if let Some(doc) = &self.snapshot {
+            col = col
+                .push(scrollable(label(doc.json())).height(130))
+                .push(primary("Use in chat", msg(A::Page(Page::Chat))));
+        }
+        col = col
+            .push(hline())
+            .push(btn("Compare last two HTTP responses", msg(A::Compare)))
+            .push(bold("Local QA check"))
+            .push(label(
+                "Enter a loopback URL or leave blank to check the previewed local Repeater tab.",
+            ))
+            .push(input(
+                "http://127.0.0.1:port/path",
+                &self.check,
+                Field::Check,
+            ));
+        if let Some(call) = &self.confirmation {
+            col = col
+                .push(label(format!("{} {}", call.method, call.url)))
+                .push(
+                    row![
+                        primary("Run once", msg(A::Confirm)),
+                        btn("Cancel", msg(A::Cancel))
+                    ]
+                    .spacing(6),
+                );
+        } else {
+            col = col.push(btn("Preview request", msg(A::Inspect)));
+        }
+        detail_page("Tools & context", col)
+    }
+
+    fn examples_view<'a>(&'a self, state: &'a State, project: &'a kibo::Project) -> View<'a> {
+        let first_scope = project
+            .scope
+            .rules()
+            .iter()
+            .find(|r| r.enabled && !r.exclude)
+            .map(|r| r.prefix());
+        let raw_target = state.workflow_target.trim();
+        let target = if !raw_target.is_empty() {
+            raw_target.to_owned()
+        } else if let Some(rule) = first_scope {
+            rule.to_owned()
+        } else {
+            "https://target.example".to_owned()
+        };
+        let scope_note = match first_scope {
+            Some(rule) => format!("Active scope rule: {rule}"),
+            None => "No Target Scope configured yet. Add a target URL below before using --auto."
+                .to_owned(),
+        };
+
+        let command_card = |heading: &'static str, note: &'static str, cmd: String| -> View<'a> {
+            let copy_cmd = cmd.clone();
+            let use_cmd = cmd.clone();
+            card(
+                column![
+                    row![
+                        bold(heading).size(13).width(Fill),
+                        quiet("Copy", M::Copy(copy_cmd)),
+                        primary("Use in chat", msg(A::UseExampleCommand(use_cmd))),
+                    ]
+                    .spacing(6)
+                    .align_y(Center),
+                    label(note).size(12).tone(MUTED),
+                    paper(mono(cmd).size(12), BG).padding(8).width(Fill),
+                ]
+                .spacing(6),
+            )
+            .width(Fill)
+            .into()
+        };
+
+        let add_scope_msg = msg(A::AddWorkflowScopeTarget);
+        let setup = panel(
+            column![
+                bold("Before running automated loops").size(14),
+                label("1. Turn off Save locally (chats.json) for agent workflows; redacted SQLite history stays available separately.").size(12),
+                label("2. Add your target URL to Target > Scope so --auto and autonomous modes are allowed.").size(12),
+                label("3. Clicking Use in chat inserts the command into the composer for review without sending automatically.").size(12),
+                hline(),
+                row![
+                    field(
+                        "https://target.example",
+                        &state.workflow_target,
+                        |u| msg(A::WorkflowTarget(u)),
+                    )
+                    .on_submit(add_scope_msg.clone()),
+                    btn("Add to Scope", add_scope_msg),
+                ]
+                .spacing(6)
+                .align_y(Center),
+                label(scope_note).size(12).tone(MUTED),
+            ]
+            .spacing(6),
+        );
+
+        let full_goal_prompt = format!(
+            "/goal Run the full autonomous testing loop for {target}:\n\
+1. Check find_memory, read_memory(action=\"coverage\"), and find_web_memory.\n\
+2. Map traffic with search_http_proxy, search_websocket_proxy, get_http_full, and get_websocket_full.\n\
+3. Sync web memory (sync_history -> extract_js), call fetch_web_assets while remaining_pending decreases (and explicit urls for chunk maps or bootloaders), then run save_web_memory(action=\"sync_index\").\n\
+4. Inspect JS via read_web_memory (stats, coverage, outline, extract, search_index, js_symbols, callers/callees/js_trace) and save compact facts/nodes/edges in save_memory using URL:line:col pointers only.\n\
+5. For each not_tested cell in read_memory(action=\"coverage\"): lock with save_memory(action=\"record_test\", status=\"testing\"), test via Repeater/Group/Intruder against baseline, and settle with status=\"vuln|refuted|skipped\", evidence_ref, and notes.\n\
+6. Once all cells finish and budget remains, run passive discovery and hidden-path Intruder checks with baseline_request: true.\n\
+7. Keep looping until complete or genuinely blocked (click-crawl, second account, or scope expansion needed)."
+        );
+
+        let col = column![
+            row![
+                btn("Chat commands", msg(A::Page(Page::Help))),
+                btn("Workflow help", msg(A::Page(Page::WorkflowHelp))),
+                btn("Open Workflow", msg(A::Page(Page::Goals))),
+            ]
+            .spacing(6),
+            setup,
+            title("1. Orchestrator loop (full & phased)").size(16),
+            label("Each /workflow run preset automatically switches the active Orchestrator phase and tool allowlist.").size(12).tone(MUTED),
+            command_card(
+                "Full engagement (all phases)",
+                "Runs the complete preset across recon, testing, and verification.",
+                format!("/workflow run pentest-full-engagement {target} --auto"),
+            ),
+            command_card(
+                "Phase 1A — Passive recon (10 tools)",
+                "Zero outbound network requests: Memory, Proxy, and Web Memory only.",
+                format!("/workflow run pentest-recon-scope {target} --auto"),
+            ),
+            command_card(
+                "Phase 1B — Recon + fetch JS/CDN (11 tools)",
+                "Adds unauthenticated fetch_web_assets (no Cookie/Authorization) for bundles, chunk maps, and bootloaders.",
+                format!("/workflow run pentest-recon-fetch {target} --auto"),
+            ),
+            command_card(
+                "Phase 2 — Testing matrix loop (all 27 tools)",
+                "Tests coverage cells via Repeater, single-packet groups, and Intruder with record_test settlement guard.",
+                format!("/workflow run pentest-testing-loop {target} --auto"),
+            ),
+            command_card(
+                "Phase 3 — Discovery expansion (20 tools)",
+                "Optional passive subdomain extraction and contextual hidden-path Intruder fuzzing with soft-404 baseline.",
+                format!("/workflow run pentest-discovery-expansion {target} --auto"),
+            ),
+            hline(),
+            title("2. Manual /goal template (all-in-one)").size(16),
+            label("Use when the phase selector is set to Full (All tools) or Testing (Matrix).").size(12).tone(MUTED),
+            command_card(
+                "All-in-one autonomous loop",
+                "Explicit step-by-step instructions covering memory, proxy, web memory, JS AST, matrix settlement, and expansion.",
+                full_goal_prompt,
+            ),
+            hline(),
+            title("3. Execution mode & workflow helpers").size(16),
+            command_card(
+                "Auto in scope",
+                "Runs tools automatically inside Target Scope while blocking out-of-scope and destructive routes.",
+                "/workflow policy in_scope_auto".to_owned(),
+            ),
+            command_card(
+                "YOLO mode (auto_test)",
+                "Maximum autonomous execution inside Target Scope with Hardline Safety Floor and budgets enabled.",
+                "/workflow policy auto_test".to_owned(),
+            ),
+            command_card(
+                "Ask first (manual)",
+                "Safe default: read-only tools run automatically; active actions ask for approval.",
+                "/workflow policy manual".to_owned(),
+            ),
+            command_card(
+                "List workflow presets",
+                "Shows all available pentest workflow preset names.",
+                "/workflow list".to_owned(),
+            ),
+            command_card(
+                "Workflow help",
+                "Opens the workflow reference and self-check view.",
+                "/workflow help".to_owned(),
+            ),
+            hline(),
+            title("4. Session & context helpers").size(16),
+            command_card(
+                "Compact context",
+                "Summarizes older turns locally while keeping the full history.",
+                "/compact".to_owned(),
+            ),
+            command_card(
+                "Clear active context",
+                "Excludes earlier turns from the next prompt while retaining saved history.",
+                "/clear".to_owned(),
+            ),
+            command_card(
+                "List chat commands",
+                "Opens the full slash command reference.",
+                "/help".to_owned(),
+            ),
+        ]
+        .spacing(10)
+        .width(Fill);
+        detail_page("Example commands", col)
+    }
+}
+
+/// Optional short plain-language overrides for the Tool permissions guide.
+/// The guide always iterates `all_tool_specs()` directly, falling back to
+/// `spec.description` for any tool without an entry here.
+fn tool_permission_note(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "read_memory" => "Reads or queries global LZ4-compressed target memory (.kmem.lz4).",
+        "find_memory" => "Searches across all stored global target memories.",
+        "save_memory" => "Saves facts, lessons, matrix verdicts, or graph nodes/edges to .kmem.lz4.",
+        "save_web_memory" => "Captures raw HTTP bytes and JS assets into project web memory.",
+        "fetch_web_assets" => "Fetches unauthenticated external JS/CDN assets into web memory.",
+        "read_web_memory" => "Queries project web memory, SQLite index, and JS AST call graph.",
+        "find_web_memory" => "Metadata-only search across all targets in project web memory.",
+        "search_http_proxy" => "Searches HTTP proxy history and returns compact {id, host} matches.",
+        "search_websocket_proxy" => "Searches WebSocket proxy history and returns compact {id, host} matches.",
+        "get_http_full" => "Returns the full HTTP request and response for a history id.",
+        "get_websocket_full" => "Returns WebSocket handshake and decoded UTF-8 frames for a history id.",
+        "set_http_to_repeater" => "Sends an HTTP history item to Repeater with chat docked on the left.",
+        "set_websocket_to_repeater" => "Sends a WebSocket history item to Repeater with chat docked on the left.",
+        "edit_repeater_request" => "Edits an HTTP Repeater request surgically (header/query/body/replace/raw).",
+        "send_repeater_http" => "Sends an HTTP Repeater tab by its 1-based tab number.",
+        "send_repeater_websocket" => "Sends the draft frame on a connected WebSocket Repeater tab.",
+        "create_repeater_group" => "Groups HTTP Repeater tabs by 1-based tab id for synchronized sending.",
+        "send_group_single_packet" => "Sends a Repeater group together using single-packet (H2) or parallel send (H1).",
+        "set_http_to_intruder" => "Opens an Intruder tab from HTTP history or raw request with chat docked left.",
+        "list_intruder_tabs" => "Lists open Intruder tabs with 1-based id, positions, and estimated requests.",
+        "configure_intruder" => "Configures positions, attack_type, payload generators/processors, grep, and options.",
+        "start_intruder" => "Runs an Intruder tab inside the isolated worker sandbox (optional max_requests cap).",
+        "list_intruder_attacks" => "Lists active and retained Intruder attacks with progress and sandbox PID.",
+        "control_intruder" => "Pauses, resumes, or stops a running Intruder attack.",
+        "await_engine_task" => "Waits until an Intruder attack finishes or times out, returning a summary.",
+        "get_intruder_results" => "Reads paginated Intruder rows with baseline #0, deltas, grep columns, and filters.",
+        "get_intruder_result_detail" => "Reads full request/response and grep values for one Intruder row (0=baseline).",
+        _ => return None,
+    })
+}

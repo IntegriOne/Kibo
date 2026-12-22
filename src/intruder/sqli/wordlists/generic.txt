@@ -1,0 +1,25 @@
+# Tab-separated lines: title, error (label, regular expression) and probe
+# (technique, context, pair, role, delay, priority, note, payload).
+# Priority 1 is the most likely to show something, 9 the least; lists run from 1 up.
+# Detection only: no second statement, no data read, delays of 3 seconds.
+title	Any database
+error	SQL syntax error	SQL syntax|syntax error|unexpected end of SQL command
+error	SQLSTATE error	SQLSTATE\[|SQLSTATE=
+error	ODBC or JDBC error	ODBC|JDBC|java\.sql\.SQLException
+error	Unclosed quote	unclosed quotation mark|quoted string not properly terminated|unterminated quoted string
+probe	ERROR	single				1	a lone single quote ends the string	'
+probe	ERROR	double				2	a lone double quote ends the string	"
+probe	ERROR	single				3	a quote and a bracket close a bracketed value	')
+probe	ERROR	double				4	a double quote and a bracket close a bracketed value	")
+probe	ERROR	number				4	a stray bracket breaks a number	1)
+probe	ERROR	single				5	a backslash can swallow the closing quote	\
+probe	BOOLEAN	number	gen-num	TRUE		1	a condition that is true	 AND 1=1
+probe	BOOLEAN	number	gen-num	FALSE		1	a condition that is false	 AND 1=2
+probe	BOOLEAN	single	gen-single	TRUE		1	a true condition after a quote	' AND '1'='1
+probe	BOOLEAN	single	gen-single	FALSE		1	a false condition after a quote	' AND '1'='2
+probe	BOOLEAN	double	gen-double	TRUE		2	a true condition after a double quote	" AND "1"="1
+probe	BOOLEAN	double	gen-double	FALSE		2	a false condition after a double quote	" AND "1"="2
+probe	BOOLEAN	single	gen-single-c	TRUE		3	a true condition, the rest of the query commented out	' AND 1=1-- -
+probe	BOOLEAN	single	gen-single-c	FALSE		3	a false condition, the rest of the query commented out	' AND 1=2-- -
+probe	BOOLEAN	number	gen-num-c	TRUE		3	a true condition on a number, the rest commented out	 AND 1=1-- -
+probe	BOOLEAN	number	gen-num-c	FALSE		3	a false condition on a number, the rest commented out	 AND 1=2-- -

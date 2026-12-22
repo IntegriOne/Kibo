@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Kibo
+Comment=Inspect HTTP projects in Kibo
+Exec=/usr/local/bin/kibo
+Icon=kibo
+Terminal=false
+Categories=Development;Network;

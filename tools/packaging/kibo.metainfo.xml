@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.integrione.kibo</id>
+  <name>Kibo</name>
+  <summary>Local-first desktop security research and web testing suite</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <description>
+    <p>
+      Kibo is a native Rust desktop workspace for authorized web security testing,
+      featuring an intercepting HTTP/HTTPS/WebSocket proxy, Repeater, Intruder,
+      Race sender, Spider, Scanner, OAST Collaborator, Sequencer, Decoder,
+      Comparer, reporting, and MCP integration.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/IntegriOne/Kibo</url>
+  <url type="bugtracker">https://github.com/IntegriOne/Kibo/issues</url>
+  <categories>
+    <category>Development</category>
+    <category>Security</category>
+    <category>Network</category>
+  </categories>
+  <launchable type="desktop-id">kibo.desktop</launchable>
+  <provides>
+    <binary>kibo</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+</component>
