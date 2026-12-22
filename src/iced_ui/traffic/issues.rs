@@ -801,11 +801,11 @@ impl App {
                     .width(Fill),
                     label(status_text).size(11.5).tone(Color::from_rgb8(130, 130, 130)),
                     control(
-                        label("Aa").size(11.5).color(if state.search_case {
-                            on_accent(ACCENT)
+                        if state.search_case {
+                            label("Aa").size(11.5).on_accent_fg()
                         } else {
-                            INK
-                        }),
+                            label("Aa").size(11.5).tone(INK)
+                        },
                         send(Action::SearchCase(!state.search_case)),
                         if state.search_case { ACCENT } else { CLEAR },
                     )

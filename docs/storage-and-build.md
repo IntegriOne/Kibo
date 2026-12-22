@@ -90,9 +90,13 @@ Runs on pushes to `main`, `ci/**`, pull requests to `main`, and `workflow_dispat
 - **Windows portable `.exe`:** `build-rust.cmd` → `dist\kibo.exe`
 - **Unix portable binary:** `sh build-sandbox.sh` → `dist/kibo`
 - **Native installers (`tools/package.py`):**
-  - **Windows x64:** WiX 3.14 (`tools/packaging/windows.wxs`) → `kibo-<version>-x64.msi` (per-user install under `LocalAppData\Programs\Kibo`, Start Menu shortcut, `.osrust` file association) + `.sha256`
-  - **Linux:** `dpkg-deb` + `dpkg-shlibdeps` → `kibo_<version>-1_<arch>.deb`, and `rpmbuild` (`tools/packaging/kibo.spec`) → `kibo-<version>-1.<arch>.rpm` (both install `/opt/kibo/kibo`, symlink `/usr/local/bin/kibo`, `.desktop`, icon, license) + `.sha256`
-  - **macOS:** Bundles `Kibo.app` (`iconutil`, `Info.plist`) + `pkgbuild` → `kibo-<version>-<arch>.pkg` (supports optional Developer ID signing & `notarytool` notarization) + `.sha256`
+  - **Windows x64:** WiX 3.14 (`tools/packaging/windows.wxs`) → `kibo-<version>-x64.msi` + versioned portable `kibo-<version>-windows-x86_64.exe` (per-user install under `LocalAppData\Programs\Kibo`, Start Menu shortcut, `.osrust` file association) + `.sha256`.
+  - **Windows ARM64:** WiX v4 CLI (`tools/packaging/windows-arm64.wxs`, `-arch arm64`, `WixToolset.UI.wixext`) → `kibo-<version>-arm64.msi` + versioned portable `kibo-<version>-windows-aarch64.exe` + `.sha256`.
+  - **Optional Windows Authenticode signing:** Runs `signtool.exe` when `KIBO_WIN_CERT_PFX` and `KIBO_WIN_CERT_PASSWORD` are set (decoded from `KIBO_WIN_CERT_B64` in CI and removed in an `always()` cleanup step).
+  - **Linux:** `dpkg-deb` + `dpkg-shlibdeps` → `kibo_<version>-1_<arch>.deb`, `rpmbuild` (`tools/packaging/kibo.spec`) → `kibo-<version>-1.<arch>.rpm`, and versioned portable `kibo-<version>-linux-<arch>` + `.sha256`.
+  - **macOS:** Bundles `Kibo.app` (`iconutil`, `Info.plist`) + `pkgbuild` → `kibo-<version>-<arch>.pkg` and versioned portable `kibo-<version>-macos-<arch>` (supports optional Developer ID signing & `notarytool` notarization) + `.sha256`.
 
-### Release Workflow Status
-`.github/workflows/release.yml` triggers on `v*` tags and `workflow_dispatch`, currently building Linux (`kibo` + `.rpm`), Windows x64/ARM64 (`kibo.exe`), and macOS ARM64 (`kibo`) as Actions artifacts with SHA-256 checksums. Wiring `.msi`, `.deb`, and automatic GitHub Releases publishing is tracked on [ROADMAP.md](../ROADMAP.md).
+### Release Workflow (`.github/workflows/release.yml`)
+- Pins Linux builds to **`ubuntu-26.04`** LTS, Windows x64 to **`windows-2025-vs2026`**, Windows ARM64 to **`windows-11-arm`**, and macOS to **`macos-latest`**.
+- Runs `tools/verify_packaging.py` and `tools/package.py` on every matrix runner, uploads versioned artifacts (`retention-days: 14`) for `workflow_dispatch` dry-runs, and on `v*` tags generates a unified **`SHA256SUMS.txt`** and publishes all installers and portable binaries directly to **GitHub Releases** via `softprops/action-gh-release@v3`.
+- Signing and notarization secrets are optional: unsigned / ad-hoc builds succeed when secrets are unset, and temporary certificates/keychains are always cleaned up afterwards.

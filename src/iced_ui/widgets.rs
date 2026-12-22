@@ -8,15 +8,40 @@ pub(super) const BOLD: Font = Font {
     weight: iced::font::Weight::Bold,
     ..FACE
 };
-pub const INK: Color = Color::from_rgb8(43, 43, 43);
-/// Primary Kibo brand accent (`#EEDEC5`, warm sand/cream).
+/// Primary espresso-charcoal reading ink (`#241C16`) for light mode.
+pub const INK: Color = Color::from_rgb8(0x24, 0x1C, 0x16);
+/// Primary Kibo brand accent in dark mode (`#EEDEC5`, warm sand).
 pub const ACCENT: Color = Color::from_rgb8(0xEE, 0xDE, 0xC5);
-pub const BG: Color = Color::from_rgb8(251, 251, 251);
-pub const HEAD: Color = Color::from_rgb8(238, 238, 238);
-pub const LINE: Color = Color::from_rgb8(223, 223, 223);
-pub const SELECTED: Color = Color::from_rgb8(243, 237, 226);
+/// Primary Kibo brand accent in light mode (`#4A3321`, espresso brown).
+pub const ACCENT_LIGHT: Color = Color::from_rgb8(0x4A, 0x33, 0x21);
+const ACCENT_LIGHT_HOVER: Color = Color::from_rgb8(0x38, 0x25, 0x17);
+const ACCENT_DARK_HOVER: Color = Color::from_rgb8(0xF6, 0xEC, 0xDC);
+/// Dominant light-mode reading canvas (`#FAF8F4`, warm ivory).
+pub const BG: Color = Color::from_rgb8(0xFA, 0xF8, 0xF4);
+/// Structural light-mode chrome (`#EDE8DF`, warm linen).
+pub const HEAD: Color = Color::from_rgb8(0xED, 0xE8, 0xDF);
+/// Warm hairline border/divider (`#D6CEC2`).
+pub const LINE: Color = Color::from_rgb8(0xD6, 0xCE, 0xC2);
+/// Subtle sand-stone row selection/hover (`#E6DDD0`).
+pub const SELECTED: Color = Color::from_rgb8(0xE6, 0xDD, 0xD0);
+/// Elevated card/input surface in light mode (`#FFFFFF`).
 pub const WHITE: Color = Color::WHITE;
 pub const CLEAR: Color = Color::TRANSPARENT;
+/// Deep warm charcoal reading canvas (`#1F1C19`) in dark mode.
+pub const DARK_BG: Color = Color::from_rgb8(0x1F, 0x1C, 0x19);
+/// Elevated dark card/input surface (`#27231F`).
+const DARK_CARD: Color = Color::from_rgb8(0x27, 0x23, 0x1F);
+/// Structural dark-mode chrome (`#2F2A25`, warm slate).
+const DARK_HEAD: Color = Color::from_rgb8(0x2F, 0x2A, 0x25);
+/// Dark-mode hairline border (`#433C35`).
+const DARK_LINE: Color = Color::from_rgb8(0x43, 0x3C, 0x35);
+/// Dark-mode selection/hover (`#3B332A`, warm umber).
+const DARK_SELECTED: Color = Color::from_rgb8(0x3B, 0x33, 0x2A);
+/// Primary dark-mode reading ink (`#E8E2D8`).
+pub const DARK_INK: Color = Color::from_rgb8(0xE8, 0xE2, 0xD8);
+/// Secondary muted ink matched to the warm palette.
+const MUTED_LIGHT: Color = Color::from_rgb8(0x5E, 0x53, 0x48);
+const MUTED_DARK: Color = Color::from_rgb8(0xA6, 0x9D, 0x91);
 
 fn logo_handle(size: u32) -> image::Handle {
     use std::sync::LazyLock;
@@ -60,15 +85,15 @@ pub fn surface(theme: &iced::Theme, c: Color) -> Color {
         return c;
     }
     if c == WHITE {
-        theme.palette().background
+        DARK_CARD
     } else if c == BG {
-        Color::from_rgb8(51, 51, 51)
+        theme.palette().background
     } else if c == HEAD {
-        Color::from_rgb8(66, 66, 68)
+        DARK_HEAD
     } else if c == LINE {
-        Color::from_rgb8(87, 87, 90)
+        DARK_LINE
     } else if c == SELECTED {
-        Color::from_rgb8(72, 60, 48)
+        DARK_SELECTED
     } else if c == Color::from_rgb8(202, 218, 240) {
         Color::from_rgb8(44, 81, 117)
     } else if c.r.min(c.g).min(c.b) > 0.72 {
@@ -83,6 +108,7 @@ pub fn surface(theme: &iced::Theme, c: Color) -> Color {
 }
 pub trait ThemedText {
     fn tone(self, c: Color) -> Self;
+    fn on_accent_fg(self) -> Self;
 }
 impl ThemedText for Text<'_> {
     fn tone(self, c: Color) -> Self {
@@ -92,20 +118,25 @@ impl ThemedText for Text<'_> {
                 theme.palette().text
             } else if c == ACCENT {
                 let p = theme.palette().primary;
-                if dark {
+                if dark && luminance(p) < 0.25 {
                     Color::from_rgb(0.54 + p.r * 0.46, 0.54 + p.g * 0.46, 0.54 + p.b * 0.46)
-                } else if luminance(p) > 0.55 {
-                    // Light accent fills like #EEDEC5 need a darker warm ink for readable links/text on light backgrounds.
+                } else if !dark && luminance(p) > 0.55 {
+                    // Light custom accent fills need darker ink for readable text/links on light canvas.
                     Color::from_rgb(p.r * 0.47, p.g * 0.37, p.b * 0.25)
                 } else {
                     p
                 }
-            } else if dark && c == Color::from_rgb8(107, 107, 107) {
-                Color::from_rgb8(175, 175, 175)
+            } else if c == Color::from_rgb8(107, 107, 107) {
+                if dark { MUTED_DARK } else { MUTED_LIGHT }
             } else {
                 c
             };
             text::Style { color: Some(color) }
+        })
+    }
+    fn on_accent_fg(self) -> Self {
+        self.style(|theme: &iced::Theme| text::Style {
+            color: Some(on_accent(theme.palette().primary)),
         })
     }
 }
@@ -194,7 +225,14 @@ pub fn control<'a>(content: impl Into<View<'a>>, msg: Message, base: Color) -> B
             let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let bg = if hot {
                 if base == ACCENT {
-                    theme.palette().primary.scale_alpha(0.87)
+                    let p = theme.palette().primary;
+                    if p == ACCENT_LIGHT {
+                        ACCENT_LIGHT_HOVER
+                    } else if p == ACCENT {
+                        ACCENT_DARK_HOVER
+                    } else {
+                        p.scale_alpha(0.87)
+                    }
                 } else {
                     SELECTED
                 }
@@ -421,11 +459,51 @@ pub fn severity(level: &str) -> usize {
     }
 }
 pub const SEVERITIES: [Color; 4] = [
-    Color::from_rgb8(218, 27, 61),
-    Color::from_rgb8(255, 104, 51),
-    ACCENT,
-    Color::from_rgb8(170, 170, 170),
+    Color::from_rgb8(0xA6, 0x26, 0x39),
+    Color::from_rgb8(0x9A, 0x5B, 0x0A),
+    Color::from_rgb8(0x1E, 0x5F, 0x8A),
+    Color::from_rgb8(0x8A, 0x81, 0x77),
 ];
+
+#[test]
+fn warm_palette_has_high_contrast_in_light_and_dark_modes() {
+    fn ratio(a: Color, b: Color) -> f32 {
+        let la = luminance(a);
+        let lb = luminance(b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    // Light mode: Espresso #4A3321 on Warm Ivory #FAF8F4, white button label on Espresso.
+    assert!(ratio(ACCENT_LIGHT, BG) >= 7.0, "light accent contrast too low");
+    assert!(ratio(INK, BG) >= 12.0, "light ink contrast too low");
+    assert_eq!(on_accent(ACCENT_LIGHT), WHITE);
+    assert!(ratio(WHITE, ACCENT_LIGHT) >= 7.0, "white on light accent too low");
+    assert_ne!(BG, HEAD);
+    assert_ne!(HEAD, LINE);
+
+    // Dark mode: Warm Sand #EEDEC5 on Deep Charcoal #1F1C19, dark button label on Sand.
+    assert!(ratio(ACCENT, DARK_BG) >= 7.0, "dark sand accent contrast too low");
+    assert!(ratio(DARK_INK, DARK_BG) >= 10.0, "dark ink contrast too low");
+    assert_eq!(on_accent(ACCENT), Color::from_rgb8(28, 28, 28));
+    assert!(ratio(on_accent(ACCENT), ACCENT) >= 7.0, "ink on dark sand accent too low");
+
+    // Theme polarity through Preferences.
+    let mut prefs = crate::settings::Preferences::default();
+    prefs.dark = false;
+    let light = prefs.theme();
+    assert_eq!(light.palette().primary, ACCENT_LIGHT);
+    assert_eq!(light.palette().background, BG);
+    assert_eq!(surface(&light, ACCENT), ACCENT_LIGHT);
+    assert_eq!(surface(&light, HEAD), HEAD);
+
+    prefs.dark = true;
+    let dark = prefs.theme();
+    assert_eq!(dark.palette().primary, ACCENT);
+    assert_eq!(dark.palette().background, DARK_BG);
+    assert_eq!(surface(&dark, ACCENT), ACCENT);
+    assert_eq!(surface(&dark, WHITE), DARK_CARD);
+    assert_eq!(surface(&dark, HEAD), DARK_HEAD);
+}
 
 #[test]
 fn app_logo_reuses_decoded_pixels_across_redraws() {

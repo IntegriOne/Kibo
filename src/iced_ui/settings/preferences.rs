@@ -27,8 +27,13 @@ impl Accent {
         format!("#{r:02X}{g:02X}{b:02X}")
     }
 
+    pub fn hex_for(self, dark: bool) -> String {
+        let [r, g, b, _] = self.color_for(dark).into_rgba8();
+        format!("#{r:02X}{g:02X}{b:02X}")
+    }
+
     pub fn from_rgb(rgb: [u8; 3]) -> Self {
-        if rgb == [0xEE, 0xDE, 0xC5] {
+        if rgb == [0xEE, 0xDE, 0xC5] || rgb == [0x4A, 0x33, 0x21] {
             Self::Sand
         } else {
             Self::Custom(rgb)
@@ -42,6 +47,18 @@ impl Accent {
             Self::Red => Color::from_rgb8(170, 46, 60),
             Self::Custom([r, g, b]) => Color::from_rgb8(r, g, b),
             Self::Amber => Color::from_rgb8(147, 87, 10),
+        }
+    }
+    pub fn color_for(self, dark: bool) -> Color {
+        match self {
+            Self::Sand => {
+                if dark {
+                    ACCENT
+                } else {
+                    ACCENT_LIGHT
+                }
+            }
+            other => other.color(),
         }
     }
 }
@@ -328,17 +345,9 @@ impl Preferences {
             iced::Theme::Light
         }
         .palette();
-        palette.background = if self.dark {
-            Color::from_rgb8(43, 43, 43)
-        } else {
-            WHITE
-        };
-        palette.text = if self.dark {
-            Color::from_rgb8(197, 199, 200)
-        } else {
-            INK
-        };
-        palette.primary = self.accent.color();
+        palette.background = if self.dark { DARK_BG } else { BG };
+        palette.text = if self.dark { DARK_INK } else { INK };
+        palette.primary = self.accent.color_for(self.dark);
         iced::Theme::custom(
             format!(
                 "Kibo {:?} {}",

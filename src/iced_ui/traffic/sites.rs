@@ -512,11 +512,7 @@ impl canvas::Program<M> for FoldChevron {
 }
 
 fn selected_bg(theme: &iced::Theme) -> iced::Color {
-    if theme.extended_palette().is_dark {
-        iced::Color::from_rgb8(72, 60, 48)
-    } else {
-        iced::Color::from_rgb8(243, 237, 226)
-    }
+    surface(theme, SELECTED)
 }
 
 fn pill<'a>(text_val: impl Into<String>, fg: iced::Color, bg: iced::Color) -> View<'a> {

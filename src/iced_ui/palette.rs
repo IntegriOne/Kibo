@@ -153,39 +153,59 @@ impl App {
         }
         for (i, command) in matches.into_iter().enumerate() {
             let selected = i == self.palette_index;
-            let color = if selected { on_accent(ACCENT) } else { INK };
-            let secondary = if selected {
-                on_accent(ACCENT)
-            } else {
-                iced::Color::from_rgb8(107, 107, 107)
-            };
             let icon = if command.setting {
                 glyph("\u{e713}", "⚙", 16.)
             } else {
                 glyph("\u{e72a}", "→", 16.)
             };
-            let mut content = row![icon.tone(color)].align_y(Center).spacing(8);
+            let icon = if selected {
+                icon.on_accent_fg()
+            } else {
+                icon.tone(INK)
+            };
+            let mut content = row![icon].align_y(Center).spacing(8);
             let (main, path) = command
                 .name
                 .split_once(" > ")
                 .unwrap_or((&command.name, ""));
             if let Some(name) = main.strip_prefix("Go to ") {
-                content = content
-                    .push(label("Go to").tone(color))
-                    .push(bold(name.to_owned()).tone(color));
+                let prefix = if selected {
+                    label("Go to").on_accent_fg()
+                } else {
+                    label("Go to").tone(INK)
+                };
+                let target = if selected {
+                    bold(name.to_owned()).on_accent_fg()
+                } else {
+                    bold(name.to_owned()).tone(INK)
+                };
+                content = content.push(prefix).push(target);
             } else {
-                content = content.push(label(main.to_owned()).tone(color));
+                let caption = if selected {
+                    label(main.to_owned()).on_accent_fg()
+                } else {
+                    label(main.to_owned()).tone(INK)
+                };
+                content = content.push(caption);
             }
             if !path.is_empty() {
-                content = content.push(label(format!("> {path}")).tone(secondary));
+                let trail = if selected {
+                    label(format!("> {path}")).on_accent_fg()
+                } else {
+                    label(format!("> {path}")).tone(iced::Color::from_rgb8(107, 107, 107))
+                };
+                content = content.push(trail);
             }
             let key = crate::hotkey_actions::ACTIONS
                 .iter()
                 .find(|a| a.name == command.name)
                 .map_or(command.key, |a| self.settings.store.current.hotkeys.get(a));
-            content = content
-                .push(space().width(Fill))
-                .push(label(crate::platform::shortcut(key)).tone(secondary));
+            let shortcut = if selected {
+                label(crate::platform::shortcut(key)).on_accent_fg()
+            } else {
+                label(crate::platform::shortcut(key)).tone(iced::Color::from_rgb8(107, 107, 107))
+            };
+            content = content.push(space().width(Fill)).push(shortcut);
             list = list.push(
                 control(
                     container(content).center_y(30).padding([0, 10]),

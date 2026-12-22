@@ -603,7 +603,8 @@ impl Comparison {
                     .collect();
                 let mut sp = span(value);
                 if selected {
-                    sp = sp.color(on_accent(ACCENT)).background(ACCENT);
+                    let sel_bg = if dark { ACCENT } else { ACCENT_LIGHT };
+                    sp = sp.color(on_accent(sel_bg)).background(sel_bg);
                 } else {
                     sp = sp.background_maybe(diff_bg);
                 }
@@ -639,9 +640,10 @@ impl Comparison {
         for j in 0..HEX_WIDTH {
             if let Some(&byte) = slice.get(j) {
                 let (sel, kind) = styles[j];
+                let sel_bg = if dark { ACCENT } else { ACCENT_LIGHT };
                 let mut hex_span = span(format!("{byte:02x}"));
                 if sel {
-                    hex_span = hex_span.color(on_accent(ACCENT)).background(ACCENT);
+                    hex_span = hex_span.color(on_accent(sel_bg)).background(sel_bg);
                 } else {
                     hex_span = hex_span.background_maybe(diff_color(kind, dark));
                 }
@@ -651,7 +653,7 @@ impl Comparison {
                 let mut sep = span(" ");
                 if bridge {
                     if sel {
-                        sep = sep.background(ACCENT);
+                        sep = sep.background(sel_bg);
                     } else {
                         sep = sep.background_maybe(diff_color(kind, dark));
                     }
@@ -681,7 +683,8 @@ impl Comparison {
             let (sel, kind) = style;
             let mut sp = span(text);
             if sel {
-                sp = sp.color(on_accent(ACCENT)).background(ACCENT);
+                let sel_bg = if dark { ACCENT } else { ACCENT_LIGHT };
+                sp = sp.color(on_accent(sel_bg)).background(sel_bg);
             } else {
                 sp = sp.color(ascii_fg).background_maybe(diff_color(kind, dark));
             }

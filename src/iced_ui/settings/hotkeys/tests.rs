@@ -127,7 +127,10 @@ fn edit_records_without_running_actions_and_persists_the_conflict_resolution() {
 fn filter_matches_name_category_and_assigned_key() {
     let mut state = PageState::default();
     let mut bindings = Bindings::default();
-    assert_eq!(state.filtered(&bindings).count(), 193);
+    assert!(
+        state.filtered(&bindings).eq(ACTIONS.iter().enumerate()),
+        "an empty filter should show every registered action in order"
+    );
     bindings.validate().unwrap();
     bindings.assign(&ACTIONS[0], "Ctrl+Alt+F8".into());
     let visible = crate::platform::shortcut("Ctrl+Alt+F8");

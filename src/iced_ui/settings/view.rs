@@ -633,8 +633,8 @@ impl Settings {
                     container(space())
                         .width(19)
                         .height(17)
-                        .style(move |_| container::background(p.accent.color())),
-                    label(p.accent.hex())
+                        .style(move |_| container::background(p.accent.color_for(p.dark))),
+                    label(p.accent.hex_for(p.dark))
                 ]
                 .spacing(8)
                 .align_y(Center),

@@ -2554,9 +2554,12 @@ fn window_side_panel<'a>(
         ("×", "Close panel", Event::HidePanel, false),
     ] {
         let close = matches!(event, Event::HidePanel);
-        let icon = label(mark)
-            .size(if close { 21 } else { 16 })
-            .tone(if selected { on_accent(ACCENT) } else { INK });
+        let icon = label(mark).size(if close { 21 } else { 16 });
+        let icon = if selected {
+            icon.on_accent_fg()
+        } else {
+            icon.tone(INK)
+        };
         header = header.push(tooltip(
             control(
                 container(icon).center_x(26).center_y(21),

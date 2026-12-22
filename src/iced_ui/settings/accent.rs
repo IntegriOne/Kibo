@@ -272,15 +272,13 @@ impl canvas::Program<M> for Area<'_> {
 
 fn sample(color: Color, dark: bool) -> View<'static> {
     let (bg, ink, line) = if dark {
-        (
-            Color::from_rgb8(43, 43, 43),
-            WHITE,
-            Color::from_rgb8(85, 85, 85),
-        )
+        (DARK_BG, DARK_INK, Color::from_rgb8(0x43, 0x3C, 0x35))
     } else {
-        (WHITE, INK, LINE)
+        (BG, INK, LINE)
     };
-    let accent = if dark {
+    let accent = if color == ACCENT && !dark {
+        ACCENT_LIGHT
+    } else if dark {
         Color::from_rgb(
             (color.r * 1.25).min(1.),
             (color.g * 1.25).min(1.),

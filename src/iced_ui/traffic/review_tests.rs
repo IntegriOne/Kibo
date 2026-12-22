@@ -117,6 +117,7 @@ fn organizer_quick_search_is_separate_from_message_search() {
 fn organizer_filter_cancel_revert_show_all_and_regex_errors_keep_groups_consistent() {
     use super::filter::{Action as F, Toggle as T};
     let mut app = saved();
+    let mut expected_tools = app.organizer_tools();
     app.project.entries[1]
         .annotation
         .as_mut()
@@ -127,7 +128,9 @@ fn organizer_filter_cancel_revert_show_all_and_regex_errors_keep_groups_consiste
         .as_mut()
         .unwrap()
         .source_tool = "Archive".into();
-    assert_eq!(app.organizer_tools().len(), 9);
+    // "tARGET" must reuse the existing Target entry. Only Archive is new.
+    expected_tools.push("Archive".into());
+    assert_eq!(app.organizer_tools(), expected_tools);
     let _ = app.update(M::Toggle(Popup::Filter));
     send(&mut app, E::Filter(F::Tool("Target".into(), false)));
     let _ = app.update(M::Dismiss);

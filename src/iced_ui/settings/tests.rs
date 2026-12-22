@@ -221,7 +221,7 @@ fn display_picker_and_table_previews_respond_to_window_input() {
     assert!(!app.settings.store.current.zebra);
     input(&mut app, layout.point("Data", 1), &click);
     assert!(app.settings.store.current.zebra);
-    let accent_btn = layout.point("#EEDEC5", 0);
+    let accent_btn = layout.point("#4A3321", 0);
     input(&mut app, accent_btn, &click);
     assert!(app.settings.picking_accent());
     let picker_layout = crate::tests::TestLayout::window_sized(&app, id, size);

@@ -940,9 +940,12 @@ impl Workspace {
             ("×", "Close panel", Event::HidePanel, false),
         ] {
             let close = matches!(event, Event::HidePanel);
-            let icon = label(mark)
-                .size(if close { 21 } else { 16 })
-                .tone(if selected { on_accent(ACCENT) } else { INK });
+            let icon = label(mark).size(if close { 21 } else { 16 });
+            let icon = if selected {
+                icon.on_accent_fg()
+            } else {
+                icon.tone(INK)
+            };
             header = header.push(tooltip(
                 control(
                     container(icon).center_x(26).center_y(21),
@@ -1320,12 +1323,12 @@ impl canvas::Program<M> for CircledPlay {
         &self,
         _: &(),
         renderer: &Renderer,
-        _: &Theme,
+        theme: &Theme,
         bounds: Rectangle,
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let fg = on_accent(ACCENT);
+        let fg = on_accent(theme.palette().primary);
         let stroke = canvas::Stroke::default()
             .with_color(fg)
             .with_width(1.3);
@@ -1342,12 +1345,11 @@ impl canvas::Program<M> for CircledPlay {
 }
 
 fn start_button() -> View<'static> {
-    let fg = on_accent(ACCENT);
     control(
         container(
             row![
                 canvas(CircledPlay).width(14).height(14),
-                bold("Start attack".to_owned()).size(13).color(fg),
+                bold("Start attack".to_owned()).size(13).on_accent_fg(),
             ]
             .spacing(9)
             .align_y(Center),
