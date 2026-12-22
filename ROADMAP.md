@@ -42,10 +42,11 @@ This roadmap tracks what is **actually implemented in the repository today** alo
 Implementation is paused.
 
 ### 5. Packaging & Public GitHub Releases (High Priority)
-- [ ] Extend `.github/workflows/release.yml` to build and attach **Windows `.msi` (WiX 3.14)**, **Windows portable `.exe` (x64 & ARM64)**, **Linux `.deb`**, **Linux `.rpm`**, **Linux portable binary**, and **macOS binary / `.pkg`** directly to **GitHub Releases** on `v*` tags (with unified `SHA256SUMS.txt`).
-- [ ] Pin Linux release builds to an LTS base (`ubuntu-22.04` / `24.04`) for broader `glibc` compatibility.
-- [ ] Add code signing (Windows Authenticode) and Apple Developer ID signing + notarization when certificates are configured.
-- [ ] Add Windows ARM64 `.msi` target once WiX ARM64 packaging is validated.
+- [x] Extend `.github/workflows/release.yml` to build and attach **Windows `.msi` (x64 WiX 3.14 & ARM64 WiX v4)**, **Windows portable `.exe` (x64 & ARM64)**, **Linux `.deb`**, **Linux `.rpm`**, **Linux portable binary**, and **macOS binary / `.pkg`** directly to **GitHub Releases** on `v*` tags (with unified `SHA256SUMS.txt`).
+- [x] Pin Linux release builds to an LTS base (`ubuntu-26.04`) for broader `glibc` compatibility.
+- [x] Add conditional code signing hooks (Windows Authenticode via `KIBO_WIN_CERT_B64` / `KIBO_WIN_CERT_PASSWORD`, Apple Developer ID signing + notarization via `KIBO_APPLE_CERT_P12_B64` / `KIBO_APPLE_CERT_PASSWORD` / `KIBO_SIGNING_IDENTITY` / `KIBO_INSTALLER_IDENTITY` / `KIBO_APPLE_ID` / `KIBO_APPLE_TEAM_ID` / `KIBO_APPLE_APP_PASSWORD`).
+- [x] Add Windows ARM64 `.msi` target (`tools/packaging/windows-arm64.wxs`, WiX v4 `-arch arm64` + `WixToolset.UI.wixext`).
+- [ ] Validate the workflow end-to-end on GitHub Actions (`workflow_dispatch` / first `v*` tag) and configure production signing certificates in GitHub Secrets when ready.
 
 ### 6. MCP Server Evolution
 - [ ] Optionally expose Kibo's **Target Memory (`.kmem.lz4`)**, **Web Memory**, **JS AST call graph** (`js_symbols`/`callers`/`callees`/`js_trace`), **Intruder**, and **single-packet group** tools over MCP (guarded by the same `Scope` and `allow_active_http` policy).
@@ -53,7 +54,6 @@ Implementation is paused.
 - [ ] Evaluate an optional MCP client/upstream connector (for importing external read-only MCP tools with explicit per-tool approval).
 
 ### 7. Orchestrator & Test Coverage Hardening
-- [ ] Re-wire or retire the 16 `#[ignore]` legacy tests in `src/iced_ui/chat/tests.rs` tied to pre-reset tool names.
 - [ ] Add optional UI/catalog pricing editors and per-model reasoning capability tables in the Orchestrator page.
 - [ ] Add an optional startup chat-list load trigger so saved sessions are visible immediately before switching to the `Chat` tab.
 - [ ] Keep `cargo fmt --check` green across the entire repository in CI.
