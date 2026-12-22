@@ -15,7 +15,6 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::thread;
 
 /// How long grouped requests wait for each other and for their responses, in milliseconds.
 pub const MEET_MILLIS: u64 = 10_000;
@@ -112,7 +111,14 @@ impl GroupSend {
         let busy = Arc::clone(&self.busy);
         let active_runner = Arc::clone(&self.active_runner);
         let last_report = Arc::clone(&self.last_report);
-        thread::spawn(move || {
+        let busy_err = Arc::clone(&self.busy);
+        let active_err = Arc::clone(&self.active_runner);
+        let sink_err = Arc::clone(&sink);
+        let indices_err = tab_indices.clone();
+        let spawned = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Io,
+            "kibo-repeater-group",
+            move || {
             struct BusyGuard {
                 busy: Arc<AtomicBool>,
                 active_runner: Arc<Mutex<Option<Arc<RaceRunner>>>>,
@@ -164,7 +170,18 @@ impl GroupSend {
             }
             sink.finish_report(&report);
             drop(guard);
-        });
+        },
+        );
+        if spawned.is_err() {
+            if let Ok(mut guard) = active_err.lock() {
+                *guard = None;
+            }
+            busy_err.store(false, Ordering::Release);
+            for tab_idx in indices_err {
+                sink_err.stop_waiting(tab_idx);
+            }
+            return false;
+        }
 
         true
     }

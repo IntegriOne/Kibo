@@ -2095,6 +2095,7 @@ impl App {
                 .into()
             }
             Page::Sequencer => self.sequence_settings(),
+            Page::Extensions => self.extensions.settings(),
             Page::Intruder => column![
                 section_reset(
                     "Default Intruder side panel layout",

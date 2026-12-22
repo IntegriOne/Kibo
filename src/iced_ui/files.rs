@@ -81,7 +81,10 @@ fn write_snapshot_task(path: PathBuf, mut snapshot: SaveSnapshot) -> Task<Messag
     let revision = snapshot.revision;
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || {
+            kibo::core::resource_pool::spawn_blocking_managed(
+                kibo::core::resource_pool::ThreadClass::Io,
+                "ui-files-save-snapshot",
+                move || {
                 // Drop the full file snapshot on the worker, including on failure.
                 (*snapshot.copies).clone().apply(&mut snapshot.project);
                 snapshot
@@ -136,6 +139,7 @@ impl App {
             projects: std::mem::take(&mut self.projects),
             tab: self.settings.store.current.startup.tab(),
             settings: std::mem::take(&mut self.settings),
+            extensions: std::mem::take(&mut self.extensions),
             decoder: std::mem::take(&mut self.decoder),
             comparer: comparer::Shelf::restored(
                 &project.comparer_items,
@@ -275,7 +279,10 @@ impl App {
                 let Some(path) = picker.await else {
                     return Ok(None);
                 };
-                tokio::task::spawn_blocking(move || {
+                kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "ui-files-load-capture",
+                    move || {
                     let data = Project::load_capture(&path).map_err(|err| err.to_string())?;
                     Ok(Some(OpenedProject(path, Arc::new(data))))
                 })
@@ -533,7 +540,10 @@ impl App {
         .into();
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
+                kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "ui-files-open-project",
+                    move || {
                     let project = if mode == ProjectLoad::Create {
                         if path.try_exists().map_err(|err| err.to_string())? {
                             return Err("That file already exists. Choose another name or open it as an existing project.".into());

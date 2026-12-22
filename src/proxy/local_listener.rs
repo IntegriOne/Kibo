@@ -705,14 +705,11 @@ impl Listeners {
             return Ok(Arc::clone(rt));
         }
         // Share one Tokio runtime across all proxy listeners in this session.
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(crate::core::resource_pool::min_worker_threads())
-                .max_blocking_threads(crate::core::resource_pool::max_worker_threads())
-                .thread_name("kibo-proxy-io")
-                .enable_all()
-                .build()?,
-        );
+        let rt = Arc::new(crate::core::resource_pool::build_managed_runtime(
+            "kibo-proxy-io",
+            crate::core::resource_pool::min_worker_threads(),
+            crate::core::resource_pool::max_worker_threads(),
+        )?);
         self.runtime = Some(Arc::clone(&rt));
         Ok(rt)
     }
@@ -2724,14 +2721,11 @@ impl Server {
     /// Keep the socket from the successful bind. Only the default listener may
     /// move, and it must not take a configured listener or local service port.
     pub fn start_configured(route: Route, listeners: &[ProxyListener]) -> Result<Self> {
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(crate::core::resource_pool::min_worker_threads())
-                .max_blocking_threads(crate::core::resource_pool::max_worker_threads())
-                .thread_name("kibo-proxy-io")
-                .enable_all()
-                .build()?,
-        );
+        let runtime = Arc::new(crate::core::resource_pool::build_managed_runtime(
+            "kibo-proxy-io",
+            crate::core::resource_pool::min_worker_threads(),
+            crate::core::resource_pool::max_worker_threads(),
+        )?);
         Self::bind(route, listeners, History::default(), runtime)
     }
 
@@ -2771,9 +2765,10 @@ impl Server {
         };
         let (tx, mut stop) = oneshot::channel();
         let (route, current) = watch::channel((route, history));
-        let handle = thread::Builder::new()
-            .name("Kibo proxy listener".into())
-            .spawn(move || {
+        let handle = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Service,
+            "Kibo proxy listener",
+            move || {
                 runtime.block_on(async move {
                     let mut clients = JoinSet::new();
                     loop {

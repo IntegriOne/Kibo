@@ -496,6 +496,7 @@ impl State {
                             workspace.workflow.is_some() || workspace.workflow_error.is_some();
                         self.workflow.saved = workspace.workflow.clone();
                         if let Some(wf) = &workspace.workflow
+                            && wf.goals.last().is_some_and(|g| !g.ended())
                             && let Some(target) = self.sessions.iter_mut().find(|s| {
                                 s.tools_enabled && !s.record.keep && s.record.plan.goals.is_empty()
                             })
@@ -503,6 +504,9 @@ impl State {
                             target.record.plan.goals = wf.goals.clone();
                             target.evidence_ledger = wf.ledger.clone();
                             target.strict_verify = wf.strict_verify;
+                            target.autonomy_policy = wf.autonomy;
+                            target.workflow_store = wf.workflow_store.clone();
+                            target.phase_guard.set_phase(target.workflow_store.phase);
                             target.workflow_active = true;
                         }
                     }

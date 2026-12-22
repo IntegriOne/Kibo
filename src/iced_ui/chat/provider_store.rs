@@ -31,6 +31,7 @@ pub(super) struct StoredProviderEntry {
     pub context: String,
     pub output: String,
     pub temperature: String,
+    pub reasoning_effort: Option<kibo::agents::orchestrator::ReasoningEffort>,
     #[serde(default = "default_stream")]
     pub stream: bool,
     /// Encrypted via `kibo::agents::vault` (`kibo-vault-v1:...`). Never plaintext.
@@ -50,6 +51,7 @@ impl Default for StoredProviderEntry {
             context: String::new(),
             output: String::new(),
             temperature: String::new(),
+            reasoning_effort: None,
             stream: true,
             sealed_key: String::new(),
             cli_path: String::new(),
@@ -149,6 +151,7 @@ pub(super) fn save_active_profile(
             context: profile.context.clone(),
             output: profile.output.clone(),
             temperature: profile.temperature.clone(),
+            reasoning_effort: profile.reasoning_effort,
             stream: profile.stream,
             sealed_key,
             cli_path: cli_path.trim().to_owned(),
@@ -183,6 +186,7 @@ fn hydrate_entry(
             profile.output = entry.output.clone();
         }
         profile.temperature = entry.temperature.clone();
+        profile.reasoning_effort = entry.reasoning_effort;
         profile.stream = entry.stream;
         cli_path = entry.cli_path.clone();
         if !entry.sealed_key.is_empty()
@@ -340,6 +344,7 @@ mod tests {
         prof.url = "https://api.example.test/v1".into();
         prof.key = Zeroizing::new("sk-live-secret-should-never-appear".into());
         prof.stream = false;
+        prof.reasoning_effort = Some(kibo::agents::orchestrator::ReasoningEffort::High);
 
         save_active_profile(&home, &prof, "").unwrap();
         let raw = fs::read_to_string(config_path(&home)).unwrap();
@@ -354,6 +359,7 @@ mod tests {
         assert_eq!(loaded.url, "https://api.example.test/v1");
         assert_eq!(loaded.key.as_str(), "sk-live-secret-should-never-appear");
         assert!(!loaded.stream);
+        assert_eq!(loaded.reasoning_effort, prof.reasoning_effort);
     }
 
     #[test]

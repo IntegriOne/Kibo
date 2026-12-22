@@ -16,7 +16,7 @@
 - **Native AI Agents & Orchestrator** — Built-in chat workspace supporting 7 providers (`OpenAI`, `Anthropic`, `GLM / Z.ai`, `DeepSeek`, `Custom API`, `Codex` CLI, `Claude` CLI), an encrypted API key vault (`ChaCha20-Poly1305`), **27 live internal tools**, dynamic model routing, adaptive reasoning, phased execution (`ReconPassive`, `ReconWithFetch`, `Testing`, `DiscoveryExpansion`, `Full`), `ReconStage` 1–6 tracking, deterministic anti-loop guards (`PhaseLoopGuard`), and a built-in English **Examples** sub-tab.
 - **Persistent Graph Memory & JS AST Call Graph** — Global LZ4-compressed per-target memory (`.kmem.lz4`) with test-coverage matrix and provenance, paired with project-scoped raw HTTP/JS Web Memory, a SQLite FTS5/BM25 metadata index with freshness digests, and static JavaScript AST call graph tracing (`js_symbols`, `callers`, `callees`, `js_trace`).
 - **Click-to-Resume SQLite Sessions** — Redacted `sessions.db` history with search, `All`/`Agent`/`Text`/`Archived` filters, `/clear` boundary persistence, one-time legacy `chats.json` migration with deletion tombstones, and automatic `Ask First` consent reset on resume.
-- **Built-in MCP Server (34 Tools)** — Loopback Streamable HTTP server (`http://127.0.0.1:<port>/mcp`) with 43-character Base64URL bearer authentication, strict `Scope` enforcement, an explicit `allow_active_http` toggle (default `false`), and a headless stdio mode (`kibo --mcp-stdio <project.osrust> [--allow-http]`).
+- **Built-in MCP Server** — Local URL and Base64 conversions start at `http://127.0.0.1:9877/mcp` by default without a token. The MCP tab shows the runtime catalog and remembers the local port. Project access requires manual approval and bearer authentication.
 - **Full Security Workbench** — `Dashboard`, `Target` (scope, site map, diff), `Scanner` / passive engine, `Collaborator` (offline interaction review), `Sequencer`, `Decoder` (`codec`), `Comparer`, `Logger`, `Organizer`, `Discover`, and report export (HTML/JSON/XML/HAR).
 
 ---
@@ -66,7 +66,8 @@ See [docs/storage-and-build.md](docs/storage-and-build.md) for platform packagin
 | Document | Contents |
 |---|---|
 | [docs/README.md](docs/README.md) | Documentation index and reading order |
-| [docs/architecture.md](docs/architecture.md) | Layered architecture, 14 desktop tabs, 14 chat sub-tabs, and multi-process modes |
+| [docs/architecture.md](docs/architecture.md) | Layered architecture, 15 desktop tabs, 14 chat sub-tabs, and multi-process modes |
+| [docs/extensions](docs/extensions/README.md) | Extensions UI, local folder selection, and current limits |
 | [docs/proxy-and-testing.md](docs/proxy-and-testing.md) | Proxy listener, CA/MITM, Repeater, single-packet groups, Intruder sandbox, Scanner, and tools |
 | [docs/agents-and-orchestrator.md](docs/agents-and-orchestrator.md) | 7 providers, 27 live tools, Orchestrator phases, `PhaseLoopGuard`, and `Examples` tab |
 | [docs/memory-and-js-graph.md](docs/memory-and-js-graph.md) | `.kmem.lz4` Target Memory, Web Memory, SQLite FTS5 index, and static JS AST call graph |
@@ -97,7 +98,7 @@ Project governance and planning:
 │   ├── intruder/              # Attack engine, generators, processors, grep, SQLi lists, OS sandbox
 │   ├── engine/ & scanner/     # Passive/active checks, auth flows, crawl watch, scan configs
 │   ├── mcp/                   # Streamable HTTP MCP server (34 tools), stdio relay, bounded search
-│   ├── iced_ui/               # Pure-Rust desktop shell (14 tabs, Chat, MCP UI)
+│   ├── iced_ui/               # Pure-Rust desktop shell (15 tabs, Chat, Extensions, MCP UI)
 │   └── core/, target/, ...    # Shared HTTP model, scope, settings, decoder, comparer, reports
 ├── tests/                     # Integration and end-to-end test suites
 ├── tools/                     # package.py, verify_packaging.py, WiX/RPM/desktop/macOS templates

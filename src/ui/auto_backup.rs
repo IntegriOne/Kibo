@@ -7,7 +7,7 @@ use std::{
         Arc,
         mpsc::{self, RecvTimeoutError, Sender},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -78,9 +78,10 @@ impl AutoBackup {
             return Ok(());
         }
         let (stop, rx) = mpsc::channel();
-        let handle = thread::Builder::new()
-            .name("auto-backup".into())
-            .spawn(move || {
+        let handle = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Service,
+            "auto-backup",
+            move || {
                 let mut last = Instant::now();
                 while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(20))
                 {

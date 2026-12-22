@@ -95,7 +95,7 @@ impl SessionCrypto {
 /// A real network and crypto backend so the Collaborator can talk to a public
 /// or self-hosted interactsh server without test doubles.
 pub struct HttpOastBackend {
-    runtime: tokio::runtime::Runtime,
+    runtime: Arc<tokio::runtime::Runtime>,
     crypto: SessionCrypto,
     tls_config: Arc<tokio_rustls::rustls::ClientConfig>,
 }
@@ -118,9 +118,7 @@ impl HttpOastBackend {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
+        let runtime = crate::core::resource_pool::shared_io_runtime()
             .map_err(|err| format!("could not start collaborator HTTP runtime: {err}"))?;
         Ok(Self {
             runtime,
@@ -241,7 +239,7 @@ async fn exchange(
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io))
             .await
             .map_err(|err| format!("collaborator HTTP handshake failed: {err}"))?;
-    tokio::spawn(async move {
+    crate::core::resource_pool::spawn_async_managed(async move {
         let _ = connection.await;
     });
     tokio::time::timeout(REQUEST_TIMEOUT, sender.send_request(request))

@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -53,9 +53,10 @@ impl Writer {
         let (tx, rx) = mpsc::sync_channel::<Frame>(4096);
         let (done, completed) = mpsc::channel();
         let target = Arc::clone(&disk);
-        let handle = thread::Builder::new()
-            .name("ws-offload".into())
-            .spawn(move || {
+        let handle = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Service,
+            "ws-offload",
+            move || {
                 let interval = Duration::from_secs(2);
                 let mut last = Instant::now();
                 loop {
@@ -342,6 +343,7 @@ impl Drop for WebSocketStore {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
     use tempfile::tempdir;
 
     #[derive(Default)]

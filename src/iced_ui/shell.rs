@@ -29,7 +29,7 @@ impl App {
         let mut tabs = row![strip].width(Fill);
         let actions_width =
             27. * (self.settings.store.current.title_actions.len() + 1) as f32 + 12.;
-        if width - actions_width < 1180. {
+        if width - actions_width < 1280. {
             for (symbol, delta, hint) in [
                 ("‹", -240., "Scroll tabs left"),
                 ("›", 240., "Scroll tabs right"),
@@ -51,6 +51,7 @@ impl App {
         let body = match self.tab {
             Tab::Chat => self.chat_view(false),
             Tab::Dashboard => self.dashboard(),
+            Tab::Extensions => self.extensions.view(self.page()),
             Tab::Target | Tab::Proxy | Tab::Logger | Tab::Organizer => self.traffic_view(),
             _ => self.tool_view(),
         };
@@ -115,6 +116,7 @@ impl App {
             let shade = matches!(
                 p,
                 P::Exit
+                    | P::Extension(_)
                     | P::ChooseProject
                     | P::Report
                     | P::OutOfScopePrompt
@@ -267,7 +269,10 @@ impl App {
                 .enumerate()
                 .fold(row![], |r, (i, name)| {
                     let msg = settings::route(self.tab, i).unwrap_or(M::Page(i));
-                    if self.tab == Tab::Proxy && i == 4 {
+                    if matches!(
+                        (self.tab, i),
+                        (Tab::Proxy, 4) | (Tab::Extensions, extensions::SETTINGS)
+                    ) {
                         return r.push(
                             row![
                                 bar(LINE, 1, 21),
@@ -318,6 +323,7 @@ impl App {
         }
         let mut box_ = column![].spacing(7).width(380);
         let heading = match p {
+            P::Extension(dialog) => return self.extensions.dialog(dialog),
             P::Archive(dialog) => return self.tools.archive.dialog(dialog),
             P::ReviewMenu(i)=>return self.tools.workspace.menu(i),
             P::ReviewSearch => return self.tools.workspace.search_dialog(),
@@ -1292,6 +1298,7 @@ impl App {
             }
             P::About => box_ = box_.width(560).push(self.about_project()),
             P::Help(_)
+            | P::Extension(_)
             | P::Archive(_)
             | P::ReviewMenu(_) | P::ReviewName | P::ReviewSearch
             | P::Draft(_)

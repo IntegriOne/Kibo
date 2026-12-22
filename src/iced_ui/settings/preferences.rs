@@ -363,6 +363,8 @@ impl Preferences {
 #[serde(default, deny_unknown_fields)]
 pub struct Store {
     pub(crate) proxy: super::proxy::Config,
+    // Local listener settings belong to this device, outside projects and imported presets.
+    pub(crate) mcp: crate::tools::mcp::Startup,
     // Disk backup permissions stay local and outside imported presets.
     pub backup: crate::projects::backup::Options,
     pub current: Preferences,

@@ -229,7 +229,10 @@ impl App {
                 }
                 return Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || {
+                        kibo::core::resource_pool::spawn_blocking_managed(
+                            kibo::core::resource_pool::ThreadClass::Io,
+                            "ui-backup-write",
+                            move || {
                             write_copy(&source, prior.as_ref(), &snapshot)
                                 .map_err(|e| e.to_string())
                         })
@@ -262,7 +265,10 @@ impl App {
             return Task::future(async move {
                 // Only remove a redundant copy. A readable but different source
                 // may have been replaced externally; keep scoped copies if they differ too.
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "ui-backup-prune",
+                    move || {
                     if Backup::inspect(source).is_ok_and(|saved| saved.digest == copy.digest)
                         && copy.unchanged()
                     {

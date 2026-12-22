@@ -211,6 +211,7 @@ fn every_rust_tab_and_secondary_page_can_build_an_iced_view() {
             "Comparer",
             "Logger",
             "Organizer",
+            "Extensions",
             "MCP",
             "Discover",
             "Chat"
@@ -221,7 +222,7 @@ fn every_rust_tab_and_secondary_page_can_build_an_iced_view() {
             .iter()
             .map(|tab| tab.pages().len().max(1))
             .sum::<usize>(),
-        29
+        35
     );
     assert_eq!(Tab::Target.pages(), ["Site map", "Scope", "Issues"]);
     for size in [(850., 560.), (1280., 800.), (1920., 1080.)] {
@@ -2332,6 +2333,7 @@ fn settings_tasks_resource_pools_enforce_shared_capacity_and_render_availability
 #[test]
 fn intruder_attack_shares_pool_lease_with_dashboard_and_releases_on_pause_or_finish() {
     use kibo::core::resource_pool::{PoolOwner, ResourcePool};
+    use crate::tools::attack_results::Results;
 
     let mut pool = ResourcePool::new("Shared Pool");
     pool.limit_concurrent = true;
@@ -2347,23 +2349,31 @@ fn intruder_attack_shares_pool_lease_with_dashboard_and_releases_on_pause_or_fin
     assert_eq!(app.resource_allocator.acquire(10, &pool, 3), 3);
     assert_eq!(app.pool_capacity("Shared Pool").available, 1);
 
-    // Prepare an Intruder attack targeting the same "Shared Pool" asking for 4 threads.
+    // Use a standby run so this resource-accounting test does not depend on
+    // starting the sandbox or completing a network request.
     let mut tab = kibo::intruder::AttackTab::default();
-    tab.target.url = "http://127.0.0.1:1/".into();
     tab.pool.use_existing = true;
     tab.pool.existing = "Shared Pool".into();
-    tab.positions.text = "GET /?x=§1§ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into();
-    tab.payloads.sets[0].simple.items = vec!["a".into()];
-
-    let _ = app.launch_attack(tab);
+    let attack_num = app.attack_runs.next_number();
+    let owner = PoolOwner::Attack(attack_num);
+    assert_eq!(app.resource_allocator.acquire_owner(owner, &pool, 4), 1);
+    let win_id = iced::window::Id::unique();
+    app.attack_runs.windows.insert(
+        win_id,
+        Results::live(
+            attack_num,
+            "Standby pool lease".into(),
+            tab,
+            std::sync::Arc::new(kibo::intruder::intruder_tool::AttackRun::standby()),
+            &app.settings.store.current,
+        ),
+    );
     let cap_both = app.pool_capacity("Shared Pool");
     assert_eq!(cap_both.limit, 4);
     assert_eq!(cap_both.used, 4);
     assert_eq!(cap_both.available, 0);
     assert_eq!(cap_both.running_tasks, 2);
 
-    let win_id = *app.attack_runs.windows.keys().next().unwrap();
-    let attack_num = app.attack_runs.windows.get(&win_id).unwrap().number;
     assert_eq!(
         app.resource_allocator
             .leased_for_owner(PoolOwner::Attack(attack_num)),

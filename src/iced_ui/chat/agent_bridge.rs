@@ -20,7 +20,7 @@ use kibo::{
         },
         tools::{
             ChatTurn, MAX_HTTP_BODY_PREVIEW, ToolCallRequest, ToolResultItem, cap_tool_json,
-            readonly_subagent_tool_specs, redact_raw_http,
+            redact_raw_http,
         },
     },
     comparer::diff::{Mode as DiffMode, compare as compare_bytes},
@@ -70,6 +70,30 @@ use std::{
 pub(super) enum EngineWaitKind {
     Scan(u64),
     Intruder(usize),
+}
+
+/// In-memory watch entry for automatic Proxy -> Web Memory capture.
+#[derive(Clone, Debug)]
+pub(crate) struct WebMemoryWatchTarget {
+    pub(crate) target_key: String,
+    pub(crate) target: String,
+    pub(crate) include_cdn: bool,
+    pub(crate) cdn_host: Option<String>,
+    pub(crate) allow_fetch: bool,
+}
+
+/// Process-local, project-scoped state for Proxy -> Web Memory auto-sync.
+#[derive(Default)]
+pub(crate) struct WebMemoryWatchState {
+    pub(crate) targets: std::collections::BTreeMap<String, WebMemoryWatchTarget>,
+    pub(crate) pending_indices: std::collections::BTreeSet<usize>,
+    pub(crate) in_flight: bool,
+}
+
+fn host_matches_watch_target(entry_host: &str, target_key: &str) -> bool {
+    let h = entry_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let t = target_key.trim().trim_end_matches('.').to_ascii_lowercase();
+    !h.is_empty() && !t.is_empty() && (h == t || h.ends_with(&format!(".{t}")))
 }
 
 #[derive(Clone, Debug)]
@@ -369,6 +393,18 @@ impl App {
                     }
                 }
             }
+            "delegate_pentest_task" => {
+                let mode = arg_str(&call.arguments, "mode").unwrap_or("readonly");
+                if mode == "active_test"
+                    && let Some(arr) = call.arguments.get("target_urls").and_then(Value::as_array)
+                {
+                    for item in arr {
+                        if let Some(u) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            urls.push(u.to_owned());
+                        }
+                    }
+                }
+            }
             "create_repeater" | "add_to_organizer" => {
                 if let Some(id) = arg_usize(&call.arguments, "id")
                     .or_else(|| arg_usize(&call.arguments, "history_id"))
@@ -458,7 +494,7 @@ impl App {
         call: &ToolCallRequest,
     ) -> ToolDispatch {
         // Hard Rust-side phase allowlist, duplicate-call, fetch/bootloader/expansion cap,
-        // repeated-error, and record_test settlement guards.
+        // repeated-error, record_test settlement guards, and unified tool registry validator.
         if let Some(session) = self.chat.sessions.get_mut(session_idx) {
             let canonical_args = kibo::agents::orchestrator::canonical_json(&call.arguments);
             if let Err(dead_end) = session.phase_guard.check_tool_call(&call.name, &canonical_args) {
@@ -466,6 +502,22 @@ impl App {
                 session.status = msg.clone();
                 return err_result(call, msg).into_ready();
             }
+            let active_specs = kibo::agents::orchestrator::filter_tools_for_phase(
+                session.phase_guard.phase,
+                kibo::agents::tools::all_tool_specs(),
+            );
+            if let Err(err) =
+                kibo::agents::tools::validate_tool_call_against_registry(call, &active_specs)
+            {
+                return err_result(call, err).into_ready();
+            }
+            session.workflow_store.record_tool_start(
+                &call.name,
+                session.phase_guard.phase,
+                session.phase_guard.recon.current_stage,
+                session.tool_budget.used(),
+                session.tool_budget.max_rounds(),
+            );
         }
         let sync_ui_task = if Self::tool_needs_live_workspace_sync(&call.name) {
             self.sync_live_workspace_for_agent()
@@ -475,11 +527,8 @@ impl App {
         let dispatched = match call.name.as_str() {
             // ---- Asynchronous web memory, repeater & intruder tools ----
             "fetch_web_assets" => self.tool_fetch_web_assets_async(call),
-            "save_web_memory"
-                if arg_str(&call.arguments, "action") == Some("sync_index") =>
-            {
-                self.tool_sync_web_index_async(call)
-            }
+            "save_web_memory" => self.tool_save_web_memory_async(session_idx, call),
+            "delegate_pentest_task" => self.tool_delegate_pentest_task_async(call),
             "send_repeater_http" => self.tool_send_repeater_http_async(call),
             "send_group_single_packet" => self.tool_send_group_single_packet_async(call),
             "start_intruder" => self.tool_start_intruder(session_idx, call),
@@ -656,33 +705,13 @@ impl App {
                 self.tool_target_memory_update(&patched)
             }
             "read_memory" => {
-                let mut patched = args.clone();
-                if let Some(obj) = patched.as_object_mut()
-                    && !obj.contains_key("action")
-                {
-                    obj.insert("action".into(), json!("inspect"));
-                }
-                self.tool_target_memory_search(&patched)
+                let dir = self.target_memory_dir()?;
+                search_target_memory_in_dir(&dir, &normalize_read_memory_args(args))
             }
             "find_memory" => {
-                let mut patched = args.clone();
-                if let Some(obj) = patched.as_object_mut() {
-                    let is_blank = |k: &str| {
-                        obj.get(k)
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim()
-                            .is_empty()
-                    };
-                    let list_mode = is_blank("query") && is_blank("kind") && is_blank("edge_type");
-                    obj.insert(
-                        "action".into(),
-                        json!(if list_mode { "list" } else { "search" }),
-                    );
-                }
-                self.tool_target_memory_search(&patched)
+                let dir = self.target_memory_dir()?;
+                search_target_memory_in_dir(&dir, &normalize_find_memory_args(args))
             }
-            "save_web_memory" => self.tool_save_web_memory(args),
             "read_web_memory" => self.tool_read_web_memory(args),
             "find_web_memory" => self.tool_find_web_memory(args),
             "search_http_proxy" => self.tool_search_http_proxy(args),
@@ -702,6 +731,16 @@ impl App {
             "get_intruder_results" => self.tool_get_intruder_results(args),
             "get_intruder_result_detail" => self.tool_get_intruder_result_detail(args),
             "read_skill" => self.tool_read_skill(args),
+            other if other.starts_with("multi_agent_v1__")
+                || matches!(
+                    other,
+                    "spawn_agent" | "wait_agent" | "close_agent" | "send_input"
+                ) =>
+            {
+                Err(format!(
+                    "Native CLI multi-agent tool '{other}' does not exist in Kibo. Use Kibo's `delegate_pentest_task` tool (with `tasks: [{{\"role\": \"...\", \"goal\": \"...\", \"context\": \"...\"}}]`) or call Kibo's listed tools directly via `opensuite-tool-call`."
+                ))
+            }
             other => Err(format!("Unknown Kibo tool: {other}")),
         }
     }
@@ -723,7 +762,10 @@ impl App {
         let tool_name = call.name.clone();
         let task = Task::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-create-project",
+                    move || {
                     let project = Project {
                         proxy_interception: Some(defaults),
                         ..Project::default()
@@ -775,7 +817,10 @@ impl App {
         let tool_name = call.name.clone();
         let task = Task::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-open-project",
+                    move || {
                     let project = projects::load_project(&pb).map_err(|e| e.to_string())?;
                     Ok(AsyncToolPayload::ProjectLoaded {
                         path: Some(pb),
@@ -819,7 +864,10 @@ impl App {
         let tool_name = call.name.clone();
         let task = Task::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-save-project",
+                    move || {
                     if let Some(parent) = pb.parent().filter(|p| !p.as_os_str().is_empty()) {
                         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
@@ -870,7 +918,10 @@ impl App {
         let cancel = CancelToken::new();
         let task = Task::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-send-repeater",
+                    move || {
                     let res = send_request(&prepared, &cancel, None, false)?;
                     Ok(AsyncToolPayload::RepeaterSent {
                         tab_index: idx,
@@ -966,7 +1017,10 @@ impl App {
         let tool_name = call.name.clone();
         let task = Task::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-send-batch",
+                    move || {
                     run_batch_blocking(prepared_items, mode, rounds, redact_secrets)
                 })
                 .await
@@ -1024,7 +1078,10 @@ impl App {
         let cancel = CancelToken::new();
         let task = Task::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-send-probe",
+                    move || {
                     let res = send_request(&prepared, &cancel, None, false)?;
                     Ok(AsyncToolPayload::Json(json!({
                         "target": res.final_service.url(),
@@ -1130,7 +1187,10 @@ impl App {
         let cancel = CancelToken::new();
         let task = Task::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-verify-pair",
+                    move || {
                     if mode == PocMode::Off {
                         let poc = evaluate_dual_run_poc(
                             mode,
@@ -1366,7 +1426,10 @@ impl App {
         let cancel = CancelToken::new();
         let task = Task::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-run-probes",
+                    move || {
                     let requests_sent = std::cell::Cell::new(0usize);
                     let send_probe = |method: &str, path: &str| -> Option<(u16, String, String, Vec<u8>)> {
                         if requests_sent.get() >= max_requests {
@@ -1570,7 +1633,10 @@ impl App {
         let tool_name = call.name.clone();
         let task = Task::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-export-report",
+                    move || {
                     if let Some(parent) = pb.parent().filter(|p| !p.as_os_str().is_empty()) {
                         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
@@ -1736,204 +1802,19 @@ impl App {
     }
 
     fn tool_search_http_proxy(&self, args: &Value) -> Result<Value, String> {
-        let Some(query) = arg_str(args, "query")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err("Missing query.".to_owned());
-        };
-        let needle = query.to_lowercase();
-        let mut results = Vec::new();
-        for (idx, entry) in self.project.entries.iter().enumerate().rev() {
-            let matched = entry.url.as_str().to_lowercase().contains(&needle)
-                || entry.request.to_lowercase().contains(&needle)
-                || entry.response.to_lowercase().contains(&needle);
-            if matched {
-                results.push(json!({
-                    "id": idx + 1,
-                    "host": entry.url.host_str().unwrap_or_default(),
-                }));
-            }
-        }
-        let has_pagination = args.get("offset").is_some() || args.get("limit").is_some();
-        if !has_pagination {
-            return Ok(Value::Array(results));
-        }
-        let total = results.len();
-        let offset = arg_usize(args, "offset").unwrap_or(0);
-        let limit = arg_usize(args, "limit").unwrap_or(100).clamp(1, 500);
-        let page: Vec<Value> = results.into_iter().skip(offset).take(limit).collect();
-        let has_more = offset.saturating_add(page.len()) < total;
-        Ok(json!({
-            "items": page,
-            "offset": offset,
-            "limit": limit,
-            "total": total,
-            "has_more": has_more,
-        }))
+        search_http_proxy_in_project(&self.project, args)
     }
 
     fn tool_search_websocket_proxy(&self, args: &Value) -> Result<Value, String> {
-        let Some(query) = arg_str(args, "query")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err("Missing query.".to_owned());
-        };
-        let needle = query.to_lowercase();
-        let mut results = Vec::new();
-        for (idx, entry) in self.project.entries.iter().enumerate().rev() {
-            if entry.frames.is_empty() {
-                continue;
-            }
-            let url_hit = entry.url.as_str().to_lowercase().contains(&needle);
-            let matched = entry.frames.iter().any(|f| {
-                let opcode_label = match f.opcode {
-                    1 => "text",
-                    2 => "binary",
-                    8 => "close",
-                    9 => "ping",
-                    10 => "pong",
-                    _ => "",
-                };
-                if url_hit
-                    || f.direction.to_lowercase().contains(&needle)
-                    || opcode_label.contains(&needle)
-                {
-                    return true;
-                }
-                let decoded_bytes = f.encoding.bytes(&f.data);
-                let payload_utf8 = String::from_utf8_lossy(&decoded_bytes);
-                payload_utf8.to_lowercase().contains(&needle)
-            });
-            if matched {
-                let host: String = entry.url.host_str().unwrap_or_default().to_owned();
-                results.push(json!({
-                    "id": idx + 1,
-                    "host": host,
-                }));
-            }
-        }
-        let has_pagination = args.get("offset").is_some() || args.get("limit").is_some();
-        if !has_pagination {
-            return Ok(Value::Array(results));
-        }
-        let total = results.len();
-        let offset = arg_usize(args, "offset").unwrap_or(0);
-        let limit = arg_usize(args, "limit").unwrap_or(100).clamp(1, 500);
-        let page: Vec<Value> = results.into_iter().skip(offset).take(limit).collect();
-        let has_more = offset.saturating_add(page.len()) < total;
-        Ok(json!({
-            "items": page,
-            "offset": offset,
-            "limit": limit,
-            "total": total,
-            "has_more": has_more,
-        }))
+        search_websocket_proxy_in_project(&self.project, args)
     }
 
     fn tool_get_http_full(&self, args: &Value) -> Result<Value, String> {
-        let id = arg_usize(args, "id").ok_or("Missing 1-based history id.")?;
-        if id == 0 || id > self.project.entries.len() {
-            return Err(format!(
-                "History id {id} out of range (1..={}).",
-                self.project.entries.len()
-            ));
-        }
-        let e = &self.project.entries[id - 1];
-        Ok(json!({
-            "id": id,
-            "host": e.url.host_str().unwrap_or_default(),
-            "url": e.url.as_str(),
-            "request": e.request,
-            "response": e.response,
-        }))
+        get_http_full_in_project(&self.project, args)
     }
 
     fn tool_get_websocket_full(&self, args: &Value) -> Result<Value, String> {
-        let id = arg_usize(args, "id").ok_or("Missing 1-based history id.")?;
-        if id == 0 || id > self.project.entries.len() {
-            return Err(format!(
-                "History id {id} out of range (1..={}).",
-                self.project.entries.len()
-            ));
-        }
-        let e = &self.project.entries[id - 1];
-        if e.frames.is_empty() {
-            return Err(format!("History id {id} has no WebSocket frames."));
-        }
-        let offset = arg_usize(args, "offset").unwrap_or(0);
-        let limit = arg_usize(args, "limit").unwrap_or(50).clamp(1, 100);
-        let direction_filter = arg_str(args, "direction")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty() && s != "all");
-        let query_lower = arg_str(args, "query")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase);
-
-        let mut matched: Vec<Value> = Vec::new();
-        for (fi, f) in e.frames.iter().enumerate() {
-            if let Some(ref want) = direction_filter
-                && !f.direction.to_ascii_lowercase().contains(want)
-            {
-                continue;
-            }
-            let decoded_bytes = f.encoding.bytes(&f.data);
-            let raw_len = f
-                .payload_bytes
-                .unwrap_or_else(|| decoded_bytes.len() as u64);
-            let data_utf8 = String::from_utf8_lossy(&decoded_bytes).into_owned();
-            if let Some(ref needle) = query_lower
-                && !data_utf8.to_lowercase().contains(needle)
-            {
-                continue;
-            }
-            let opcode_label = match f.opcode {
-                1 => "text",
-                2 => "binary",
-                8 => "close",
-                9 => "ping",
-                10 => "pong",
-                _ => "unknown",
-            };
-            let encoding_label = match f.encoding {
-                PayloadEncoding::Utf8 => "utf8",
-                PayloadEncoding::Latin1 => "latin1",
-                PayloadEncoding::Base64 => "base64",
-            };
-            matched.push(json!({
-                "index": fi,
-                "direction": f.direction,
-                "opcode": opcode_label,
-                "encoding": encoding_label,
-                "bytes": raw_len,
-                "time": f.time,
-                "data": data_utf8,
-            }));
-        }
-
-        let matched_count = matched.len();
-        let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
-        let has_more = offset.saturating_add(page.len()) < matched_count;
-        let mut out = json!({
-            "id": id,
-            "host": e.url.host_str().unwrap_or_default(),
-            "url": e.url.as_str(),
-            "total_frames": e.frames.len(),
-            "matched_frames": matched_count,
-            "offset": offset,
-            "limit": limit,
-            "has_more": has_more,
-            "frames": page,
-        });
-        if offset == 0
-            && let Some(obj) = out.as_object_mut()
-        {
-            obj.insert("handshake_request".into(), json!(e.request));
-            obj.insert("handshake_response".into(), json!(e.response));
-        }
-        Ok(out)
+        get_websocket_full_in_project(&self.project, args)
     }
 
     fn tool_set_http_to_repeater(&mut self, args: &Value) -> Result<Value, String> {
@@ -2714,7 +2595,10 @@ impl App {
         let tool_name = call.name.clone();
         let task = Task::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-send-group-single-packet",
+                    move || {
                     let mut val =
                         run_batch_blocking(prepared_items, SendMode::Parallel, rounds, redact_secrets)?;
                     if let Some(obj) = val.as_object_mut() {
@@ -5859,33 +5743,111 @@ impl App {
         Ok(val)
     }
 
-    fn target_memory_dir(&self) -> Result<std::path::PathBuf, String> {
+    pub(super) fn target_memory_dir(&self) -> Result<std::path::PathBuf, String> {
         let home = self.resolve_chat_home()?;
-        Ok(home.root.join("target_memory"))
+        Ok(home.target_memory_root())
     }
 
-    fn web_memory_dir(&self) -> Result<std::path::PathBuf, String> {
+    pub(super) fn web_memory_dir(&self) -> Result<std::path::PathBuf, String> {
         let home = self.resolve_chat_home()?;
         Ok(home.web_memory_root(self.project_file.as_deref()))
     }
 
-    fn tool_save_web_memory(&mut self, args: &Value) -> Result<Value, String> {
-        use kibo::agents::kibo::web_memory;
-        let root = self.web_memory_dir()?;
-        let target = arg_str(args, "target")
+    fn tool_save_web_memory_async(
+        &mut self,
+        session_idx: usize,
+        call: &ToolCallRequest,
+    ) -> ToolDispatch {
+        use kibo::agents::kibo::{web_index, web_memory};
+        let args = &call.arguments;
+        let Some(target) = arg_str(args, "target")
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or("Missing target")?;
-        let action = arg_str(args, "action").unwrap_or("sync_history");
+            .map(str::to_owned)
+        else {
+            return err_result(call, "Missing target").into_ready();
+        };
+        let action = arg_str(args, "action").unwrap_or("sync_history").to_owned();
+        if action == "unwatch" {
+            let key = target.to_ascii_lowercase();
+            let removed = if key == "*" || key == "all" {
+                let n = self.chat.web_watch.targets.len();
+                self.chat.web_watch.targets.clear();
+                self.chat.web_watch.pending_indices.clear();
+                n
+            } else {
+                let sanitized = kibo::agents::kibo::target_memory::sanitize_target_key(&target)
+                    .unwrap_or_else(|_| key);
+                usize::from(self.chat.web_watch.targets.remove(&sanitized).is_some())
+            };
+            let watched: Vec<String> = self.chat.web_watch.targets.keys().cloned().collect();
+            return ok_result(
+                call,
+                json!({
+                    "action": "unwatch",
+                    "removed": removed,
+                    "watching": !watched.is_empty(),
+                    "watched_targets": watched,
+                }),
+            )
+            .into_ready();
+        }
+        let root = match self.web_memory_dir() {
+            Ok(d) => d,
+            Err(e) => return err_result(call, e).into_ready(),
+        };
         let now = kibo::agents::kibo::target_memory::now_unix_secs();
-        let mut manifest = web_memory::load_or_create_manifest(&root, target, now)?;
-        let target_key = manifest.target_key.clone();
+        let call_id = call.id.clone();
+        let tool_name = call.name.clone();
 
-        match action {
+        match action.as_str() {
             "sync_history" => {
+                let manifest = match web_memory::load_or_create_manifest(&root, &target, now) {
+                    Ok(m) => m,
+                    Err(e) => return err_result(call, e).into_ready(),
+                };
+                let auto_sync = arg_bool(args, "auto_sync", false);
+                let include_cdn = arg_bool(args, "include_cdn", true);
+                let cdn_host = arg_str(args, "cdn_host")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let is_passive_phase = self
+                    .chat
+                    .sessions
+                    .get(session_idx)
+                    .is_some_and(|s| {
+                        s.phase_guard.phase
+                            == kibo::agents::orchestrator::OrchestratorPhase::ReconPassive
+                    });
+                let allow_fetch =
+                    auto_sync && arg_bool(args, "auto_fetch_js", true) && !is_passive_phase;
+                let watched_targets = if auto_sync {
+                    let target_key = manifest.target_key.clone();
+                    self.chat.web_watch.targets.insert(
+                        target_key.clone(),
+                        WebMemoryWatchTarget {
+                            target_key,
+                            target: target.clone(),
+                            include_cdn,
+                            cdn_host: cdn_host.clone(),
+                            allow_fetch,
+                        },
+                    );
+                    Some(
+                        self.chat
+                            .web_watch
+                            .targets
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    None
+                };
                 let total_entries = self.project.entries.len();
-                let extract_js = arg_bool(args, "extract_js", true);
-                let explicit_ids: Option<Vec<usize>> = args
+                let extract_js = arg_bool(args, "extract_js", true) || auto_sync;
+                let explicit_ids_opt: Option<Vec<usize>> = args
                     .get("ids")
                     .and_then(Value::as_array)
                     .map(|arr| {
@@ -5893,22 +5855,12 @@ impl App {
                             .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
                             .collect()
                     });
-
-                let mut scanned = 0usize;
-                let mut captured_exchanges = 0usize;
-                let mut skipped_existing = 0usize;
-                let mut skipped_other_host = 0usize;
-                let mut skipped_oversize = 0usize;
-                let mut assets_created = 0usize;
-                let mut refs_added = 0usize;
-                let mut exchange_ids = Vec::new();
-                let mut limit_reached = false;
+                let explicit_ids = explicit_ids_opt.is_some();
                 let mut has_more = false;
-
-                let indices: Vec<usize> = if let Some(ref ids) = explicit_ids {
+                let indices: Vec<usize> = if let Some(ref ids) = explicit_ids_opt {
                     for &id in ids {
                         if id == 0 || id > total_entries {
-                            return Err("History id out of range".into());
+                            return err_result(call, "History id out of range").into_ready();
                         }
                     }
                     ids.clone()
@@ -5926,286 +5878,467 @@ impl App {
                         (start_id..=end_id).collect()
                     }
                 };
-
-                let mut last_scanned = manifest.history_watermark;
-                let mut limit_reason: Option<&'static str> = None;
-                for hist_id in indices {
-                    scanned += 1;
-                    let entry = &self.project.entries[hist_id - 1];
-                    let host = entry
-                        .url
-                        .host_str()
-                        .unwrap_or("")
-                        .trim_matches(['[', ']'])
-                        .to_ascii_lowercase();
-                    if host != target_key {
-                        skipped_other_host += 1;
-                        if explicit_ids.is_none() {
-                            last_scanned = hist_id as u64;
+                let batch: Vec<web_memory::HistoryBatchEntry> = indices
+                    .into_iter()
+                    .map(|hist_id| {
+                        let entry = &self.project.entries[hist_id - 1];
+                        let req_bytes = entry.http_encoding[0].bytes(&entry.request).into_owned();
+                        let resp_bytes = if entry.response.is_empty() {
+                            None
+                        } else {
+                            Some(entry.http_encoding[1].bytes(&entry.response).into_owned())
+                        };
+                        web_memory::HistoryBatchEntry {
+                            hist_id,
+                            method: entry.method.clone(),
+                            url: entry.url.as_str().to_owned(),
+                            req_bytes,
+                            resp_bytes,
                         }
-                        continue;
-                    }
-                    let req_bytes = entry.http_encoding[0].bytes(&entry.request);
-                    let resp_bytes = if entry.response.is_empty() {
-                        None
-                    } else {
-                        Some(entry.http_encoding[1].bytes(&entry.response))
-                    };
-                    let status_code = resp_bytes
-                        .as_deref()
-                        .map(|b| {
-                            kibo::core::http_message::HttpMessage::new(b.to_vec()).status_code()
-                        })
-                        .filter(|&s| s > 0);
-                    let (maybe_id, created, reason) = web_memory::record_exchange(
-                        &root,
-                        &mut manifest,
-                        "proxy_history",
-                        &format!("history:{hist_id}"),
-                        &entry.method,
-                        entry.url.as_str(),
-                        status_code,
-                        &req_bytes,
-                        resp_bytes.as_deref(),
-                        now,
-                    )?;
-                    if let Some(r) = reason {
-                        limit_reached = true;
-                        limit_reason = Some(r);
-                        if r == "blob_too_large" {
-                            skipped_oversize += 1;
-                            if created {
-                                captured_exchanges += 1;
-                                if let Some(eid) = maybe_id {
-                                    exchange_ids.push(eid);
+                    })
+                    .collect();
+
+                let task = Task::perform(
+                    async move {
+                        let result = crate::workers::run(move || {
+                            let mut val = web_memory::sync_history_batch(
+                                &root,
+                                &target,
+                                batch,
+                                extract_js,
+                                explicit_ids,
+                                now,
+                            )?;
+                            let auto_fetch_res = if allow_fetch
+                                && val.get("refs_pending").and_then(Value::as_u64).unwrap_or(0) > 0
+                            {
+                                Some(web_memory::fetch_web_assets_blocking(
+                                    &root,
+                                    kibo::agents::kibo::FetchAssetsParams {
+                                        target: target.clone(),
+                                        include_cdn,
+                                        cdn_host,
+                                        include_source_maps: false,
+                                        follow_nested: true,
+                                        max_depth: 1,
+                                        max_assets: 32,
+                                        dry_run: false,
+                                        explicit_urls: Vec::new(),
+                                    },
+                                ))
+                            } else {
+                                None
+                            };
+                            let auto_index_res = if auto_sync {
+                                web_memory::load_manifest(&root, &target)
+                                    .and_then(|m| web_index::sync_manifest_to_index(&root, &m, false))
+                                    .ok()
+                            } else {
+                                None
+                            };
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("has_more".into(), json!(has_more));
+                                if let Some(watched) = watched_targets {
+                                    obj.insert("auto_sync".into(), json!(true));
+                                    obj.insert("auto_fetch_js".into(), json!(allow_fetch));
+                                    obj.insert("watched_targets".into(), json!(watched));
+                                }
+                                if let Some(fetch_res) = auto_fetch_res {
+                                    match fetch_res {
+                                        Ok(v) => {
+                                            obj.insert("auto_fetch".into(), v);
+                                        }
+                                        Err(e) => {
+                                            obj.insert("auto_fetch_error".into(), json!(e));
+                                        }
+                                    }
+                                }
+                                if let Some(stats) = auto_index_res {
+                                    obj.insert("auto_index".into(), serde_json::to_value(stats).unwrap_or(Value::Null));
                                 }
                             }
-                            if explicit_ids.is_none() {
-                                last_scanned = hist_id as u64;
-                            }
-                            continue;
+                            Ok(AsyncToolPayload::Json(val))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("sync_history worker failed: {e}")));
+                        AsyncToolOutcome {
+                            call_id,
+                            tool_name,
+                            result,
                         }
-                        // Quota or manifest_limit: do NOT advance watermark past this entry.
-                        break;
-                    }
-                    if explicit_ids.is_none() {
-                        last_scanned = hist_id as u64;
-                    }
-                    if created {
-                        captured_exchanges += 1;
-                        if let Some(eid) = maybe_id {
-                            exchange_ids.push(eid);
-                            if extract_js {
-                                let (ac, ra, lr) = web_memory::extract_js_from_exchange(
+                    },
+                    |out| M::Chat(super::Action::ToolDone(out)),
+                );
+                ToolDispatch::Pending {
+                    task,
+                    ui_task: None,
+                }
+            }
+            "capture_repeater" => {
+                let Some(idx) = arg_usize(args, "index").and_then(|n| n.checked_sub(1)) else {
+                    return err_result(
+                        call,
+                        if arg_usize(args, "index") == Some(0) {
+                            "Repeater tab numbers start at 1."
+                        } else {
+                            "Missing Repeater tab index (1-based)."
+                        },
+                    )
+                    .into_ready();
+                };
+                if idx >= self.project.drafts.len() {
+                    return err_result(call, "Repeater tab number out of range.").into_ready();
+                }
+                let tab_id = self.tab_id_at(idx);
+                let Some(rt) = self.drafts.runtime.http.get(&tab_id) else {
+                    return err_result(call, "Repeater tab has no response").into_ready();
+                };
+                let Some(snap_idx) = rt.history.len().checked_sub(1) else {
+                    return err_result(call, "Repeater tab has no response").into_ready();
+                };
+                let snap = &rt.history[snap_idx];
+                let req_bytes = snap.request_encoding.bytes(&snap.request).into_owned();
+                let resp_bytes = snap.response_encoding.bytes(&snap.response).into_owned();
+                let service_url = snap.service_url.clone();
+                let extract_js = arg_bool(args, "extract_js", true);
+
+                let task = Task::perform(
+                    async move {
+                        let result = crate::workers::run(move || {
+                            let mut manifest =
+                                web_memory::load_or_create_manifest(&root, &target, now)?;
+                            let target_key = manifest.target_key.clone();
+                            let req_msg = kibo::core::http_message::HttpMessage::new(req_bytes.clone());
+                            let resp_msg =
+                                kibo::core::http_message::HttpMessage::new(resp_bytes.clone());
+                            let method = req_msg.method();
+                            let target_path = req_msg
+                                .start_line()
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("/")
+                                .to_owned();
+                            let url = if target_path.starts_with("http://")
+                                || target_path.starts_with("https://")
+                            {
+                                target_path
+                            } else {
+                                format!("{}{}", service_url.trim_end_matches('/'), target_path)
+                            };
+                            let status = Some(resp_msg.status_code()).filter(|&s| s > 0);
+                            let (maybe_id, created, mut reason) = web_memory::record_exchange(
+                                &root,
+                                &mut manifest,
+                                "repeater",
+                                &format!("repeater:{tab_id}:{snap_idx}"),
+                                &method,
+                                &url,
+                                status,
+                                &req_bytes,
+                                Some(&resp_bytes),
+                                now,
+                            )?;
+                            let mut assets_created = 0usize;
+                            if let Some(eid) = maybe_id
+                                && extract_js
+                            {
+                                let (ac, _, lr) = web_memory::extract_js_from_exchange(
                                     &root,
                                     &mut manifest,
                                     eid,
                                     false,
                                     now,
                                 )?;
-                                assets_created += ac;
-                                refs_added += ra;
-                                if let Some(r) = lr {
-                                    limit_reached = true;
-                                    limit_reason = Some(r);
-                                    if r != "blob_too_large" {
-                                        break;
-                                    }
+                                assets_created = ac;
+                                if reason.is_none() {
+                                    reason = lr;
                                 }
                             }
+                            web_memory::save_manifest(&root, &mut manifest)?;
+                            Ok(AsyncToolPayload::Json(json!({
+                                "action": "capture_repeater",
+                                "target": target_key,
+                                "storage": "project_web_memory",
+                                "captured": created,
+                                "exchange_id": maybe_id,
+                                "assets_created": assets_created,
+                                "limit_reached": reason.is_some(),
+                                "reason": reason,
+                            })))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("capture_repeater worker failed: {e}")));
+                        AsyncToolOutcome {
+                            call_id,
+                            tool_name,
+                            result,
                         }
-                    } else {
-                        skipped_existing += 1;
-                    }
+                    },
+                    |out| M::Chat(super::Action::ToolDone(out)),
+                );
+                ToolDispatch::Pending {
+                    task,
+                    ui_task: None,
                 }
-                if explicit_ids.is_none() {
-                    manifest.history_watermark = last_scanned;
-                }
-                web_memory::save_manifest(&root, &mut manifest)?;
-                let refs_pending = manifest.refs.iter().filter(|r| r.status == "pending").count();
-                Ok(json!({
-                    "action": "sync_history",
-                    "target": target_key,
-                    "storage": "project_web_memory",
-                    "scanned": scanned,
-                    "captured_exchanges": captured_exchanges,
-                    "skipped_existing": skipped_existing,
-                    "skipped_other_host": skipped_other_host,
-                    "skipped_oversize": skipped_oversize,
-                    "history_watermark": manifest.history_watermark,
-                    "has_more": has_more,
-                    "assets_created": assets_created,
-                    "refs_added": refs_added,
-                    "refs_pending": refs_pending,
-                    "exchange_ids": exchange_ids,
-                    "limit_reached": limit_reached,
-                    "reason": limit_reason,
-                }))
-            }
-            "capture_repeater" => {
-                let idx = arg_usize(args, "index")
-                    .ok_or("Missing Repeater tab index (1-based).")?
-                    .checked_sub(1)
-                    .ok_or("Repeater tab numbers start at 1.")?;
-                if idx >= self.project.drafts.len() {
-                    return Err("Repeater tab number out of range.".into());
-                }
-                let tab_id = self.tab_id_at(idx);
-                let rt = self
-                    .drafts
-                    .runtime
-                    .http
-                    .get(&tab_id)
-                    .ok_or("Repeater tab has no response")?;
-                let snap_idx = rt.history.len().checked_sub(1).ok_or("Repeater tab has no response")?;
-                let snap = &rt.history[snap_idx];
-                let req_bytes = snap.request_encoding.bytes(&snap.request);
-                let resp_bytes = snap.response_encoding.bytes(&snap.response);
-                let req_msg = kibo::core::http_message::HttpMessage::new(req_bytes.to_vec());
-                let resp_msg = kibo::core::http_message::HttpMessage::new(resp_bytes.to_vec());
-                let method = req_msg.method();
-                let target_path = req_msg
-                    .start_line()
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("/")
-                    .to_owned();
-                let url = if target_path.starts_with("http://") || target_path.starts_with("https://") {
-                    target_path
-                } else {
-                    format!("{}{}", snap.service_url.trim_end_matches('/'), target_path)
-                };
-                let status = Some(resp_msg.status_code()).filter(|&s| s > 0);
-                let (maybe_id, created, mut reason) = web_memory::record_exchange(
-                    &root,
-                    &mut manifest,
-                    "repeater",
-                    &format!("repeater:{tab_id}:{snap_idx}"),
-                    &method,
-                    &url,
-                    status,
-                    &req_bytes,
-                    Some(&resp_bytes),
-                    now,
-                )?;
-                let mut assets_created = 0usize;
-                if let Some(eid) = maybe_id
-                    && arg_bool(args, "extract_js", true)
-                {
-                    let (ac, _, lr) =
-                        web_memory::extract_js_from_exchange(&root, &mut manifest, eid, false, now)?;
-                    assets_created = ac;
-                    if reason.is_none() {
-                        reason = lr;
-                    }
-                }
-                web_memory::save_manifest(&root, &mut manifest)?;
-                Ok(json!({
-                    "action": "capture_repeater",
-                    "target": target_key,
-                    "storage": "project_web_memory",
-                    "captured": created,
-                    "exchange_id": maybe_id,
-                    "assets_created": assets_created,
-                    "limit_reached": reason.is_some(),
-                    "reason": reason,
-                }))
             }
             "extract_js" => {
                 let force = arg_bool(args, "force", false);
-                let ex_ids: Vec<u64> = manifest.exchanges.iter().map(|e| e.id).collect();
-                let mut assets_created = 0usize;
-                let mut refs_added = 0usize;
-                let mut limit_reached = false;
-                for eid in ex_ids {
-                    let (ac, ra, lr) =
-                        web_memory::extract_js_from_exchange(&root, &mut manifest, eid, force, now)?;
-                    assets_created += ac;
-                    refs_added += ra;
-                    if lr.is_some() {
-                        limit_reached = true;
-                        break;
-                    }
+                let task = Task::perform(
+                    async move {
+                        let result = crate::workers::run(move || {
+                            web_memory::extract_js_batch(&root, &target, force, now)
+                                .map(AsyncToolPayload::Json)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("extract_js worker failed: {e}")));
+                        AsyncToolOutcome {
+                            call_id,
+                            tool_name,
+                            result,
+                        }
+                    },
+                    |out| M::Chat(super::Action::ToolDone(out)),
+                );
+                ToolDispatch::Pending {
+                    task,
+                    ui_task: None,
                 }
-                web_memory::save_manifest(&root, &mut manifest)?;
-                let refs_pending = manifest.refs.iter().filter(|r| r.status == "pending").count();
-                Ok(json!({
-                    "action": "extract_js",
-                    "target": target_key,
-                    "storage": "project_web_memory",
-                    "assets_created": assets_created,
-                    "refs_added": refs_added,
-                    "refs_pending": refs_pending,
-                    "limit_reached": limit_reached,
-                }))
             }
             "sync_index" => {
                 let rebuild = arg_bool(args, "rebuild", false);
-                let stats = kibo::agents::kibo::web_index::sync_manifest_to_index(
-                    &root,
-                    &manifest,
-                    rebuild,
-                )?;
-                Ok(json!({
-                    "action": "sync_index",
-                    "target": target_key,
-                    "storage": "project_web_memory_sqlite_index",
-                    "stats": stats,
-                }))
+                let task = Task::perform(
+                    async move {
+                        let result = crate::workers::run(move || {
+                            let manifest = web_memory::load_manifest(&root, &target)?;
+                            let target_key = manifest.target_key.clone();
+                            let _ = web_index::set_target_status(&root, &target_key, "indexing");
+                            match web_index::sync_manifest_to_index(&root, &manifest, rebuild) {
+                                Ok(stats) => Ok(AsyncToolPayload::Json(json!({
+                                    "action": "sync_index",
+                                    "target": target_key,
+                                    "storage": "project_web_memory_sqlite_index",
+                                    "stats": stats,
+                                }))),
+                                Err(e) => {
+                                    let _ = web_index::set_target_status(&root, &target_key, "failed");
+                                    Err(e)
+                                }
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("sync_index worker failed: {e}")));
+                        AsyncToolOutcome {
+                            call_id,
+                            tool_name,
+                            result,
+                        }
+                    },
+                    |out| M::Chat(super::Action::ToolDone(out)),
+                );
+                ToolDispatch::Pending {
+                    task,
+                    ui_task: None,
+                }
             }
-            other => Err(format!("Unknown action '{other}'")),
+            other => err_result(call, format!("Unknown action '{other}'")).into_ready(),
         }
     }
 
-    fn tool_sync_web_index_async(&mut self, call: &ToolCallRequest) -> ToolDispatch {
-        let Some(target) = arg_str(&call.arguments, "target")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-        else {
-            return err_result(call, "Missing target").into_ready();
-        };
-        let rebuild = arg_bool(&call.arguments, "rebuild", false);
-        let root = match self.web_memory_dir() {
-            Ok(d) => d,
-            Err(e) => return err_result(call, e).into_ready(),
-        };
-        let call_id = call.id.clone();
-        let tool_name = call.name.clone();
-        let task = Task::perform(
-            async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    use kibo::agents::kibo::{web_index, web_memory};
-                    let manifest = web_memory::load_manifest(&root, &target)?;
-                    let target_key = manifest.target_key.clone();
-                    let _ = web_index::set_target_status(&root, &target_key, "indexing");
-                    match web_index::sync_manifest_to_index(&root, &manifest, rebuild) {
-                        Ok(stats) => Ok(AsyncToolPayload::Json(json!({
-                            "action": "sync_index",
-                            "target": target_key,
-                            "storage": "project_web_memory_sqlite_index",
-                            "stats": stats,
-                        }))),
-                        Err(e) => {
-                            let _ = web_index::set_target_status(&root, &target_key, "failed");
-                            Err(e)
-                        }
-                    }
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("sync_index worker failed: {e}")));
-                AsyncToolOutcome {
-                    call_id,
-                    tool_name,
-                    result,
-                }
-            },
-            |out| M::Chat(super::Action::ToolDone(out)),
-        );
-        ToolDispatch::Pending {
-            task,
-            ui_task: None,
+    /// Queues newly arrived Proxy HTTP entries matching any in-memory watched target
+    /// and starts a single-flight background auto-sync (`capture + extract_js +
+    /// optional unauthenticated CDN/JS fetch + incremental sync_index`).
+    pub(crate) fn schedule_web_memory_autosync(
+        &mut self,
+        added: std::ops::Range<usize>,
+        updated: &[usize],
+    ) -> Task<M> {
+        if self.chat.web_watch.targets.is_empty() {
+            return Task::none();
         }
+        let mut matched_any = false;
+        for idx in added.chain(updated.iter().copied()) {
+            let Some(entry) = self.project.entries.get(idx) else {
+                continue;
+            };
+            if !matches!(entry.url.scheme(), "http" | "https") {
+                continue;
+            }
+            let Some(host) = entry.url.host_str() else {
+                continue;
+            };
+            if self
+                .chat
+                .web_watch
+                .targets
+                .keys()
+                .any(|key| host_matches_watch_target(host, key))
+            {
+                self.chat.web_watch.pending_indices.insert(idx);
+                matched_any = true;
+            }
+        }
+        if !matched_any && self.chat.web_watch.pending_indices.is_empty() {
+            return Task::none();
+        }
+        self.start_next_web_memory_autosync()
+    }
+
+    pub(super) fn finish_web_memory_autosync(&mut self, epoch: u64, changed: bool) -> Task<M> {
+        if epoch != self.project_epoch {
+            return Task::none();
+        }
+        self.chat.web_watch.in_flight = false;
+        if changed {
+            for session in &mut self.chat.sessions {
+                session.phase_guard.invalidate_web_memory_reads();
+            }
+        }
+        self.start_next_web_memory_autosync()
+    }
+
+    fn start_next_web_memory_autosync(&mut self) -> Task<M> {
+        use kibo::agents::kibo::{web_index, web_memory};
+        if self.chat.web_watch.in_flight
+            || self.chat.web_watch.targets.is_empty()
+            || self.chat.web_watch.pending_indices.is_empty()
+        {
+            return Task::none();
+        }
+        let Ok(root) = self.web_memory_dir() else {
+            self.chat.web_watch.pending_indices.clear();
+            return Task::none();
+        };
+        let is_passive_phase = self.chat.sessions.get(self.chat.index).is_some_and(|s| {
+            s.phase_guard.phase == kibo::agents::orchestrator::OrchestratorPhase::ReconPassive
+        });
+        let indices: Vec<usize> = std::mem::take(&mut self.chat.web_watch.pending_indices)
+            .into_iter()
+            .collect();
+        let mut grouped: std::collections::BTreeMap<
+            String,
+            (WebMemoryWatchTarget, Vec<web_memory::HistoryBatchEntry>),
+        > = std::collections::BTreeMap::new();
+        for &idx in &indices {
+            let Some(entry) = self.project.entries.get(idx) else {
+                continue;
+            };
+            if !matches!(entry.url.scheme(), "http" | "https") {
+                continue;
+            }
+            let Some(host) = entry.url.host_str() else {
+                continue;
+            };
+            let Some(watch) = self
+                .chat
+                .web_watch
+                .targets
+                .values()
+                .find(|w| host_matches_watch_target(host, &w.target_key))
+            else {
+                continue;
+            };
+            let host_key = host.trim_matches(['[', ']']).to_ascii_lowercase();
+            let req_bytes = entry.http_encoding[0].bytes(&entry.request).into_owned();
+            let resp_bytes = if entry.response.is_empty() {
+                None
+            } else {
+                Some(entry.http_encoding[1].bytes(&entry.response).into_owned())
+            };
+            let slot = grouped.entry(host_key.clone()).or_insert_with(|| {
+                let mut host_watch = watch.clone();
+                host_watch.target_key = host_key.clone();
+                host_watch.target = host_key;
+                (host_watch, Vec::new())
+            });
+            slot.1.push(web_memory::HistoryBatchEntry {
+                hist_id: idx + 1,
+                method: entry.method.clone(),
+                url: entry.url.as_str().to_owned(),
+                req_bytes,
+                resp_bytes,
+            });
+        }
+        let jobs: Vec<(WebMemoryWatchTarget, Vec<web_memory::HistoryBatchEntry>)> =
+            grouped.into_values().collect();
+        if jobs.is_empty() {
+            return Task::none();
+        }
+        self.chat.web_watch.in_flight = true;
+        let epoch = self.project_epoch;
+        let now = kibo::agents::kibo::target_memory::now_unix_secs();
+        Task::perform(
+            async move {
+                kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "web-memory-autosync",
+                    move || {
+                        let mut changed = false;
+                        for (watch, batch) in jobs {
+                            let Ok(val) = web_memory::sync_history_batch(
+                                &root,
+                                &watch.target,
+                                batch,
+                                true,
+                                true,
+                                now,
+                            ) else {
+                                continue;
+                            };
+                            let captured = val
+                                .get("captured_exchanges")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let assets_created = val
+                                .get("assets_created")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let refs_added =
+                                val.get("refs_added").and_then(Value::as_u64).unwrap_or(0);
+                            let refs_pending =
+                                val.get("refs_pending").and_then(Value::as_u64).unwrap_or(0);
+                            let mut fetched = 0u64;
+                            if watch.allow_fetch
+                                && !is_passive_phase
+                                && refs_pending > 0
+                                && (captured > 0 || refs_added > 0)
+                                && let Ok(fetch_val) = web_memory::fetch_web_assets_blocking(
+                                    &root,
+                                    kibo::agents::kibo::FetchAssetsParams {
+                                        target: watch.target.clone(),
+                                        include_cdn: watch.include_cdn,
+                                        cdn_host: watch.cdn_host.clone(),
+                                        include_source_maps: false,
+                                        follow_nested: true,
+                                        max_depth: 1,
+                                        max_assets: 32,
+                                        dry_run: false,
+                                        explicit_urls: Vec::new(),
+                                    },
+                                )
+                            {
+                                fetched = fetch_val
+                                    .get("fetched")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                            }
+                            if captured > 0 || assets_created > 0 || fetched > 0 {
+                                changed = true;
+                                if let Ok(manifest) = web_memory::load_manifest(&root, &watch.target)
+                                {
+                                    let _ = web_index::sync_manifest_to_index(
+                                        &root, &manifest, false,
+                                    );
+                                }
+                            }
+                        }
+                        changed
+                    },
+                )
+                .await
+                .unwrap_or(false)
+            },
+            move |changed| M::Chat(super::Action::WebMemoryAutoSyncDone { epoch, changed }),
+        )
     }
 
     fn tool_fetch_web_assets_async(&mut self, call: &ToolCallRequest) -> ToolDispatch {
@@ -6254,7 +6387,10 @@ impl App {
         let tool_name = call.name.clone();
         let task = Task::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-fetch-web-assets",
+                    move || {
                     kibo::agents::kibo::web_memory::fetch_web_assets_blocking(&root, params)
                         .map(AsyncToolPayload::Json)
                 })
@@ -6275,260 +6411,13 @@ impl App {
     }
 
     fn tool_read_web_memory(&self, args: &Value) -> Result<Value, String> {
-        use kibo::agents::kibo::web_memory;
         let root = self.web_memory_dir()?;
-        let target = arg_str(args, "target")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or("Missing target")?;
-        let action = arg_str(args, "action").unwrap_or("stats");
-        let manifest = web_memory::load_manifest(&root, target)?;
-
-        match action {
-            "stats" => Ok(manifest.stats_json()),
-            "index" => {
-                let kind = arg_str(args, "kind").unwrap_or("all");
-                let offset = arg_usize(args, "offset").unwrap_or(0);
-                let limit = arg_usize(args, "limit").unwrap_or(25);
-                web_memory::index_manifest(
-                    &manifest,
-                    kind,
-                    arg_str(args, "host"),
-                    arg_str(args, "asset_kind"),
-                    arg_str(args, "discovery"),
-                    arg_str(args, "status"),
-                    arg_str(args, "url_contains"),
-                    offset,
-                    limit,
-                )
-            }
-            "exchange" => {
-                let id = arg_u64(args, "id").ok_or("Missing exchange id")?;
-                let part = arg_str(args, "part").unwrap_or("both");
-                let offset = arg_usize(args, "offset").unwrap_or(0);
-                let limit = arg_usize(args, "limit").unwrap_or(4096);
-                let redact = arg_bool(args, "redact_secrets", true);
-                match part {
-                    "request" | "response" => web_memory::read_exchange_part(
-                        &root, &manifest, id, part, offset, limit, redact,
-                    ),
-                    "both" => {
-                        let req = web_memory::read_exchange_part(
-                            &root, &manifest, id, "request", offset, limit, redact,
-                        )?;
-                        let resp = web_memory::read_exchange_part(
-                            &root, &manifest, id, "response", offset, limit, redact,
-                        )?;
-                        Ok(json!({
-                            "ref": manifest.exchange_ref(id),
-                            "request": req,
-                            "response": resp,
-                        }))
-                    }
-                    other => Err(format!("Unknown exchange part '{other}'")),
-                }
-            }
-            "asset" => {
-                let id = arg_u64(args, "id");
-                let url = arg_str(args, "url");
-                let offset = arg_usize(args, "offset").unwrap_or(0);
-                let limit = arg_usize(args, "limit").unwrap_or(4096);
-                let line_start = arg_usize(args, "line_start");
-                let line_end = arg_usize(args, "line_end");
-                web_memory::read_asset_slice(
-                    &root, &manifest, id, url, offset, limit, line_start, line_end,
-                )
-            }
-            "search" => {
-                let query = arg_str(args, "query").ok_or("Missing query")?;
-                let use_regex = arg_bool(args, "regex", false);
-                let scopes: Vec<String> = args
-                    .get("in")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let case_sensitive = arg_bool(args, "case_sensitive", false);
-                let limit = arg_usize(args, "limit").unwrap_or(20);
-                let ctx = arg_usize(args, "context_chars").unwrap_or(80);
-                web_memory::search_blobs(
-                    &root,
-                    &manifest,
-                    query,
-                    use_regex,
-                    &scopes,
-                    case_sensitive,
-                    limit,
-                    ctx,
-                )
-            }
-            "extract" => {
-                let asset_id = arg_u64(args, "asset_id").or_else(|| arg_u64(args, "id"));
-                web_memory::extract_routes(&root, &manifest, asset_id)
-            }
-            "coverage" => {
-                let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
-                kibo::agents::kibo::web_index::coverage_report_with_freshness(
-                    &root,
-                    &manifest.target_key,
-                    Some(&live_digest),
-                )
-            }
-            "search_index" => {
-                let query = arg_str(args, "query").ok_or("Missing query for action=search_index")?;
-                let doc_kind = arg_str(args, "kind")
-                    .filter(|k| *k != "all")
-                    .or_else(|| arg_str(args, "asset_kind"))
-                    .map(|k| match k.trim().to_ascii_lowercase().as_str() {
-                        "assets" => "asset",
-                        "exchanges" => "exchange",
-                        "refs" => "ref",
-                        "source_maps" | "sourcemap" | "sourcemaps" => "source_map",
-                        other => match other {
-                            "asset" => "asset",
-                            "exchange" => "exchange",
-                            "ref" => "ref",
-                            "source_map" => "source_map",
-                            _ => k,
-                        },
-                    });
-                let current_only = arg_bool(args, "current_only", false);
-                let limit = arg_usize(args, "limit").unwrap_or(25);
-                let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
-                kibo::agents::kibo::web_index::search_index(
-                    &root,
-                    Some(&manifest.target_key),
-                    query,
-                    doc_kind,
-                    current_only,
-                    limit,
-                    Some(&live_digest),
-                )
-            }
-            "outline" => {
-                let limit = arg_usize(args, "limit").unwrap_or(10);
-                kibo::agents::kibo::web_index::outline_report(&root, &manifest.target_key, limit)
-            }
-            "versions" => {
-                let url = arg_str(args, "url").ok_or("Missing url for action=versions")?;
-                kibo::agents::kibo::web_index::versions_report(&root, &manifest.target_key, url)
-            }
-            "trace" => {
-                use kibo::agents::kibo::TraceDirection;
-                let start = arg_str(args, "key")
-                    .or_else(|| arg_str(args, "url"))
-                    .ok_or("Missing key for action=trace")?;
-                let depth = arg_usize(args, "depth").unwrap_or(2);
-                let dir = arg_str(args, "direction")
-                    .and_then(TraceDirection::from_label)
-                    .unwrap_or(TraceDirection::Both);
-                let edge_types: Vec<String> = args
-                    .get("edge_types")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let limit = arg_usize(args, "limit").unwrap_or(25);
-                kibo::agents::kibo::web_index::trace_documents(
-                    &root,
-                    &manifest.target_key,
-                    start,
-                    depth,
-                    dir,
-                    &edge_types,
-                    limit,
-                )
-            }
-            "js_symbols" => {
-                let asset_id = arg_u64(args, "asset_id").or_else(|| arg_u64(args, "id"));
-                let query = arg_str(args, "query");
-                let limit = arg_usize(args, "limit").unwrap_or(50);
-                let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
-                kibo::agents::kibo::web_index::js_symbols_report(
-                    &root,
-                    &manifest.target_key,
-                    asset_id,
-                    query,
-                    limit,
-                    Some(&live_digest),
-                )
-            }
-            "callers" => {
-                let name = arg_str(args, "key")
-                    .or_else(|| arg_str(args, "query"))
-                    .ok_or("Missing function name (`key` or `query`) for action=callers")?;
-                let asset_id = arg_u64(args, "asset_id").or_else(|| arg_u64(args, "id"));
-                let limit = arg_usize(args, "limit").unwrap_or(50);
-                let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
-                kibo::agents::kibo::web_index::js_callers_report(
-                    &root,
-                    &manifest.target_key,
-                    name,
-                    asset_id,
-                    limit,
-                    Some(&live_digest),
-                )
-            }
-            "callees" => {
-                let name = arg_str(args, "key")
-                    .or_else(|| arg_str(args, "query"))
-                    .ok_or("Missing function name (`key` or `query`) for action=callees")?;
-                let asset_id = arg_u64(args, "asset_id").or_else(|| arg_u64(args, "id"));
-                let limit = arg_usize(args, "limit").unwrap_or(50);
-                let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
-                kibo::agents::kibo::web_index::js_callees_report(
-                    &root,
-                    &manifest.target_key,
-                    name,
-                    asset_id,
-                    limit,
-                    Some(&live_digest),
-                )
-            }
-            "js_trace" => {
-                use kibo::agents::kibo::TraceDirection;
-                let name = arg_str(args, "key")
-                    .or_else(|| arg_str(args, "query"))
-                    .ok_or("Missing function name (`key` or `query`) for action=js_trace")?;
-                let depth = arg_usize(args, "depth").unwrap_or(2);
-                let dir = arg_str(args, "direction")
-                    .and_then(TraceDirection::from_label)
-                    .unwrap_or(TraceDirection::Both);
-                let limit = arg_usize(args, "limit").unwrap_or(50);
-                let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
-                kibo::agents::kibo::web_index::js_trace_report(
-                    &root,
-                    &manifest.target_key,
-                    name,
-                    dir,
-                    depth,
-                    limit,
-                    Some(&live_digest),
-                )
-            }
-            other => Err(format!("Unknown action '{other}'")),
-        }
+        read_web_memory_in_dir(&root, args)
     }
 
     fn tool_find_web_memory(&self, args: &Value) -> Result<Value, String> {
         let root = self.web_memory_dir()?;
-        let limit = arg_usize(args, "limit").unwrap_or(25);
-        kibo::agents::kibo::web_memory::find_across_targets(
-            &root,
-            arg_str(args, "query"),
-            arg_str(args, "asset_kind"),
-            arg_str(args, "discovery"),
-            arg_str(args, "status"),
-            limit,
-        )
+        find_web_memory_in_dir(&root, args)
     }
 
     fn tool_bug_catalog(&self, args: &Value) -> Result<Value, String> {
@@ -6646,614 +6535,20 @@ impl App {
     }
 
     fn tool_target_memory_search(&self, args: &Value) -> Result<Value, String> {
-        use kibo::agents::kibo::{
-            GraphSearchQuery, TraceDirection, target_memory,
-        };
         let dir = self.target_memory_dir()?;
-        let action = arg_str(args, "action").unwrap_or("search");
-        let limit = arg_usize(args, "limit").unwrap_or(25).clamp(1, 100);
-        match action {
-            "list" => {
-                let targets = target_memory::list_targets(&dir)?;
-                Ok(json!({
-                    "dir": dir.display().to_string(),
-                    "storage": "lz4(.kmem.lz4)",
-                    "total": targets.len(),
-                    "targets": targets,
-                }))
-            }
-            "inspect" => {
-                let target = arg_str(args, "target")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Missing target host for action=inspect.")?;
-                let mem = target_memory::load_or_create_target(&dir, target)?;
-                let path = target_memory::target_memory_path(&dir, target)?;
-                let summary = mem.matrix.summary();
-                let next: Vec<Value> = mem
-                    .matrix
-                    .next_candidates(limit)
-                    .into_iter()
-                    .map(|e| {
-                        json!({
-                            "method": e.method,
-                            "path": e.path,
-                            "bug_class": e.bug_class.id(),
-                            "label": e.bug_class.label(),
-                            "recommended_tool": e.bug_class.descriptor().recommended_tool,
-                            "status": e.status.label(),
-                        })
-                    })
-                    .collect();
-                let q = arg_str(args, "query").unwrap_or("");
-                let matrix_hits: Vec<Value> = mem
-                    .matrix
-                    .search(q, limit)
-                    .into_iter()
-                    .map(|e| {
-                        json!({
-                            "method": e.method,
-                            "path": e.path,
-                            "bug_class": e.bug_class.id(),
-                            "status": e.status.label(),
-                            "attempts": e.attempts,
-                            "notes": e.notes,
-                            "evidence_ref": e.evidence_ref,
-                        })
-                    })
-                    .collect();
-                Ok(json!({
-                    "target": mem.target,
-                    "path": path.display().to_string(),
-                    "storage": "lz4(.kmem.lz4)",
-                    "schema_version": mem.schema_version,
-                    "tech_stack": mem.tech_stack,
-                    "auth_notes": mem.auth_notes,
-                    "refinements": mem.refinements,
-                    "facts": mem.facts,
-                    "matrix_summary": summary,
-                    "graph_outline": mem.graph.outline(8),
-                    "next_untested": next,
-                    "matrix_entries": matrix_hits,
-                    "compact_prompt": mem.to_compact_prompt(8),
-                }))
-            }
-            "outline" => {
-                let target = arg_str(args, "target")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Missing target host for action=outline.")?;
-                let mem = target_memory::load_or_create_target(&dir, target)?;
-                let outline = mem.graph.outline(limit.min(20));
-                Ok(json!({
-                    "target": mem.target,
-                    "storage": "lz4(.kmem.lz4)",
-                    "action": "outline",
-                    "outline": outline,
-                }))
-            }
-            "neighbors" | "trace" => {
-                let target = arg_str(args, "target")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Missing target host for action=trace.")?;
-                let key = arg_str(args, "key")
-                    .or_else(|| arg_str(args, "query"))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Missing 'key' start node for action=neighbors/trace.")?;
-                let default_depth = if action == "neighbors" { 1 } else { 2 };
-                let depth = arg_usize(args, "depth").unwrap_or(default_depth);
-                let direction = arg_str(args, "direction")
-                    .and_then(TraceDirection::from_label)
-                    .unwrap_or(TraceDirection::Both);
-                let edge_types: Vec<String> = args
-                    .get("edge_types")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mem = target_memory::load_or_create_target(&dir, target)?;
-                let trace = mem.graph.trace(key, depth, direction, &edge_types, limit);
-                Ok(json!({
-                    "target": mem.target,
-                    "storage": "lz4(.kmem.lz4)",
-                    "action": action,
-                    "trace": trace,
-                }))
-            }
-            "coverage" => {
-                use kibo::agents::kibo::TestStatus;
-                let target = arg_str(args, "target")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Missing target host for action=coverage.")?;
-                let mem = target_memory::load_or_create_target(&dir, target)?;
-                let coverage = mem.graph.coverage(limit);
-                let mut not_tested_cells = Vec::new();
-                let mut in_progress_testing_cells = Vec::new();
-                let mut vuln_without_evidence = Vec::new();
-                for entry in mem.matrix.entries() {
-                    match entry.status {
-                        TestStatus::NotTested => {
-                            if not_tested_cells.len() < limit {
-                                not_tested_cells.push(json!({
-                                    "method": entry.method,
-                                    "path": entry.path,
-                                    "bug_class": entry.bug_class.id(),
-                                    "attempts": entry.attempts,
-                                }));
-                            }
-                        }
-                        TestStatus::Testing => {
-                            if in_progress_testing_cells.len() < limit {
-                                in_progress_testing_cells.push(json!({
-                                    "method": entry.method,
-                                    "path": entry.path,
-                                    "bug_class": entry.bug_class.id(),
-                                    "notes": entry.notes,
-                                    "updated_at": entry.updated_at,
-                                }));
-                            }
-                        }
-                        TestStatus::Vuln => {
-                            let missing_ev = entry
-                                .evidence_ref
-                                .as_deref()
-                                .is_none_or(|s| s.trim().is_empty());
-                            if missing_ev && vuln_without_evidence.len() < limit {
-                                vuln_without_evidence.push(json!({
-                                    "method": entry.method,
-                                    "path": entry.path,
-                                    "bug_class": entry.bug_class.id(),
-                                }));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(json!({
-                    "target": mem.target,
-                    "storage": "lz4(.kmem.lz4)",
-                    "action": "coverage",
-                    "coverage": coverage,
-                    "matrix_summary": mem.matrix.summary(),
-                    "not_tested_cells": not_tested_cells,
-                    "in_progress_testing_cells": in_progress_testing_cells,
-                    "vuln_without_evidence": vuln_without_evidence,
-                }))
-            }
-            "search" => {
-                if let Some(target) = arg_str(args, "target")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let mem = target_memory::load_or_create_target(&dir, target)?;
-                    let query = arg_str(args, "query").unwrap_or("");
-                    let kind = arg_str(args, "kind");
-                    let edge_type = arg_str(args, "edge_type");
-                    let res = mem.graph.search(
-                        &GraphSearchQuery {
-                            query,
-                            kind,
-                            edge_type,
-                        },
-                        limit,
-                    );
-                    Ok(json!({
-                        "target": mem.target,
-                        "storage": "lz4(.kmem.lz4)",
-                        "action": "search",
-                        "query": query,
-                        "nodes": res.nodes,
-                        "edges": res.edges,
-                        "truncated": res.truncated,
-                    }))
-                } else {
-                    let query = arg_str(args, "query").unwrap_or("");
-                    let kind = arg_str(args, "kind");
-                    let edge_type = arg_str(args, "edge_type");
-                    let hits =
-                        target_memory::search_all_filtered(&dir, query, kind, edge_type, limit)?;
-                    Ok(json!({
-                        "dir": dir.display().to_string(),
-                        "storage": "lz4(.kmem.lz4)",
-                        "query": query,
-                        "kind": kind,
-                        "edge_type": edge_type,
-                        "count": hits.len(),
-                        "hits": hits,
-                    }))
-                }
-            }
-            other => Err(format!("Unknown target_memory_search action '{other}'.")),
-        }
+        search_target_memory_in_dir(&dir, args)
     }
 
     fn tool_target_memory_update(&mut self, args: &Value) -> Result<Value, String> {
-        use kibo::agents::kibo::{
-            BugClass, KiboProvenance, TestStatus, UpsertStatus,
-            target_memory::{self, TargetFactKind},
-        };
         let dir = self.target_memory_dir()?;
-        let target = arg_str(args, "target")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or("Missing target host.")?;
-        let action = arg_str(args, "action").ok_or("Missing action.")?;
-        let now = target_memory::now_unix_secs();
-        let mut mem = target_memory::load_or_create_target(&dir, target)?;
-        let prov = KiboProvenance {
-            worker: "agent".into(),
-            tool: arg_str(args, "tool").map(str::to_owned),
-            intent_id: args.get("intent_id").and_then(Value::as_u64),
-            recorded_at: i64::try_from(now).unwrap_or(i64::MAX),
-        };
-
-        let mut dirty = true;
-        let top_location = match arg_str(args, "location") {
-            Some(raw) => {
-                let norm = target_memory::normalize_location(raw)?;
-                if self.is_sensitive_memory_text(&norm) {
-                    return Err("Refusing to store sensitive secret or key in location.".into());
-                }
-                Some(norm)
-            }
-            None => None,
-        };
-        let detail = match action {
-            "add_fact" => {
-                let kind_raw = arg_str(args, "kind").unwrap_or("endpoint");
-                let kind = TargetFactKind::from_label(kind_raw)
-                    .ok_or_else(|| format!("Unknown fact kind '{kind_raw}'."))?;
-                let text = arg_str(args, "text")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Missing fact text.")?;
-                if self.is_sensitive_memory_text(text) {
-                    return Err("Refusing to store sensitive secret or key in target memory.".into());
-                }
-                if Self::looks_like_raw_body_dump(text) {
-                    return Err("Refusing to store raw HTML/JS body in .kmem.lz4 target memory. Store raw assets in Web Memory (save_web_memory) and save only a concise summary with `location: \"https://host/path.js:line:col\"`.".into());
-                }
-                let added = mem.add_fact_with_location_and_provenance(
-                    kind,
-                    text,
-                    top_location.clone(),
-                    Some(prov),
-                    now,
-                );
-                dirty = added;
-                json!({
-                    "action": "add_fact",
-                    "kind": kind.label(),
-                    "location": top_location,
-                    "added": added,
-                    "status": if added { "created" } else { "unchanged" },
-                })
-            }
-            "set_matrix" => {
-                let method = arg_str(args, "method").ok_or("Missing method.")?;
-                let path = arg_str(args, "path").ok_or("Missing path.")?;
-                let bug_raw = arg_str(args, "bug_class").ok_or("Missing bug_class.")?;
-                let bug = BugClass::from_id(bug_raw)
-                    .ok_or_else(|| format!("Unknown bug_class '{bug_raw}'."))?;
-                let status_raw = arg_str(args, "status").ok_or("Missing status.")?;
-                let status = TestStatus::from_label(status_raw)
-                    .ok_or_else(|| format!("Unknown status '{status_raw}'."))?;
-                let notes = arg_str(args, "notes").map(str::to_owned);
-                if let Some(ref n) = notes
-                    && self.is_sensitive_memory_text(n)
-                {
-                    return Err("Refusing to store sensitive secret or key in target matrix notes.".into());
-                }
-                let evidence_ref = arg_str(args, "evidence_ref").map(str::to_owned);
-                if let Some(ref ev) = evidence_ref
-                    && self.is_sensitive_memory_text(ev)
-                {
-                    return Err("Refusing to store sensitive secret or key in target matrix evidence_ref.".into());
-                }
-                let gstatus = mem.record_test(method, path, bug, status, notes, evidence_ref, Some(prov), now)?;
-                json!({
-                    "action": "set_matrix",
-                    "method": method,
-                    "path": path,
-                    "bug_class": bug.id(),
-                    "status": status.label(),
-                    "graph_status": gstatus.label(),
-                })
-            }
-            "record_test" => {
-                let method = arg_str(args, "method").ok_or("Missing method for record_test.")?;
-                let path = arg_str(args, "path").ok_or("Missing path for record_test.")?;
-                let bug_raw = arg_str(args, "bug_class").ok_or("Missing bug_class for record_test.")?;
-                let bug = BugClass::from_id(bug_raw)
-                    .ok_or_else(|| format!("Unknown bug_class '{bug_raw}'."))?;
-                let status_raw = arg_str(args, "status").ok_or("Missing status for record_test.")?;
-                let status = TestStatus::from_label(status_raw)
-                    .ok_or_else(|| format!("Unknown status '{status_raw}'."))?;
-                let notes = arg_str(args, "notes").map(str::to_owned);
-                if let Some(ref n) = notes
-                    && self.is_sensitive_memory_text(n)
-                {
-                    return Err("Refusing to store sensitive secret or key in record_test notes.".into());
-                }
-                if let Some(ref n) = notes
-                    && Self::looks_like_raw_body_dump(n)
-                {
-                    return Err("Refusing to store raw HTML/JS body in record_test notes. Use evidence_ref/location URL:line:col instead.".into());
-                }
-                let evidence_ref = arg_str(args, "evidence_ref")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| top_location.clone());
-                if let Some(ref ev) = evidence_ref
-                    && self.is_sensitive_memory_text(ev)
-                {
-                    return Err("Refusing to store sensitive secret or key in record_test evidence_ref.".into());
-                }
-                // Anti-hallucination rules (`docs/orchestrator-testing-loop.md` Sections 3, 4, 8):
-                // - `vuln` MUST carry a real `evidence_ref` (`hist#..`, `attack#../req#..`, or `URL:line:col`).
-                // - `refuted` / `skipped` MUST include concise `notes` explaining the baseline diff or blocker.
-                if status == TestStatus::Vuln && evidence_ref.is_none() {
-                    return Err(
-                        "record_test with status='vuln' requires a concrete evidence_ref (e.g. 'hist#42', 'attack#3/req#12', or 'https://host/app.js:line:col')."
-                            .into(),
-                    );
-                }
-                if matches!(status, TestStatus::Refuted | TestStatus::Skipped)
-                    && notes.as_deref().is_none_or(|n| n.trim().is_empty())
-                {
-                    return Err(format!(
-                        "record_test with status='{}' requires concise 'notes' explaining the baseline comparison or missing prerequisite.",
-                        status.label()
-                    ));
-                }
-                let gstatus = mem.record_test(method, path, bug, status, notes, evidence_ref, Some(prov), now)?;
-                dirty = gstatus.changed();
-                json!({
-                    "action": "record_test",
-                    "method": method,
-                    "path": path,
-                    "bug_class": bug.id(),
-                    "status": status.label(),
-                    "location": top_location,
-                    "graph_status": gstatus.label(),
-                })
-            }
-            "upsert_node" => {
-                let kind = arg_str(args, "kind").ok_or("Missing 'kind' for upsert_node.")?;
-                let key = arg_str(args, "key")
-                    .or_else(|| arg_str(args, "text"))
-                    .ok_or("Missing 'key' for upsert_node.")?;
-                let name = arg_str(args, "name");
-                if self.is_sensitive_memory_text(key)
-                    || name.is_some_and(|n| self.is_sensitive_memory_text(n))
-                {
-                    return Err("Refusing to store sensitive secret or key in graph node.".into());
-                }
-                let mut attrs = self.parse_memory_map(args.get("attrs"), "attrs")?;
-                if let Some(ref loc) = top_location {
-                    attrs.insert("location".into(), loc.clone());
-                }
-                let (node_id, gstatus) = mem.graph.upsert_node(kind, key, name, attrs, Some(prov), now)?;
-                dirty = gstatus.changed();
-                if dirty {
-                    mem.schema_version = target_memory::TARGET_MEMORY_SCHEMA_VERSION;
-                    mem.updated_at = now;
-                }
-                json!({
-                    "action": "upsert_node",
-                    "id": node_id,
-                    "location": top_location,
-                    "status": gstatus.label(),
-                })
-            }
-            "upsert_edge" => {
-                let from = arg_str(args, "from").ok_or("Missing 'from' for upsert_edge.")?;
-                let to = arg_str(args, "to").ok_or("Missing 'to' for upsert_edge.")?;
-                let edge_type = arg_str(args, "edge_type").ok_or("Missing 'edge_type' for upsert_edge.")?;
-                if self.is_sensitive_memory_text(from)
-                    || self.is_sensitive_memory_text(to)
-                    || self.is_sensitive_memory_text(edge_type)
-                {
-                    return Err("Refusing to store sensitive secret or key in graph edge.".into());
-                }
-                let mut props = self.parse_memory_map(args.get("props"), "props")?;
-                if let Some(ref loc) = top_location {
-                    props.insert("location".into(), loc.clone());
-                }
-                let (edge_id, gstatus) = mem.graph.upsert_edge(from, to, edge_type, props, now)?;
-                dirty = gstatus.changed();
-                if dirty {
-                    mem.schema_version = target_memory::TARGET_MEMORY_SCHEMA_VERSION;
-                    mem.updated_at = now;
-                }
-                json!({
-                    "action": "upsert_edge",
-                    "id": edge_id,
-                    "location": top_location,
-                    "status": gstatus.label(),
-                })
-            }
-            "ingest_batch" => {
-                let mut created = 0usize;
-                let mut updated = 0usize;
-                let mut unchanged = 0usize;
-                if let Some(nodes) = args.get("nodes").and_then(Value::as_array) {
-                    for item in nodes {
-                        let kind = arg_str(item, "kind").ok_or("Batch node missing 'kind'.")?;
-                        let key = arg_str(item, "key").ok_or("Batch node missing 'key'.")?;
-                        let name = arg_str(item, "name");
-                        if self.is_sensitive_memory_text(key)
-                            || name.is_some_and(|n| self.is_sensitive_memory_text(n))
-                        {
-                            return Err("Refusing to store sensitive secret or key in batch node.".into());
-                        }
-                        let mut attrs = self.parse_memory_map(item.get("attrs"), "attrs")?;
-                        if let Some(raw_loc) = arg_str(item, "location") {
-                            let norm = target_memory::normalize_location(raw_loc)?;
-                            if self.is_sensitive_memory_text(&norm) {
-                                return Err("Refusing to store sensitive secret or key in batch node location.".into());
-                            }
-                            attrs.insert("location".into(), norm);
-                        }
-                        let node_prov = KiboProvenance {
-                            worker: "agent".into(),
-                            tool: arg_str(item, "tool").map(str::to_owned).or_else(|| prov.tool.clone()),
-                            intent_id: item.get("intent_id").and_then(Value::as_u64).or(prov.intent_id),
-                            recorded_at: prov.recorded_at,
-                        };
-                        let (_, st) = mem.graph.upsert_node(kind, key, name, attrs, Some(node_prov), now)?;
-                        match st {
-                            UpsertStatus::Created => created += 1,
-                            UpsertStatus::Updated => updated += 1,
-                            UpsertStatus::Unchanged => unchanged += 1,
-                        }
-                    }
-                }
-                if let Some(edges) = args.get("edges").and_then(Value::as_array) {
-                    for item in edges {
-                        let from = arg_str(item, "from").ok_or("Batch edge missing 'from'.")?;
-                        let to = arg_str(item, "to").ok_or("Batch edge missing 'to'.")?;
-                        let edge_type = arg_str(item, "edge_type").ok_or("Batch edge missing 'edge_type'.")?;
-                        if self.is_sensitive_memory_text(from)
-                            || self.is_sensitive_memory_text(to)
-                            || self.is_sensitive_memory_text(edge_type)
-                        {
-                            return Err("Refusing to store sensitive secret or key in batch edge.".into());
-                        }
-                        let mut props = self.parse_memory_map(item.get("props"), "props")?;
-                        if let Some(raw_loc) = arg_str(item, "location") {
-                            let norm = target_memory::normalize_location(raw_loc)?;
-                            if self.is_sensitive_memory_text(&norm) {
-                                return Err("Refusing to store sensitive secret or key in batch edge location.".into());
-                            }
-                            props.insert("location".into(), norm);
-                        }
-                        let (_, st) = mem.graph.upsert_edge(from, to, edge_type, props, now)?;
-                        match st {
-                            UpsertStatus::Created => created += 1,
-                            UpsertStatus::Updated => updated += 1,
-                            UpsertStatus::Unchanged => unchanged += 1,
-                        }
-                    }
-                }
-                dirty = created > 0 || updated > 0;
-                if dirty {
-                    mem.schema_version = target_memory::TARGET_MEMORY_SCHEMA_VERSION;
-                    mem.updated_at = now;
-                }
-                json!({
-                    "action": "ingest_batch",
-                    "created": created,
-                    "updated": updated,
-                    "unchanged": unchanged,
-                })
-            }
-            "seed_endpoint" => {
-                let method = arg_str(args, "method").unwrap_or("GET");
-                let path = arg_str(args, "path").ok_or("Missing path.")?;
-                let query = arg_str(args, "query").unwrap_or("");
-                let ct = arg_str(args, "content_type");
-                let evidence_ref = arg_str(args, "evidence_ref")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                if let Some(ref ev) = evidence_ref
-                    && self.is_sensitive_memory_text(ev)
-                {
-                    return Err("Refusing to store sensitive secret or key in seed_endpoint evidence_ref.".into());
-                }
-                let added = mem.matrix.seed_endpoint(method, path, query, ct, now);
-                let gstatus = mem.seed_endpoint_graph_with_evidence(
-                    method,
-                    path,
-                    ct,
-                    top_location.as_deref(),
-                    evidence_ref.as_deref(),
-                    Some(prov),
-                    now,
-                );
-                dirty = added > 0 || gstatus.changed();
-                if dirty {
-                    mem.updated_at = now;
-                }
-                json!({
-                    "action": "seed_endpoint",
-                    "method": method,
-                    "path": path,
-                    "added_cells": added,
-                    "location": top_location,
-                    "evidence_ref": evidence_ref,
-                    "graph_status": gstatus.label(),
-                })
-            }
-            "seed_from_project" => {
-                let key = mem.target.clone();
-                let mut endpoints = 0usize;
-                let mut added_cells = 0usize;
-                let mut fact_batch = Vec::new();
-                for entry in &self.project.entries {
-                    let host = entry.url.host_str().unwrap_or("");
-                    if !host.eq_ignore_ascii_case(&key) {
-                        continue;
-                    }
-                    let method = &entry.method;
-                    let path = entry.url.path();
-                    let query = entry.url.query().unwrap_or("");
-                    let added = mem.matrix.seed_endpoint(method, path, query, None, now);
-                    let gstatus = mem.seed_endpoint_graph(method, path, None, Some(prov.clone()), now);
-                    if added > 0 || gstatus.changed() {
-                        endpoints += 1;
-                        added_cells += added;
-                    }
-                    fact_batch.push(format!("{method} {path}"));
-                }
-                let facts_added = mem.add_facts_batch(TargetFactKind::Endpoint, fact_batch, now);
-                dirty = endpoints > 0 || facts_added > 0;
-                if dirty {
-                    mem.schema_version = target_memory::TARGET_MEMORY_SCHEMA_VERSION;
-                    mem.updated_at = now;
-                }
-                json!({
-                    "action": "seed_from_project",
-                    "matched_endpoints": endpoints,
-                    "added_cells": added_cells,
-                    "facts_added": facts_added,
-                })
-            }
-            other => return Err(format!("Unknown target_memory_update action '{other}'.")),
-        };
-
-        let (path, raw_bytes, compressed_bytes, parts) = if dirty {
-            let stats = target_memory::save_target_sharded(
-                &dir,
-                &mem,
-                target_memory::MAX_TARGET_MEMORY_BYTES,
-            )?;
-            (stats.path, stats.raw_bytes, stats.compressed_bytes, stats.parts)
-        } else {
-            let p = target_memory::target_memory_path(&dir, target)?;
-            (p, 0, 0, 0)
-        };
-        Ok(json!({
-            "target": mem.target,
-            "path": path.display().to_string(),
-            "storage": "lz4(.kmem.lz4)",
-            "persisted": dirty,
-            "raw_bytes": raw_bytes,
-            "compressed_bytes": compressed_bytes,
-            "parts": parts,
-            "graph_digest": mem.graph.doc_digest(),
-            "matrix_summary": mem.matrix.summary(),
-            "detail": detail,
-        }))
+        let api_key = self
+            .chat
+            .sessions
+            .get(self.chat.index)
+            .map(|sess| sess.profile.key.as_str())
+            .filter(|k| !k.trim().is_empty())
+            .map(str::to_owned);
+        update_target_memory_in_dir(&dir, &self.project, api_key.as_deref(), args)
     }
 
     fn tool_workflow_status(&self) -> Result<Value, String> {
@@ -7464,7 +6759,39 @@ impl App {
             )
             .into_ready();
         }
+        let mode = arg_str(&call.arguments, "mode")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("readonly");
+        let (allow_memory_write, allow_network_test) = match mode {
+            "readonly" => (false, false),
+            "memory_write" => (true, false),
+            "active_test" => (true, true),
+            other => {
+                return err_result(
+                    call,
+                    format!("Unknown subagent mode '{other}'. Expected 'readonly', 'memory_write', or 'active_test'."),
+                )
+                .into_ready();
+            }
+        };
         let s = &self.chat.sessions[self.chat.index];
+        if allow_network_test
+            && !matches!(
+                s.phase_guard.phase,
+                kibo::agents::orchestrator::OrchestratorPhase::Full
+                    | kibo::agents::orchestrator::OrchestratorPhase::Testing
+            )
+        {
+            return err_result(
+                call,
+                format!(
+                    "Subagent mode 'active_test' is not permitted in phase {}. Switch to Testing or Full phase (or use mode='readonly' / 'memory_write').",
+                    s.phase_guard.phase.short_label()
+                ),
+            )
+            .into_ready();
+        }
         let cli_login = if s.profile.provider.cli().is_some() {
             match s.login.clone() {
                 Some(login) => Some(login),
@@ -7481,8 +6808,30 @@ impl App {
         };
         let mut sub_profile: Profile = s.profile.clone();
         sub_profile.stream = false;
-        let project = Arc::new(self.project.clone());
-        let project_name = self.name.clone();
+        let remaining_active = s
+            .max_active_requests
+            .map_or(usize::MAX, |max| max.saturating_sub(s.active_requests_used));
+        let api_key = (!s.profile.key.trim().is_empty()).then(|| s.profile.key.to_string());
+        let snapshot = Arc::new(SubagentSnapshot {
+            project: Arc::new(self.project.clone()),
+            project_name: self.name.clone(),
+            web_memory_dir: self.web_memory_dir().ok(),
+            target_memory_dir: self.target_memory_dir().ok(),
+            library: std::sync::Mutex::new(s.record.library.clone()),
+            intruder_tabs: self.tool_list_intruder_tabs().unwrap_or_else(|_| json!({"tabs": []})),
+            intruder_attacks: self
+                .tool_list_intruder_attacks()
+                .unwrap_or_else(|_| json!({"attacks": []})),
+            allow_memory_write,
+            allow_network_test,
+            allow_out_of_scope: s.autonomy_policy
+                == kibo::agents::runtime::AutonomyPolicy::AutoTest,
+            api_key,
+            active_requests_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+                remaining_active,
+            )),
+            active_requests_used: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
         let call_id = call.id.clone();
         let tool_name = call.name.clone();
 
@@ -7493,8 +6842,7 @@ impl App {
                     run_readonly_pentest_subagent(
                         sub_profile,
                         cli_login,
-                        project,
-                        project_name,
+                        snapshot,
                         goal,
                         context,
                     )
@@ -7506,13 +6854,12 @@ impl App {
                     for (idx, (role, goal, context)) in specs_list.into_iter().enumerate() {
                         let prof = sub_profile.clone();
                         let login = cli_login.clone();
-                        let proj = Arc::clone(&project);
-                        let pname = project_name.clone();
+                        let snap = Arc::clone(&snapshot);
                         let goal_clone = goal.clone();
                         let role_clone = role.clone();
                         set.spawn(async move {
                             let res = run_readonly_pentest_subagent(
-                                prof, login, proj, pname, goal_clone, context,
+                                prof, login, snap, goal_clone, context,
                             )
                             .await;
                             (idx, role_clone, goal, res)
@@ -7580,24 +6927,59 @@ impl App {
     }
 }
 
+pub(super) struct SubagentSnapshot {
+    pub(super) project: Arc<Project>,
+    pub(super) project_name: String,
+    pub(super) web_memory_dir: Option<std::path::PathBuf>,
+    pub(super) target_memory_dir: Option<std::path::PathBuf>,
+    pub(super) library: std::sync::Mutex<super::library::Library>,
+    pub(super) intruder_tabs: Value,
+    pub(super) intruder_attacks: Value,
+    pub(super) allow_memory_write: bool,
+    pub(super) allow_network_test: bool,
+    pub(super) allow_out_of_scope: bool,
+    pub(super) api_key: Option<String>,
+    pub(super) active_requests_budget: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) active_requests_used: Arc<std::sync::atomic::AtomicUsize>,
+}
+
 async fn run_readonly_pentest_subagent(
     profile: Profile,
     cli_login: Option<kibo::agents::subscription::Login>,
-    project: Arc<Project>,
-    project_name: String,
+    snapshot: Arc<SubagentSnapshot>,
     goal: String,
     context: String,
 ) -> Result<Value, String> {
-    let sys = "You are an isolated Kibo read-only security analysis subagent (Hermes delegation model). \
-               Inspect the supplied project snapshot strictly via read-only tools. You cannot mutate workspace state \
-               or make network requests. Never invent history IDs, endpoints, or issues. Return a concise, evidence-backed summary.";
+    let sys = match (snapshot.allow_memory_write, snapshot.allow_network_test) {
+        (true, true) => {
+            "You are an isolated Kibo security testing subagent. \
+             You have Kibo's read-only inspection tools, `save_memory` (for recording facts, matrix cells, and `record_test` verdicts), \
+             and `test_endpoint` (for in-scope HTTP testing). Respect Project::scope, never spawn nested subagents, \
+             and never invent history IDs, endpoints, or issues. Return a concise, evidence-backed summary."
+        }
+        (true, false) => {
+            "You are an isolated Kibo security analysis subagent with memory-write access. \
+             Inspect the supplied project snapshot, target memory, and web memory via Kibo's listed read-only tools, \
+             and record verified facts/endpoints/matrix entries via `save_memory`. You cannot make network requests or spawn nested subagents. \
+             Return a concise, evidence-backed summary."
+        }
+        _ => {
+            "You are an isolated Kibo read-only security analysis subagent. \
+             Inspect the supplied project snapshot, target memory, and web memory strictly via Kibo's listed read-only tools. \
+             You cannot mutate workspace state, make network requests, or spawn further subagents. \
+             Never invent history IDs, endpoints, or issues. Return a concise, evidence-backed summary."
+        }
+    };
     let user_msg = if context.is_empty() {
         format!("Subagent objective:\n{goal}")
     } else {
         format!("Subagent objective:\n{goal}\n\nContext:\n{context}")
     };
     let mut turns = vec![ChatTurn::System(sys.to_owned()), ChatTurn::User(user_msg)];
-    let specs = readonly_subagent_tool_specs();
+    let specs = kibo::agents::tools::subagent_tool_specs(
+        snapshot.allow_memory_write,
+        snapshot.allow_network_test,
+    );
     let mut budget = IterationBudget::new(SUBAGENT_MAX_ROUNDS);
     let mut guardrails = ToolGuardrails::default();
     let mut ledger = VerificationLedger::default();
@@ -7616,7 +6998,7 @@ async fn run_readonly_pentest_subagent(
                 } else {
                     Call::chat_with_tools(&profile, &turns, &[])
                         .map_err(|e| format!("Subagent wrap-up failed: {e}"))?
-                        .with_project_network(&project)
+                        .with_project_network(&snapshot.project)
                         .run(|_| {})
                         .await
                 };
@@ -7631,6 +7013,7 @@ async fn run_readonly_pentest_subagent(
                 "status": "budget_exhausted",
                 "iterations_used": budget.used(),
                 "tools_called": executed_tools,
+                "active_requests_used": snapshot.active_requests_used.load(std::sync::atomic::Ordering::Relaxed),
                 "summary": summary,
             }));
         }
@@ -7638,15 +7021,15 @@ async fn run_readonly_pentest_subagent(
         let _ = compact_agent_turns(&mut turns, SUBAGENT_CONTEXT_BYTES, sys, &ledger);
         let reply = if let Some(login) = cli_login.as_ref() {
             login
-                .request_with_tools(&profile, &turns, specs)
+                .request_with_tools(&profile, &turns, &specs)
                 .map_err(|e| format!("Subagent CLI build failed: {e}"))?
                 .run()
                 .await
                 .map_err(|e| format!("Subagent CLI request failed: {e}"))?
         } else {
-            let req = Call::chat_with_tools(&profile, &turns, specs)
+            let req = Call::chat_with_tools(&profile, &turns, &specs)
                 .map_err(|e| format!("Subagent API build failed: {e}"))?
-                .with_project_network(&project);
+                .with_project_network(&snapshot.project);
             req.run(|_| {})
                 .await
                 .map_err(|e| format!("Subagent request failed: {e}"))?
@@ -7662,6 +7045,7 @@ async fn run_readonly_pentest_subagent(
                     "status": "completed",
                     "iterations_used": budget.used(),
                     "tools_called": executed_tools,
+                    "active_requests_used": snapshot.active_requests_used.load(std::sync::atomic::Ordering::Relaxed),
                     "summary": safe_summary,
                 }));
             }
@@ -7670,6 +7054,7 @@ async fn run_readonly_pentest_subagent(
                     "status": "completed",
                     "iterations_used": budget.used(),
                     "tools_called": executed_tools,
+                    "active_requests_used": snapshot.active_requests_used.load(std::sync::atomic::Ordering::Relaxed),
                     "summary": format!("HTTP {code}"),
                 }));
             }
@@ -7680,28 +7065,52 @@ async fn run_readonly_pentest_subagent(
                     tool_calls: deduped.clone(),
                 });
                 for tc in deduped {
-                    let (ok, mut content) = match guardrails.before_call(&tc) {
-                        GuardrailDecision::Steer(msg) => {
-                            (false, cap_tool_json(json!({"guardrail_steer": msg})))
-                        }
-                        GuardrailDecision::Warn(warn) => {
-                            executed_tools.push(tc.name.clone());
-                            let (ok, body) = execute_readonly_snapshot_tool(
-                                &project,
-                                &project_name,
-                                &tc.name,
-                                &tc.arguments,
-                            );
-                            (ok, format!("{body}\n{warn}"))
-                        }
-                        GuardrailDecision::Allow => {
-                            executed_tools.push(tc.name.clone());
-                            execute_readonly_snapshot_tool(
-                                &project,
-                                &project_name,
-                                &tc.name,
-                                &tc.arguments,
-                            )
+                    let (ok, mut content) = if let Err(reg_err) =
+                        kibo::agents::tools::validate_tool_call_against_registry(&tc, &specs)
+                    {
+                        (false, cap_tool_json(json!({"error": reg_err})))
+                    } else {
+                        match guardrails.before_call(&tc) {
+                            GuardrailDecision::Steer(msg) => {
+                                (false, cap_tool_json(json!({"guardrail_steer": msg})))
+                            }
+                            decision => {
+                                executed_tools.push(tc.name.clone());
+                                let (ok, mut body) = if tc.name == "test_endpoint" {
+                                    if !snapshot.allow_network_test {
+                                        (
+                                            false,
+                                            cap_tool_json(json!({"error": "Tool 'test_endpoint' requires delegate_pentest_task mode='active_test'."})),
+                                        )
+                                    } else {
+                                        let snap = Arc::clone(&snapshot);
+                                        let args = tc.arguments.clone();
+                                        kibo::core::resource_pool::spawn_blocking_managed(
+                                            kibo::core::resource_pool::ThreadClass::Io,
+                                            "subagent-test-endpoint",
+                                            move || execute_subagent_test_endpoint(&snap, &args),
+                                        )
+                                        .await
+                                        .unwrap_or_else(|e| {
+                                            (
+                                                false,
+                                                cap_tool_json(json!({"error": format!("Subagent HTTP test worker failed: {e}")})),
+                                            )
+                                        })
+                                    }
+                                } else {
+                                    execute_readonly_snapshot_tool(
+                                        &snapshot,
+                                        &tc.name,
+                                        &tc.arguments,
+                                    )
+                                };
+                                if let GuardrailDecision::Warn(warn) = decision {
+                                    body.push('\n');
+                                    body.push_str(&warn);
+                                }
+                                (ok, body)
+                            }
                         }
                     };
                     ledger.record_tool_outcome(&tc.name, ok, &content);
@@ -7724,13 +7133,89 @@ async fn run_readonly_pentest_subagent(
     }
 }
 
-fn execute_readonly_snapshot_tool(
-    project: &Project,
-    project_name: &str,
+pub(super) fn execute_readonly_snapshot_tool(
+    snapshot: &SubagentSnapshot,
     name: &str,
     args: &Value,
 ) -> (bool, String) {
+    let project = &snapshot.project;
+    let project_name = snapshot.project_name.as_str();
     let res: Result<Value, String> = match name {
+        "save_memory" => {
+            if !snapshot.allow_memory_write {
+                Err("Tool 'save_memory' requires delegate_pentest_task mode='memory_write' or 'active_test'.".to_owned())
+            } else {
+                let mut patched = args.clone();
+                if let Some(obj) = patched.as_object_mut()
+                    && !obj.contains_key("action")
+                {
+                    obj.insert("action".into(), json!("add_fact"));
+                }
+                snapshot
+                    .target_memory_dir
+                    .as_deref()
+                    .ok_or_else(|| "Target memory directory unavailable.".to_owned())
+                    .and_then(|dir| {
+                        update_target_memory_in_dir(
+                            dir,
+                            project,
+                            snapshot.api_key.as_deref(),
+                            &patched,
+                        )
+                    })
+            }
+        }
+        "read_memory" => snapshot
+            .target_memory_dir
+            .as_deref()
+            .ok_or_else(|| "Target memory directory unavailable.".to_owned())
+            .and_then(|dir| search_target_memory_in_dir(dir, &normalize_read_memory_args(args))),
+        "find_memory" => snapshot
+            .target_memory_dir
+            .as_deref()
+            .ok_or_else(|| "Target memory directory unavailable.".to_owned())
+            .and_then(|dir| search_target_memory_in_dir(dir, &normalize_find_memory_args(args))),
+        "read_web_memory" => snapshot
+            .web_memory_dir
+            .as_deref()
+            .ok_or_else(|| "Web memory directory unavailable.".to_owned())
+            .and_then(|dir| read_web_memory_in_dir(dir, args)),
+        "find_web_memory" => snapshot
+            .web_memory_dir
+            .as_deref()
+            .ok_or_else(|| "Web memory directory unavailable.".to_owned())
+            .and_then(|dir| find_web_memory_in_dir(dir, args)),
+        "search_http_proxy" => search_http_proxy_in_project(project, args),
+        "search_websocket_proxy" => search_websocket_proxy_in_project(project, args),
+        "get_http_full" => get_http_full_in_project(project, args),
+        "get_websocket_full" => get_websocket_full_in_project(project, args),
+        "list_intruder_tabs" => Ok(snapshot.intruder_tabs.clone()),
+        "list_intruder_attacks" => Ok(snapshot.intruder_attacks.clone()),
+        "await_engine_task" | "get_intruder_results" | "get_intruder_result_detail" => Err(format!(
+            "Tool '{name}' requires live UI attack state; call it from the parent orchestrator, or inspect `list_intruder_tabs` / `list_intruder_attacks`."
+        )),
+        "read_skill" => {
+            let skill_name = arg_str(args, "name")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Missing skill name.".to_owned());
+            skill_name.and_then(|sn| {
+                snapshot
+                    .library
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .read_approved_skill(sn)
+                    .map(|(resolved_name, scope, version_count, procedure)| {
+                        json!({
+                            "name": resolved_name,
+                            "scope": scope,
+                            "version_count": version_count,
+                            "procedure": procedure,
+                        })
+                    })
+                    .ok_or_else(|| format!("Approved skill '{sn}' not found (or disabled)."))
+            })
+        }
         "get_project_info" => Ok(json!({
             "name": project_name,
             "http_entries": project.entries.len(),
@@ -8044,11 +7529,1344 @@ fn execute_readonly_snapshot_tool(
             }),
         "hash_text" => tool_hash_text(args),
         "decode_jwt" => tool_decode_jwt(args),
+        other if other.starts_with("multi_agent_v1__")
+            || matches!(
+                other,
+                "spawn_agent" | "wait_agent" | "close_agent" | "send_input" | "delegate_pentest_task"
+            ) =>
+        {
+            Err(format!(
+                "Subagents cannot spawn nested subagents or call '{other}'. Use Kibo's listed read-only tools directly via `opensuite-tool-call`."
+            ))
+        }
         other => Err(format!(
             "Tool '{other}' is not permitted in read-only subagent."
         )),
     };
     match res {
+        Ok(val) => (true, cap_tool_json(val)),
+        Err(err) => (false, cap_tool_json(json!({"error": err}))),
+    }
+}
+
+fn normalize_read_memory_args(args: &Value) -> Value {
+    let mut patched = args.clone();
+    if let Some(obj) = patched.as_object_mut()
+        && !obj.contains_key("action")
+    {
+        obj.insert("action".into(), json!("inspect"));
+    }
+    patched
+}
+
+fn normalize_find_memory_args(args: &Value) -> Value {
+    let mut patched = args.clone();
+    if let Some(obj) = patched.as_object_mut() {
+        let is_blank = |k: &str| {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        };
+        let list_mode = is_blank("query") && is_blank("kind") && is_blank("edge_type");
+        obj.insert(
+            "action".into(),
+            json!(if list_mode { "list" } else { "search" }),
+        );
+    }
+    patched
+}
+
+fn search_http_proxy_in_project(project: &Project, args: &Value) -> Result<Value, String> {
+    let Some(query) = arg_str(args, "query")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("Missing query.".to_owned());
+    };
+    let needle = query.to_lowercase();
+    let mut results = Vec::new();
+    for (idx, entry) in project.entries.iter().enumerate().rev() {
+        let matched = entry.url.as_str().to_lowercase().contains(&needle)
+            || entry.request.to_lowercase().contains(&needle)
+            || entry.response.to_lowercase().contains(&needle);
+        if matched {
+            results.push(json!({
+                "id": idx + 1,
+                "host": entry.url.host_str().unwrap_or_default(),
+            }));
+        }
+    }
+    let has_pagination = args.get("offset").is_some() || args.get("limit").is_some();
+    if !has_pagination {
+        return Ok(Value::Array(results));
+    }
+    let total = results.len();
+    let offset = arg_usize(args, "offset").unwrap_or(0);
+    let limit = arg_usize(args, "limit").unwrap_or(100).clamp(1, 500);
+    let page: Vec<Value> = results.into_iter().skip(offset).take(limit).collect();
+    let has_more = offset.saturating_add(page.len()) < total;
+    Ok(json!({
+        "items": page,
+        "offset": offset,
+        "limit": limit,
+        "total": total,
+        "has_more": has_more,
+    }))
+}
+
+fn search_websocket_proxy_in_project(project: &Project, args: &Value) -> Result<Value, String> {
+    let Some(query) = arg_str(args, "query")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("Missing query.".to_owned());
+    };
+    let needle = query.to_lowercase();
+    let mut results = Vec::new();
+    for (idx, entry) in project.entries.iter().enumerate().rev() {
+        if entry.frames.is_empty() {
+            continue;
+        }
+        let url_hit = entry.url.as_str().to_lowercase().contains(&needle);
+        let matched = entry.frames.iter().any(|f| {
+            let opcode_label = match f.opcode {
+                1 => "text",
+                2 => "binary",
+                8 => "close",
+                9 => "ping",
+                10 => "pong",
+                _ => "",
+            };
+            if url_hit
+                || f.direction.to_lowercase().contains(&needle)
+                || opcode_label.contains(&needle)
+            {
+                return true;
+            }
+            let decoded_bytes = f.encoding.bytes(&f.data);
+            let payload_utf8 = String::from_utf8_lossy(&decoded_bytes);
+            payload_utf8.to_lowercase().contains(&needle)
+        });
+        if matched {
+            let host: String = entry.url.host_str().unwrap_or_default().to_owned();
+            results.push(json!({
+                "id": idx + 1,
+                "host": host,
+            }));
+        }
+    }
+    let has_pagination = args.get("offset").is_some() || args.get("limit").is_some();
+    if !has_pagination {
+        return Ok(Value::Array(results));
+    }
+    let total = results.len();
+    let offset = arg_usize(args, "offset").unwrap_or(0);
+    let limit = arg_usize(args, "limit").unwrap_or(100).clamp(1, 500);
+    let page: Vec<Value> = results.into_iter().skip(offset).take(limit).collect();
+    let has_more = offset.saturating_add(page.len()) < total;
+    Ok(json!({
+        "items": page,
+        "offset": offset,
+        "limit": limit,
+        "total": total,
+        "has_more": has_more,
+    }))
+}
+
+fn get_http_full_in_project(project: &Project, args: &Value) -> Result<Value, String> {
+    let id = arg_usize(args, "id").ok_or("Missing 1-based history id.")?;
+    if id == 0 || id > project.entries.len() {
+        return Err(format!(
+            "History id {id} out of range (1..={}).",
+            project.entries.len()
+        ));
+    }
+    let e = &project.entries[id - 1];
+    Ok(json!({
+        "id": id,
+        "host": e.url.host_str().unwrap_or_default(),
+        "url": e.url.as_str(),
+        "request": e.request,
+        "response": e.response,
+    }))
+}
+
+fn get_websocket_full_in_project(project: &Project, args: &Value) -> Result<Value, String> {
+    let id = arg_usize(args, "id").ok_or("Missing 1-based history id.")?;
+    if id == 0 || id > project.entries.len() {
+        return Err(format!(
+            "History id {id} out of range (1..={}).",
+            project.entries.len()
+        ));
+    }
+    let e = &project.entries[id - 1];
+    if e.frames.is_empty() {
+        return Err(format!("History id {id} has no WebSocket frames."));
+    }
+    let offset = arg_usize(args, "offset").unwrap_or(0);
+    let limit = arg_usize(args, "limit").unwrap_or(50).clamp(1, 100);
+    let direction_filter = arg_str(args, "direction")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let query_lower = arg_str(args, "query")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    let mut matched: Vec<Value> = Vec::new();
+    for (fi, f) in e.frames.iter().enumerate() {
+        if let Some(ref want) = direction_filter
+            && !f.direction.to_ascii_lowercase().contains(want)
+        {
+            continue;
+        }
+        let decoded_bytes = f.encoding.bytes(&f.data);
+        let raw_len = f
+            .payload_bytes
+            .unwrap_or_else(|| decoded_bytes.len() as u64);
+        let data_utf8 = String::from_utf8_lossy(&decoded_bytes).into_owned();
+        if let Some(ref needle) = query_lower
+            && !data_utf8.to_lowercase().contains(needle)
+        {
+            continue;
+        }
+        let opcode_label = match f.opcode {
+            1 => "text",
+            2 => "binary",
+            8 => "close",
+            9 => "ping",
+            10 => "pong",
+            _ => "unknown",
+        };
+        let encoding_label = match f.encoding {
+            PayloadEncoding::Utf8 => "utf8",
+            PayloadEncoding::Latin1 => "latin1",
+            PayloadEncoding::Base64 => "base64",
+        };
+        matched.push(json!({
+            "index": fi,
+            "direction": f.direction,
+            "opcode": opcode_label,
+            "encoding": encoding_label,
+            "bytes": raw_len,
+            "time": f.time,
+            "data": data_utf8,
+        }));
+    }
+
+    let matched_count = matched.len();
+    let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
+    let has_more = offset.saturating_add(page.len()) < matched_count;
+    let mut out = json!({
+        "id": id,
+        "host": e.url.host_str().unwrap_or_default(),
+        "url": e.url.as_str(),
+        "total_frames": e.frames.len(),
+        "matched_frames": matched_count,
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
+        "frames": page,
+    });
+    if offset == 0
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("handshake_request".into(), json!(e.request));
+        obj.insert("handshake_response".into(), json!(e.response));
+    }
+    Ok(out)
+}
+
+fn read_web_memory_in_dir(root: &std::path::Path, args: &Value) -> Result<Value, String> {
+    use kibo::agents::kibo::web_memory;
+    let target = arg_str(args, "target")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing target")?;
+    let action = arg_str(args, "action").unwrap_or("stats");
+    let manifest = web_memory::load_manifest(root, target)?;
+
+    match action {
+        "stats" => Ok(manifest.stats_json()),
+        "index" => {
+            let kind = arg_str(args, "kind").unwrap_or("all");
+            let offset = arg_usize(args, "offset").unwrap_or(0);
+            let limit = arg_usize(args, "limit").unwrap_or(25);
+            web_memory::index_manifest(
+                &manifest,
+                kind,
+                arg_str(args, "host"),
+                arg_str(args, "asset_kind"),
+                arg_str(args, "discovery"),
+                arg_str(args, "status"),
+                arg_str(args, "url_contains"),
+                offset,
+                limit,
+            )
+        }
+        "exchange" => {
+            let id = arg_u64(args, "id").ok_or("Missing exchange id")?;
+            let part = arg_str(args, "part").unwrap_or("both");
+            let offset = arg_usize(args, "offset").unwrap_or(0);
+            let limit = arg_usize(args, "limit").unwrap_or(4096);
+            let redact = arg_bool(args, "redact_secrets", true);
+            match part {
+                "request" | "response" => {
+                    web_memory::read_exchange_part(root, &manifest, id, part, offset, limit, redact)
+                }
+                "both" => {
+                    let req = web_memory::read_exchange_part(
+                        root, &manifest, id, "request", offset, limit, redact,
+                    )?;
+                    let resp = web_memory::read_exchange_part(
+                        root, &manifest, id, "response", offset, limit, redact,
+                    )?;
+                    Ok(json!({
+                        "ref": manifest.exchange_ref(id),
+                        "request": req,
+                        "response": resp,
+                    }))
+                }
+                other => Err(format!("Unknown exchange part '{other}'")),
+            }
+        }
+        "asset" => {
+            let id = arg_u64(args, "id");
+            let url = arg_str(args, "url");
+            let offset = arg_usize(args, "offset").unwrap_or(0);
+            let limit = arg_usize(args, "limit").unwrap_or(4096);
+            let line_start = arg_usize(args, "line_start");
+            let line_end = arg_usize(args, "line_end");
+            web_memory::read_asset_slice(
+                root, &manifest, id, url, offset, limit, line_start, line_end,
+            )
+        }
+        "search" => {
+            let query = arg_str(args, "query").ok_or("Missing query")?;
+            let use_regex = arg_bool(args, "regex", false);
+            let scopes: Vec<String> = args
+                .get("in")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let case_sensitive = arg_bool(args, "case_sensitive", false);
+            let limit = arg_usize(args, "limit").unwrap_or(20);
+            let ctx = arg_usize(args, "context_chars").unwrap_or(80);
+            web_memory::search_blobs(
+                root,
+                &manifest,
+                query,
+                use_regex,
+                &scopes,
+                case_sensitive,
+                limit,
+                ctx,
+            )
+        }
+        "extract" => {
+            let asset_id = arg_u64(args, "asset_id").or_else(|| arg_u64(args, "id"));
+            web_memory::extract_routes(root, &manifest, asset_id)
+        }
+        "coverage" => {
+            let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
+            kibo::agents::kibo::web_index::coverage_report_with_freshness(
+                root,
+                &manifest.target_key,
+                Some(&live_digest),
+            )
+        }
+        "search_index" => {
+            let query = arg_str(args, "query").ok_or("Missing query for action=search_index")?;
+            let doc_kind = arg_str(args, "kind")
+                .filter(|k| *k != "all")
+                .or_else(|| arg_str(args, "asset_kind"))
+                .map(|k| match k.trim().to_ascii_lowercase().as_str() {
+                    "assets" => "asset",
+                    "exchanges" => "exchange",
+                    "refs" => "ref",
+                    "source_maps" | "sourcemap" | "sourcemaps" => "source_map",
+                    other => match other {
+                        "asset" => "asset",
+                        "exchange" => "exchange",
+                        "ref" => "ref",
+                        "source_map" => "source_map",
+                        _ => k,
+                    },
+                });
+            let current_only = arg_bool(args, "current_only", false);
+            let limit = arg_usize(args, "limit").unwrap_or(25);
+            let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
+            kibo::agents::kibo::web_index::search_index(
+                root,
+                Some(&manifest.target_key),
+                query,
+                doc_kind,
+                current_only,
+                limit,
+                Some(&live_digest),
+            )
+        }
+        "outline" => {
+            let limit = arg_usize(args, "limit").unwrap_or(10);
+            kibo::agents::kibo::web_index::outline_report(root, &manifest.target_key, limit)
+        }
+        "versions" => {
+            let url = arg_str(args, "url").ok_or("Missing url for action=versions")?;
+            kibo::agents::kibo::web_index::versions_report(root, &manifest.target_key, url)
+        }
+        "trace" => {
+            use kibo::agents::kibo::TraceDirection;
+            let start = arg_str(args, "key")
+                .or_else(|| arg_str(args, "url"))
+                .ok_or("Missing key for action=trace")?;
+            let depth = arg_usize(args, "depth").unwrap_or(2);
+            let dir = arg_str(args, "direction")
+                .and_then(TraceDirection::from_label)
+                .unwrap_or(TraceDirection::Both);
+            let edge_types: Vec<String> = args
+                .get("edge_types")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let limit = arg_usize(args, "limit").unwrap_or(25);
+            kibo::agents::kibo::web_index::trace_documents(
+                root,
+                &manifest.target_key,
+                start,
+                depth,
+                dir,
+                &edge_types,
+                limit,
+            )
+        }
+        "js_symbols" => {
+            let asset_id = arg_u64(args, "asset_id").or_else(|| arg_u64(args, "id"));
+            let query = arg_str(args, "query");
+            let limit = arg_usize(args, "limit").unwrap_or(50);
+            let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
+            kibo::agents::kibo::web_index::js_symbols_report(
+                root,
+                &manifest.target_key,
+                asset_id,
+                query,
+                limit,
+                Some(&live_digest),
+            )
+        }
+        "callers" => {
+            let name = arg_str(args, "key")
+                .or_else(|| arg_str(args, "query"))
+                .ok_or("Missing function name (`key` or `query`) for action=callers")?;
+            let asset_id = arg_u64(args, "asset_id").or_else(|| arg_u64(args, "id"));
+            let limit = arg_usize(args, "limit").unwrap_or(50);
+            let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
+            kibo::agents::kibo::web_index::js_callers_report(
+                root,
+                &manifest.target_key,
+                name,
+                asset_id,
+                limit,
+                Some(&live_digest),
+            )
+        }
+        "callees" => {
+            let name = arg_str(args, "key")
+                .or_else(|| arg_str(args, "query"))
+                .ok_or("Missing function name (`key` or `query`) for action=callees")?;
+            let asset_id = arg_u64(args, "asset_id").or_else(|| arg_u64(args, "id"));
+            let limit = arg_usize(args, "limit").unwrap_or(50);
+            let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
+            kibo::agents::kibo::web_index::js_callees_report(
+                root,
+                &manifest.target_key,
+                name,
+                asset_id,
+                limit,
+                Some(&live_digest),
+            )
+        }
+        "js_trace" => {
+            use kibo::agents::kibo::TraceDirection;
+            let name = arg_str(args, "key")
+                .or_else(|| arg_str(args, "query"))
+                .ok_or("Missing function name (`key` or `query`) for action=js_trace")?;
+            let depth = arg_usize(args, "depth").unwrap_or(2);
+            let dir = arg_str(args, "direction")
+                .and_then(TraceDirection::from_label)
+                .unwrap_or(TraceDirection::Both);
+            let limit = arg_usize(args, "limit").unwrap_or(50);
+            let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
+            kibo::agents::kibo::web_index::js_trace_report(
+                root,
+                &manifest.target_key,
+                name,
+                dir,
+                depth,
+                limit,
+                Some(&live_digest),
+            )
+        }
+        other => Err(format!("Unknown action '{other}'")),
+    }
+}
+
+fn find_web_memory_in_dir(root: &std::path::Path, args: &Value) -> Result<Value, String> {
+    let limit = arg_usize(args, "limit").unwrap_or(25);
+    kibo::agents::kibo::web_memory::find_across_targets(
+        root,
+        arg_str(args, "query"),
+        arg_str(args, "asset_kind"),
+        arg_str(args, "discovery"),
+        arg_str(args, "status"),
+        limit,
+    )
+}
+
+fn search_target_memory_in_dir(dir: &std::path::Path, args: &Value) -> Result<Value, String> {
+    use kibo::agents::kibo::{GraphSearchQuery, TestStatus, TraceDirection, target_memory};
+    let action = arg_str(args, "action").unwrap_or("search");
+    let limit = arg_usize(args, "limit").unwrap_or(25).clamp(1, 100);
+    match action {
+        "list" => {
+            let targets = target_memory::list_targets(dir)?;
+            Ok(json!({
+                "dir": dir.display().to_string(),
+                "storage": "lz4(.kmem.lz4)",
+                "total": targets.len(),
+                "targets": targets,
+            }))
+        }
+        "inspect" => {
+            let target = arg_str(args, "target")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("Missing target host for action=inspect.")?;
+            let mem = target_memory::load_or_create_target(dir, target)?;
+            let path = target_memory::target_memory_path(dir, target)?;
+            let summary = mem.matrix.summary();
+            let next: Vec<Value> = mem
+                .matrix
+                .next_candidates(limit)
+                .into_iter()
+                .map(|e| {
+                    json!({
+                        "method": e.method,
+                        "path": e.path,
+                        "bug_class": e.bug_class.id(),
+                        "label": e.bug_class.label(),
+                        "recommended_tool": e.bug_class.descriptor().recommended_tool,
+                        "status": e.status.label(),
+                    })
+                })
+                .collect();
+            let q = arg_str(args, "query").unwrap_or("");
+            let matrix_hits: Vec<Value> = mem
+                .matrix
+                .search(q, limit)
+                .into_iter()
+                .map(|e| {
+                    json!({
+                        "method": e.method,
+                        "path": e.path,
+                        "bug_class": e.bug_class.id(),
+                        "status": e.status.label(),
+                        "attempts": e.attempts,
+                        "notes": e.notes,
+                        "evidence_ref": e.evidence_ref,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "target": mem.target,
+                "path": path.display().to_string(),
+                "storage": "lz4(.kmem.lz4)",
+                "schema_version": mem.schema_version,
+                "tech_stack": mem.tech_stack,
+                "auth_notes": mem.auth_notes,
+                "refinements": mem.refinements,
+                "facts": mem.facts,
+                "matrix_summary": summary,
+                "graph_outline": mem.graph.outline(8),
+                "next_untested": next,
+                "matrix_entries": matrix_hits,
+                "compact_prompt": mem.to_compact_prompt(8),
+            }))
+        }
+        "outline" => {
+            let target = arg_str(args, "target")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("Missing target host for action=outline.")?;
+            let mem = target_memory::load_or_create_target(dir, target)?;
+            let outline = mem.graph.outline(limit.min(20));
+            Ok(json!({
+                "target": mem.target,
+                "storage": "lz4(.kmem.lz4)",
+                "action": "outline",
+                "outline": outline,
+            }))
+        }
+        "neighbors" | "trace" => {
+            let target = arg_str(args, "target")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("Missing target host for action=trace.")?;
+            let key = arg_str(args, "key")
+                .or_else(|| arg_str(args, "query"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("Missing 'key' start node for action=neighbors/trace.")?;
+            let default_depth = if action == "neighbors" { 1 } else { 2 };
+            let depth = arg_usize(args, "depth").unwrap_or(default_depth);
+            let direction = arg_str(args, "direction")
+                .and_then(TraceDirection::from_label)
+                .unwrap_or(TraceDirection::Both);
+            let edge_types: Vec<String> = args
+                .get("edge_types")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mem = target_memory::load_or_create_target(dir, target)?;
+            let trace = mem.graph.trace(key, depth, direction, &edge_types, limit);
+            Ok(json!({
+                "target": mem.target,
+                "storage": "lz4(.kmem.lz4)",
+                "action": action,
+                "trace": trace,
+            }))
+        }
+        "coverage" => {
+            let target = arg_str(args, "target")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("Missing target host for action=coverage.")?;
+            let mem = target_memory::load_or_create_target(dir, target)?;
+            let coverage = mem.graph.coverage(limit);
+            let mut not_tested_cells = Vec::new();
+            let mut in_progress_testing_cells = Vec::new();
+            let mut vuln_without_evidence = Vec::new();
+            for entry in mem.matrix.entries() {
+                match entry.status {
+                    TestStatus::NotTested => {
+                        if not_tested_cells.len() < limit {
+                            not_tested_cells.push(json!({
+                                "method": entry.method,
+                                "path": entry.path,
+                                "bug_class": entry.bug_class.id(),
+                                "attempts": entry.attempts,
+                            }));
+                        }
+                    }
+                    TestStatus::Testing => {
+                        if in_progress_testing_cells.len() < limit {
+                            in_progress_testing_cells.push(json!({
+                                "method": entry.method,
+                                "path": entry.path,
+                                "bug_class": entry.bug_class.id(),
+                                "notes": entry.notes,
+                                "updated_at": entry.updated_at,
+                            }));
+                        }
+                    }
+                    TestStatus::Vuln => {
+                        let missing_ev = entry
+                            .evidence_ref
+                            .as_deref()
+                            .is_none_or(|s| s.trim().is_empty());
+                        if missing_ev && vuln_without_evidence.len() < limit {
+                            vuln_without_evidence.push(json!({
+                                "method": entry.method,
+                                "path": entry.path,
+                                "bug_class": entry.bug_class.id(),
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(json!({
+                "target": mem.target,
+                "storage": "lz4(.kmem.lz4)",
+                "action": "coverage",
+                "coverage": coverage,
+                "matrix_summary": mem.matrix.summary(),
+                "not_tested_cells": not_tested_cells,
+                "in_progress_testing_cells": in_progress_testing_cells,
+                "vuln_without_evidence": vuln_without_evidence,
+            }))
+        }
+        "search" => {
+            if let Some(target) = arg_str(args, "target")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mem = target_memory::load_or_create_target(dir, target)?;
+                let query = arg_str(args, "query").unwrap_or("");
+                let kind = arg_str(args, "kind");
+                let edge_type = arg_str(args, "edge_type");
+                let res = mem.graph.search(
+                    &GraphSearchQuery {
+                        query,
+                        kind,
+                        edge_type,
+                    },
+                    limit,
+                );
+                Ok(json!({
+                    "target": mem.target,
+                    "storage": "lz4(.kmem.lz4)",
+                    "action": "search",
+                    "query": query,
+                    "nodes": res.nodes,
+                    "edges": res.edges,
+                    "truncated": res.truncated,
+                }))
+            } else {
+                let query = arg_str(args, "query").unwrap_or("");
+                let kind = arg_str(args, "kind");
+                let edge_type = arg_str(args, "edge_type");
+                let hits = target_memory::search_all_filtered(dir, query, kind, edge_type, limit)?;
+                Ok(json!({
+                    "dir": dir.display().to_string(),
+                    "storage": "lz4(.kmem.lz4)",
+                    "query": query,
+                    "kind": kind,
+                    "edge_type": edge_type,
+                    "count": hits.len(),
+                    "hits": hits,
+                }))
+            }
+        }
+        other => Err(format!("Unknown target_memory_search action '{other}'.")),
+    }
+}
+
+fn is_sensitive_memory_value(text: &str, api_key: Option<&str>) -> bool {
+    super::library::sensitive(text)
+        || api_key.is_some_and(|k| !k.trim().is_empty() && text.contains(k.trim()))
+}
+
+fn looks_like_raw_body_dump(text: &str) -> bool {
+    let lower = text.trim_start().to_ascii_lowercase();
+    if lower.contains("<!doctype html")
+        || (lower.contains("<html") && lower.contains("</html>"))
+        || (lower.contains("<script") && lower.contains("</script>"))
+    {
+        return true;
+    }
+    text.len() > 4096
+}
+
+fn parse_memory_map_checked(
+    raw: Option<&Value>,
+    field_name: &str,
+    api_key: Option<&str>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(val) = raw else {
+        return Ok(out);
+    };
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("'{field_name}' must be a JSON object of string values."))?;
+    for (k, v) in obj {
+        let s = v
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| v.to_string());
+        if is_sensitive_memory_value(k, api_key) || is_sensitive_memory_value(&s, api_key) {
+            return Err(format!(
+                "Refusing to store sensitive secret or key in '{field_name}'."
+            ));
+        }
+        if looks_like_raw_body_dump(&s) {
+            return Err(format!(
+                "Refusing to store raw HTML/JS body in '{field_name}'. Keep raw bodies in Web Memory and store only compact summary + location URL:line:col."
+            ));
+        }
+        out.insert(k.clone(), s);
+    }
+    Ok(out)
+}
+
+fn update_target_memory_in_dir(
+    dir: &std::path::Path,
+    project: &Project,
+    api_key: Option<&str>,
+    args: &Value,
+) -> Result<Value, String> {
+    use kibo::agents::kibo::{
+        BugClass, KiboProvenance, TestStatus, UpsertStatus,
+        target_memory::{self, TargetFactKind},
+    };
+    let target = arg_str(args, "target")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing target host.")?;
+    let action = arg_str(args, "action").ok_or("Missing action.")?;
+    let lock = target_memory::target_memory_lock(dir, target)?;
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let now = target_memory::now_unix_secs();
+    let mut mem = target_memory::load_or_create_target(dir, target)?;
+    let prov = KiboProvenance {
+        worker: "agent".into(),
+        tool: arg_str(args, "tool").map(str::to_owned),
+        intent_id: args.get("intent_id").and_then(Value::as_u64),
+        recorded_at: i64::try_from(now).unwrap_or(i64::MAX),
+    };
+
+    let mut dirty = true;
+    let top_location = match arg_str(args, "location") {
+        Some(raw) => {
+            let norm = target_memory::normalize_location(raw)?;
+            if is_sensitive_memory_value(&norm, api_key) {
+                return Err("Refusing to store sensitive secret or key in location.".into());
+            }
+            Some(norm)
+        }
+        None => None,
+    };
+    let detail = match action {
+        "add_fact" => {
+            let kind_raw = arg_str(args, "kind").unwrap_or("endpoint");
+            let kind = TargetFactKind::from_label(kind_raw)
+                .ok_or_else(|| format!("Unknown fact kind '{kind_raw}'."))?;
+            let text = arg_str(args, "text")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("Missing fact text.")?;
+            if is_sensitive_memory_value(text, api_key) {
+                return Err("Refusing to store sensitive secret or key in target memory.".into());
+            }
+            if looks_like_raw_body_dump(text) {
+                return Err("Refusing to store raw HTML/JS body in .kmem.lz4 target memory. Store raw assets in Web Memory (save_web_memory) and save only a concise summary with `location: \"https://host/path.js:line:col\"`.".into());
+            }
+            let added = mem.add_fact_with_location_and_provenance(
+                kind,
+                text,
+                top_location.clone(),
+                Some(prov),
+                now,
+            );
+            dirty = added;
+            json!({
+                "action": "add_fact",
+                "kind": kind.label(),
+                "location": top_location,
+                "added": added,
+                "status": if added { "created" } else { "unchanged" },
+            })
+        }
+        "set_matrix" => {
+            let method = arg_str(args, "method").ok_or("Missing method.")?;
+            let path = arg_str(args, "path").ok_or("Missing path.")?;
+            let bug_raw = arg_str(args, "bug_class").ok_or("Missing bug_class.")?;
+            let bug = BugClass::from_id(bug_raw)
+                .ok_or_else(|| format!("Unknown bug_class '{bug_raw}'."))?;
+            let status_raw = arg_str(args, "status").ok_or("Missing status.")?;
+            let status = TestStatus::from_label(status_raw)
+                .ok_or_else(|| format!("Unknown status '{status_raw}'."))?;
+            let notes = arg_str(args, "notes").map(str::to_owned);
+            if let Some(ref n) = notes
+                && is_sensitive_memory_value(n, api_key)
+            {
+                return Err("Refusing to store sensitive secret or key in target matrix notes.".into());
+            }
+            let evidence_ref = arg_str(args, "evidence_ref").map(str::to_owned);
+            if let Some(ref ev) = evidence_ref
+                && is_sensitive_memory_value(ev, api_key)
+            {
+                return Err("Refusing to store sensitive secret or key in target matrix evidence_ref.".into());
+            }
+            let gstatus = mem.record_test(method, path, bug, status, notes, evidence_ref, Some(prov), now)?;
+            json!({
+                "action": "set_matrix",
+                "method": method,
+                "path": path,
+                "bug_class": bug.id(),
+                "status": status.label(),
+                "graph_status": gstatus.label(),
+            })
+        }
+        "record_test" => {
+            let method = arg_str(args, "method").ok_or("Missing method for record_test.")?;
+            let path = arg_str(args, "path").ok_or("Missing path for record_test.")?;
+            let bug_raw = arg_str(args, "bug_class").ok_or("Missing bug_class for record_test.")?;
+            let bug = BugClass::from_id(bug_raw)
+                .ok_or_else(|| format!("Unknown bug_class '{bug_raw}'."))?;
+            let status_raw = arg_str(args, "status").ok_or("Missing status for record_test.")?;
+            let status = TestStatus::from_label(status_raw)
+                .ok_or_else(|| format!("Unknown status '{status_raw}'."))?;
+            let notes = arg_str(args, "notes").map(str::to_owned);
+            if let Some(ref n) = notes
+                && is_sensitive_memory_value(n, api_key)
+            {
+                return Err("Refusing to store sensitive secret or key in record_test notes.".into());
+            }
+            if let Some(ref n) = notes
+                && looks_like_raw_body_dump(n)
+            {
+                return Err("Refusing to store raw HTML/JS body in record_test notes. Use evidence_ref/location URL:line:col instead.".into());
+            }
+            let evidence_ref = arg_str(args, "evidence_ref")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| top_location.clone());
+            if let Some(ref ev) = evidence_ref
+                && is_sensitive_memory_value(ev, api_key)
+            {
+                return Err("Refusing to store sensitive secret or key in record_test evidence_ref.".into());
+            }
+            if status == TestStatus::Vuln && evidence_ref.is_none() {
+                return Err(
+                    "record_test with status='vuln' requires a concrete evidence_ref (e.g. 'hist#42', 'attack#3/req#12', or 'https://host/app.js:line:col')."
+                        .into(),
+                );
+            }
+            if matches!(status, TestStatus::Refuted | TestStatus::Skipped)
+                && notes.as_deref().is_none_or(|n| n.trim().is_empty())
+            {
+                return Err(format!(
+                    "record_test with status='{}' requires concise 'notes' explaining the baseline comparison or missing prerequisite.",
+                    status.label()
+                ));
+            }
+            let gstatus = mem.record_test(method, path, bug, status, notes, evidence_ref, Some(prov), now)?;
+            dirty = gstatus.changed();
+            json!({
+                "action": "record_test",
+                "method": method,
+                "path": path,
+                "bug_class": bug.id(),
+                "status": status.label(),
+                "location": top_location,
+                "graph_status": gstatus.label(),
+            })
+        }
+        "upsert_node" => {
+            let kind = arg_str(args, "kind").ok_or("Missing 'kind' for upsert_node.")?;
+            let key = arg_str(args, "key")
+                .or_else(|| arg_str(args, "text"))
+                .ok_or("Missing 'key' for upsert_node.")?;
+            let name = arg_str(args, "name");
+            if is_sensitive_memory_value(key, api_key)
+                || name.is_some_and(|n| is_sensitive_memory_value(n, api_key))
+            {
+                return Err("Refusing to store sensitive secret or key in graph node.".into());
+            }
+            let mut attrs = parse_memory_map_checked(args.get("attrs"), "attrs", api_key)?;
+            if let Some(ref loc) = top_location {
+                attrs.insert("location".into(), loc.clone());
+            }
+            let (node_id, gstatus) = mem.graph.upsert_node(kind, key, name, attrs, Some(prov), now)?;
+            dirty = gstatus.changed();
+            if dirty {
+                mem.schema_version = target_memory::TARGET_MEMORY_SCHEMA_VERSION;
+                mem.updated_at = now;
+            }
+            json!({
+                "action": "upsert_node",
+                "id": node_id,
+                "location": top_location,
+                "status": gstatus.label(),
+            })
+        }
+        "upsert_edge" => {
+            let from = arg_str(args, "from").ok_or("Missing 'from' for upsert_edge.")?;
+            let to = arg_str(args, "to").ok_or("Missing 'to' for upsert_edge.")?;
+            let edge_type = arg_str(args, "edge_type").ok_or("Missing 'edge_type' for upsert_edge.")?;
+            if is_sensitive_memory_value(from, api_key)
+                || is_sensitive_memory_value(to, api_key)
+                || is_sensitive_memory_value(edge_type, api_key)
+            {
+                return Err("Refusing to store sensitive secret or key in graph edge.".into());
+            }
+            let mut props = parse_memory_map_checked(args.get("props"), "props", api_key)?;
+            if let Some(ref loc) = top_location {
+                props.insert("location".into(), loc.clone());
+            }
+            let (edge_id, gstatus) = mem.graph.upsert_edge(from, to, edge_type, props, now)?;
+            dirty = gstatus.changed();
+            if dirty {
+                mem.schema_version = target_memory::TARGET_MEMORY_SCHEMA_VERSION;
+                mem.updated_at = now;
+            }
+            json!({
+                "action": "upsert_edge",
+                "id": edge_id,
+                "location": top_location,
+                "status": gstatus.label(),
+            })
+        }
+        "ingest_batch" => {
+            let mut created = 0usize;
+            let mut updated = 0usize;
+            let mut unchanged = 0usize;
+            if let Some(nodes) = args.get("nodes").and_then(Value::as_array) {
+                for item in nodes {
+                    let kind = arg_str(item, "kind").ok_or("Batch node missing 'kind'.")?;
+                    let key = arg_str(item, "key").ok_or("Batch node missing 'key'.")?;
+                    let name = arg_str(item, "name");
+                    if is_sensitive_memory_value(key, api_key)
+                        || name.is_some_and(|n| is_sensitive_memory_value(n, api_key))
+                    {
+                        return Err("Refusing to store sensitive secret or key in batch node.".into());
+                    }
+                    let mut attrs = parse_memory_map_checked(item.get("attrs"), "attrs", api_key)?;
+                    if let Some(raw_loc) = arg_str(item, "location") {
+                        let norm = target_memory::normalize_location(raw_loc)?;
+                        if is_sensitive_memory_value(&norm, api_key) {
+                            return Err("Refusing to store sensitive secret or key in batch node location.".into());
+                        }
+                        attrs.insert("location".into(), norm);
+                    }
+                    let node_prov = KiboProvenance {
+                        worker: "agent".into(),
+                        tool: arg_str(item, "tool").map(str::to_owned).or_else(|| prov.tool.clone()),
+                        intent_id: item.get("intent_id").and_then(Value::as_u64).or(prov.intent_id),
+                        recorded_at: prov.recorded_at,
+                    };
+                    let (_, st) = mem.graph.upsert_node(kind, key, name, attrs, Some(node_prov), now)?;
+                    match st {
+                        UpsertStatus::Created => created += 1,
+                        UpsertStatus::Updated => updated += 1,
+                        UpsertStatus::Unchanged => unchanged += 1,
+                    }
+                }
+            }
+            if let Some(edges) = args.get("edges").and_then(Value::as_array) {
+                for item in edges {
+                    let from = arg_str(item, "from").ok_or("Batch edge missing 'from'.")?;
+                    let to = arg_str(item, "to").ok_or("Batch edge missing 'to'.")?;
+                    let edge_type = arg_str(item, "edge_type").ok_or("Batch edge missing 'edge_type'.")?;
+                    if is_sensitive_memory_value(from, api_key)
+                        || is_sensitive_memory_value(to, api_key)
+                        || is_sensitive_memory_value(edge_type, api_key)
+                    {
+                        return Err("Refusing to store sensitive secret or key in batch edge.".into());
+                    }
+                    let mut props = parse_memory_map_checked(item.get("props"), "props", api_key)?;
+                    if let Some(raw_loc) = arg_str(item, "location") {
+                        let norm = target_memory::normalize_location(raw_loc)?;
+                        if is_sensitive_memory_value(&norm, api_key) {
+                            return Err("Refusing to store sensitive secret or key in batch edge location.".into());
+                        }
+                        props.insert("location".into(), norm);
+                    }
+                    let (_, st) = mem.graph.upsert_edge(from, to, edge_type, props, now)?;
+                    match st {
+                        UpsertStatus::Created => created += 1,
+                        UpsertStatus::Updated => updated += 1,
+                        UpsertStatus::Unchanged => unchanged += 1,
+                    }
+                }
+            }
+            dirty = created > 0 || updated > 0;
+            if dirty {
+                mem.schema_version = target_memory::TARGET_MEMORY_SCHEMA_VERSION;
+                mem.updated_at = now;
+            }
+            json!({
+                "action": "ingest_batch",
+                "created": created,
+                "updated": updated,
+                "unchanged": unchanged,
+            })
+        }
+        "seed_endpoint" => {
+            let method = arg_str(args, "method").unwrap_or("GET");
+            let path = arg_str(args, "path").ok_or("Missing path.")?;
+            let query = arg_str(args, "query").unwrap_or("");
+            let ct = arg_str(args, "content_type");
+            let evidence_ref = arg_str(args, "evidence_ref")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(ref ev) = evidence_ref
+                && is_sensitive_memory_value(ev, api_key)
+            {
+                return Err("Refusing to store sensitive secret or key in seed_endpoint evidence_ref.".into());
+            }
+            let added = mem.matrix.seed_endpoint(method, path, query, ct, now);
+            let gstatus = mem.seed_endpoint_graph_with_evidence(
+                method,
+                path,
+                ct,
+                top_location.as_deref(),
+                evidence_ref.as_deref(),
+                Some(prov),
+                now,
+            );
+            dirty = added > 0 || gstatus.changed();
+            if dirty {
+                mem.updated_at = now;
+            }
+            json!({
+                "action": "seed_endpoint",
+                "method": method,
+                "path": path,
+                "added_cells": added,
+                "location": top_location,
+                "evidence_ref": evidence_ref,
+                "graph_status": gstatus.label(),
+            })
+        }
+        "seed_from_project" => {
+            let key = mem.target.clone();
+            let mut endpoints = 0usize;
+            let mut added_cells = 0usize;
+            let mut fact_batch = Vec::new();
+            for entry in &project.entries {
+                let host = entry.url.host_str().unwrap_or("");
+                if !host.eq_ignore_ascii_case(&key) {
+                    continue;
+                }
+                let method = &entry.method;
+                let path = entry.url.path();
+                let query = entry.url.query().unwrap_or("");
+                let added = mem.matrix.seed_endpoint(method, path, query, None, now);
+                let gstatus = mem.seed_endpoint_graph(method, path, None, Some(prov.clone()), now);
+                if added > 0 || gstatus.changed() {
+                    endpoints += 1;
+                    added_cells += added;
+                }
+                fact_batch.push(format!("{method} {path}"));
+            }
+            let facts_added = mem.add_facts_batch(TargetFactKind::Endpoint, fact_batch, now);
+            dirty = endpoints > 0 || facts_added > 0;
+            if dirty {
+                mem.schema_version = target_memory::TARGET_MEMORY_SCHEMA_VERSION;
+                mem.updated_at = now;
+            }
+            json!({
+                "action": "seed_from_project",
+                "matched_endpoints": endpoints,
+                "added_cells": added_cells,
+                "facts_added": facts_added,
+            })
+        }
+        other => return Err(format!("Unknown target_memory_update action '{other}'.")),
+    };
+
+    let (path, raw_bytes, compressed_bytes, parts) = if dirty {
+        let stats = target_memory::save_target_sharded(
+            dir,
+            &mem,
+            target_memory::MAX_TARGET_MEMORY_BYTES,
+        )?;
+        (stats.path, stats.raw_bytes, stats.compressed_bytes, stats.parts)
+    } else {
+        let p = target_memory::target_memory_path(dir, target)?;
+        (p, 0, 0, 0)
+    };
+    Ok(json!({
+        "target": mem.target,
+        "path": path.display().to_string(),
+        "storage": "lz4(.kmem.lz4)",
+        "persisted": dirty,
+        "raw_bytes": raw_bytes,
+        "compressed_bytes": compressed_bytes,
+        "parts": parts,
+        "graph_digest": mem.graph.doc_digest(),
+        "matrix_summary": mem.matrix.summary(),
+        "detail": detail,
+    }))
+}
+
+pub(super) fn execute_subagent_test_endpoint(
+    snapshot: &SubagentSnapshot,
+    args: &Value,
+) -> (bool, String) {
+    let inner = || -> Result<Value, String> {
+        if !snapshot.allow_network_test {
+            return Err("Tool 'test_endpoint' requires delegate_pentest_task mode='active_test'.".into());
+        }
+        let base_entry = if let Some(hid) = arg_usize(args, "history_id") {
+            if hid == 0 || hid > snapshot.project.entries.len() {
+                return Err(format!(
+                    "History id {hid} out of range (1..={}).",
+                    snapshot.project.entries.len()
+                ));
+            }
+            Some(&snapshot.project.entries[hid - 1])
+        } else {
+            None
+        };
+        let raw_url = arg_str(args, "url")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| base_entry.map(|e| e.url.as_str().to_owned()))
+            .ok_or("Missing 'url' or 'history_id' for test_endpoint.")?;
+        let parsed = url::Url::parse(&raw_url).map_err(|e| format!("Invalid URL '{raw_url}': {e}"))?;
+        let https = match parsed.scheme() {
+            "https" => true,
+            "http" => false,
+            other => return Err(format!("Unsupported URL scheme '{other}'.")),
+        };
+        let host = parsed
+            .host_str()
+            .ok_or("URL missing host.")?
+            .trim_matches(['[', ']'])
+            .to_owned();
+        let port = parsed.port_or_known_default().unwrap_or(if https { 443 } else { 80 });
+
+        if kibo::agents::runtime::is_destructive_url(&raw_url) {
+            return Err(format!(
+                "Hardline safety floor blocked destructive URL '{raw_url}' (logout/delete-account route)."
+            ));
+        }
+
+        if !snapshot.allow_out_of_scope {
+            if snapshot.project.scope.rules().is_empty() {
+                return Err("Project::scope is empty; add target scope or use YOLO Mode before subagent active testing.".into());
+            }
+            if !snapshot.project.scope.contains(&parsed) {
+                return Err(format!("URL '{raw_url}' is outside Project::scope."));
+            }
+        }
+
+        // Atomically reserve 1 active request from the session budget.
+        let mut cur = snapshot
+            .active_requests_budget
+            .load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            if cur == 0 {
+                return Err("Active request budget exhausted for this turn.".into());
+            }
+            match snapshot.active_requests_budget.compare_exchange_weak(
+                cur,
+                cur - 1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        snapshot
+            .active_requests_used
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let mut msg = if let Some(entry) = base_entry
+            && arg_str(args, "url").is_none()
+        {
+            kibo::core::http_message::HttpMessage::new(
+                entry.http_encoding[0].bytes(&entry.request).into_owned(),
+            )
+        } else {
+            let method = arg_str(args, "method")
+                .or_else(|| base_entry.map(|e| e.method.as_str()))
+                .unwrap_or("GET")
+                .trim()
+                .to_ascii_uppercase();
+            let path_q = match parsed.query() {
+                Some(q) => format!("{}?{q}", parsed.path()),
+                None => parsed.path().to_owned(),
+            };
+            let host_header = match parsed.port() {
+                Some(p) => format!("{host}:{p}"),
+                None => host.clone(),
+            };
+            let mut raw = format!("{method} {path_q} HTTP/1.1\r\nHost: {host_header}\r\n");
+            if let Some(entry) = base_entry {
+                let base_bytes = entry.http_encoding[0].bytes(&entry.request);
+                let base_req = String::from_utf8_lossy(&base_bytes);
+                if let Some((head, _)) = base_req.split_once("\r\n\r\n") {
+                    for line in head.lines().skip(1) {
+                        if let Some((k, _)) = line.split_once(':')
+                            && !k.trim().eq_ignore_ascii_case("host")
+                            && !k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            raw.push_str(line);
+                            raw.push_str("\r\n");
+                        }
+                    }
+                }
+            }
+            raw.push_str("\r\n");
+            kibo::core::http_message::HttpMessage::new(raw.into_bytes())
+        };
+
+        if let Some(method_override) = arg_str(args, "method") {
+            let m = method_override.trim().to_ascii_uppercase();
+            let raw_str = String::from_utf8_lossy(msg.raw()).into_owned();
+            if let Some((first, rest)) = raw_str.split_once("\r\n") {
+                let mut parts = first.splitn(3, ' ');
+                let _old_m = parts.next();
+                let target_p = parts.next().unwrap_or("/");
+                let ver = parts.next().unwrap_or("HTTP/1.1");
+                let rebuilt = format!("{m} {target_p} {ver}\r\n{rest}");
+                msg = kibo::core::http_message::HttpMessage::new(rebuilt.into_bytes());
+            }
+        }
+        if let Some(headers_obj) = args.get("headers").and_then(Value::as_object) {
+            for (k, v) in headers_obj {
+                let val = v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string());
+                if k.contains(['\r', '\n']) || val.contains(['\r', '\n']) {
+                    return Err("Header name/value cannot contain CR or LF.".into());
+                }
+                if k.trim().eq_ignore_ascii_case("host") {
+                    return Err("Overriding the Host header is not allowed in subagent test_endpoint.".into());
+                }
+                msg.set_header(k.trim(), &val);
+            }
+        }
+        if let Some(raw_marker) = arg_str(args, "marker") {
+            let marker = kibo::agents::kibo::EngagementMarker::new(raw_marker)?;
+            let raw_with_marker =
+                marker.apply_to_raw_http(&String::from_utf8_lossy(msg.raw()));
+            msg = kibo::core::http_message::HttpMessage::new(raw_with_marker.into_bytes());
+        }
+        if let Some(body_str) = args.get("body").and_then(Value::as_str) {
+            msg.set_body(body_str.as_bytes());
+        }
+
+        let service = HttpService::new(host, port, https);
+        let prepared = kibo::repeater::http_engine::PreparedRequest {
+            service,
+            request: msg,
+            settings: Default::default(),
+            http_mode: HttpMode::Auto,
+            override_sni: false,
+            scope: Some(Arc::new(snapshot.project.scope.clone())),
+            upstream_proxies: snapshot.project.upstream_proxies.clone(),
+            connect_timeout_ms: 10_000,
+            read_timeout_ms: 20_000,
+        };
+        let cancel = CancelToken::new();
+        let rep = send_request(&prepared, &cancel, None, false)?;
+        let redact = arg_bool(args, "redact_secrets", true);
+        Ok(json!({
+            "url": raw_url,
+            "status": rep.response.status_code(),
+            "elapsed_ms": rep.elapsed_ms,
+            "first_byte_ms": rep.first_byte_ms,
+            "http2": rep.used_http2,
+            "remote_ip": rep.remote_ip,
+            "response": redact_raw_http(rep.response.raw(), redact, MAX_HTTP_BODY_PREVIEW),
+        }))
+    };
+    match inner() {
         Ok(val) => (true, cap_tool_json(val)),
         Err(err) => (false, cap_tool_json(json!({"error": err}))),
     }

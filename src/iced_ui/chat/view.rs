@@ -207,18 +207,42 @@ pub(super) fn chat_markdown(theme: &Theme) -> markdown::Settings {
     }
 }
 
-struct ChatMarkdown;
-
-impl<'a> markdown::Viewer<'a, M> for ChatMarkdown {
+impl<'a> markdown::Viewer<'a, M> for selection::Blocks<'a> {
     fn on_link_click(url: markdown::Uri) -> M {
         M::Copy(url)
     }
 
     fn paragraph(&self, settings: markdown::Settings, text: &markdown::Text) -> View<'a> {
-        iced::widget::rich_text(text.spans(settings.style))
-            .size(settings.text_size)
-            .line_height(1.5)
-            .on_link_click(Self::on_link_click)
+        self.rich(
+            text.spans(settings.style),
+            settings.text_size,
+            FACE,
+            1.5.into(),
+        )
+    }
+
+    fn heading(
+        &self,
+        settings: markdown::Settings,
+        level: &'a markdown::HeadingLevel,
+        text: &'a markdown::Text,
+        index: usize,
+    ) -> View<'a> {
+        use markdown::HeadingLevel::*;
+        let size = match level {
+            H1 => settings.h1_size,
+            H2 => settings.h2_size,
+            H3 => settings.h3_size,
+            H4 => settings.h4_size,
+            H5 => settings.h5_size,
+            H6 => settings.h6_size,
+        };
+        container(self.rich(text.spans(settings.style), size, FACE, Default::default()))
+            .padding(iced::padding::top(if index == 0 {
+                0.
+            } else {
+                settings.text_size.0 / 2.
+            }))
             .into()
     }
 
@@ -234,15 +258,34 @@ impl<'a> markdown::Viewer<'a, M> for ChatMarkdown {
             quiet("Copy code", M::Copy(code.to_owned())),
         ]
         .align_y(Center);
+        let size = settings.code_size;
+        let code = column(lines.iter().map(|line| {
+            self.rich(
+                line.spans(settings.style),
+                size,
+                settings.style.code_block_font,
+                Default::default(),
+            )
+        }));
+        let body =
+            scrollable(container(code).padding(size)).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::default()
+                    .width(size / 2)
+                    .scroller_width(size / 2),
+            ));
         column![
             paper(header, HEAD).padding([3, 10]).width(Fill),
-            markdown::code_block(settings, lines, Self::on_link_click),
+            container(body)
+                .width(Fill)
+                .padding(size / 4)
+                .style(container::dark),
         ]
         .into()
     }
 }
 
 fn message_body<'a>(
+    blocks: &selection::Blocks<'a>,
     raw: &'a str,
     items: &'a [markdown::Item],
     settings: markdown::Settings,
@@ -253,12 +296,13 @@ fn message_body<'a>(
             span.font == Some(FACE) && span.link.is_none()
                 && span.highlight.is_none() && !span.strikethrough));
     if items.is_empty() || plain {
-        return label(raw).size(settings.text_size).line_height(1.5).into();
+        return blocks.plain(raw, settings.text_size, 1.5.into());
     }
-    markdown::view_with(items, settings, &ChatMarkdown)
+    markdown::view_with(items, settings, blocks)
 }
 
 fn user_message<'a>(
+    blocks: &selection::Blocks<'a>,
     input: &'a str,
     time: &'a str,
     edit: Option<usize>,
@@ -275,7 +319,7 @@ fn user_message<'a>(
     if let Some(index) = edit {
         user = user.push(quiet("Edit", book(J::Revise(index))));
     }
-    let bubble = container(message_body(input, items, settings))
+    let bubble = container(message_body(blocks, input, items, settings))
         .max_width(560)
         .padding([10, 14])
         .style(|theme| container::Style {
@@ -1006,6 +1050,29 @@ impl Session {
                 form = form.push(label(parts.join(" / ")).size(12).tone(MUTED));
             }
         }
+        let effort = self.profile.reasoning_effort.unwrap_or_default();
+        let options = if self.profile.provider.cli().is_some() {
+            kibo::agents::orchestrator::ReasoningEffort::ALL.to_vec()
+        } else {
+            kibo::agents::orchestrator::model_reasoning_capability(
+                self.profile.provider,
+                self.profile.format,
+                &self.profile.model,
+                &Default::default(),
+            )
+            .dropdown_options()
+        };
+        if options.len() > 1 {
+            form = form.push(
+                row![
+                    label("Reasoning"),
+                    pick_list(options, Some(effort), |value| msg(A::PickReasoning(value)))
+                        .text_size(12),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            );
+        }
         form.into()
     }
 
@@ -1094,7 +1161,7 @@ impl Session {
         form = form.push(self.model_picker());
         let input_limit = column![
             label("Max input bytes"),
-            input("65536", &p.context, Field::Context)
+            input("524288", &p.context, Field::Context)
         ]
         .spacing(4);
         if p.provider.cli().is_some() {
@@ -1419,11 +1486,13 @@ impl Session {
             return empty_chat(self.plain());
         }
         let markdown = chat_markdown(theme);
+        let blocks = selection::Blocks::default();
         let mut feed = column![].spacing(18).width(Fill).padding([8, 6]);
         for (index, turn) in self.turns.iter().enumerate().skip(self.first_rendered) {
             let edit = (self.plain() && self.pending.is_none()).then_some(index);
             let rendered = self.rendered.get(index - self.first_rendered);
             feed = feed.push(user_message(
+                &blocks,
                 &turn.input,
                 &turn.time,
                 edit,
@@ -1441,6 +1510,7 @@ impl Session {
             .spacing(8)
             .width(Fill);
             reply = reply.push(message_body(
+                &blocks,
                 &turn.output,
                 rendered.map_or(&[], |r| &r.output),
                 markdown,
@@ -1452,6 +1522,7 @@ impl Session {
         }
         if let Some(sent) = &self.outgoing {
             feed = feed.push(user_message(
+                &blocks,
                 sent.draft.trim(),
                 &sent.time,
                 None,
@@ -1460,7 +1531,12 @@ impl Session {
             ));
         }
         if !self.partial.raw.trim().is_empty() {
-            let body = message_body(&self.partial.raw, self.partial.content.items(), markdown);
+            let body = message_body(
+                &blocks,
+                &self.partial.raw,
+                self.partial.content.items(),
+                markdown,
+            );
             feed = feed.push(column![bold("Assistant").tone(ACCENT), body].spacing(8));
         } else if let Some(sent) = &self.outgoing
             && self.pending.is_some()
@@ -1476,7 +1552,7 @@ impl Session {
         if !self.tool_log.is_empty() {
             let mut trace = column![bold("Tool execution")].spacing(3);
             for line in &self.tool_log {
-                trace = trace.push(label(line).size(12));
+                trace = trace.push(blocks.plain(line, 12.into(), Default::default()));
             }
             feed = feed.push(paper(trace, BG).width(Fill).padding(8));
         }
@@ -1527,7 +1603,7 @@ impl Session {
                 msg(scope.map_or(A::Page(Page::Context), A::Navigate)),
             ));
         }
-        let mut transcript = scrollable(feed)
+        let mut transcript = scrollable(blocks.wrap(feed.into(), self))
             .id(TRANSCRIPT_ID)
             .spacing(2)
             .anchor_bottom()
@@ -1653,6 +1729,7 @@ impl Session {
             );
         }
         let mut editor = text_editor(&self.editor)
+            .id(self.editor_id.clone())
             .placeholder("Write a message or type / for commands")
             .font(FACE)
             .size(15)
@@ -1671,18 +1748,53 @@ impl Session {
         if editable {
             editor = editor.on_action(|a| msg(A::Edit(a)));
         }
+        let editor = selection::composer(editor.into(), self, editable);
         let bytes = self.context_bytes();
         let mut actions = row![
             quiet("Attach", msg(A::Page(Page::Context))),
             quiet("Examples", msg(A::Page(Page::Examples))),
-            label(format!("{} / {} bytes", bytes, self.profile.context))
+        ]
+        .spacing(12)
+        .align_y(Center);
+        if editable && (!self.turns.is_empty() || !self.agent_turns.is_empty()) {
+            actions = actions.push(quiet(
+                "Compact",
+                msg(A::Command(commands::Command::Run("/compact".into()))),
+            ));
+        }
+        let limit = self.profile.context.parse::<usize>().unwrap_or(524_288);
+        let presets = [
+            ("256 KiB", 262_144),
+            ("512 KiB", 524_288),
+            ("900 KiB", 921_600),
+            ("1 MiB", 1_048_576),
+        ];
+        let mut choices: Vec<String> = presets.iter().map(|(label, _)| (*label).into()).collect();
+        let selected = if let Some((label, _)) = presets.iter().find(|(_, size)| *size == limit) {
+            (*label).to_owned()
+        } else {
+            let custom = format!("Custom: {limit} bytes");
+            choices.push(custom.clone());
+            custom
+        };
+        actions = actions.push(
+            label(format!("{} / {} KiB", bytes.div_ceil(1024), limit.div_ceil(1024)))
                 .size(12)
                 .tone(MUTED)
                 .width(Fill)
                 .align_x(iced::Right),
-        ]
-        .spacing(12)
-        .align_y(Center);
+        );
+        actions = actions.push(
+            pick_list(choices, Some(selected), move |choice| {
+                let size = presets
+                    .iter()
+                    .find(|(label, _)| *label == choice)
+                    .map_or(limit, |(_, size)| *size);
+                msg(A::SetContextLimit(size))
+            })
+            .text_size(12)
+            .width(92),
+        );
         if editable {
             actions = actions.push(primary("Send", msg(A::Send)));
         } else if self.pending.is_some() && self.outgoing.is_some() {

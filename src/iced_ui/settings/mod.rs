@@ -58,6 +58,7 @@ pub(super) fn route(tab: Tab, page: usize) -> Option<M> {
         match (tab, page) {
             (Tab::Proxy, 4) => Page::Proxy,
             (Tab::Sequencer, 2) => Page::Sequencer,
+            (Tab::Extensions, crate::extensions::SETTINGS) => Page::Extensions,
             _ => return None,
         }
         .open(),
@@ -85,6 +86,7 @@ pages! {
     Comparer,Some(Group::Tools),"Comparer",User;
     Browser,Some(Group::Tools),"Browser",All;
     Scanner,Some(Group::Tools),"Scanner policies",All;
+    Extensions,Some(Group::Tools),"Extensions",User;
     Scope,Some(Group::Project),"Scope",Project;
     Collaborator,Some(Group::Project),"Collaborator",Project;
     Tasks,Some(Group::Project),"Tasks",Project;
@@ -138,6 +140,9 @@ impl Page {
         }
         if self == Page::Sequencer {
             path.push_str(" manual load token handling analysis pad base64 count transitions fips monobit poker runs spectral correlation compression chi-square");
+        }
+        if self == Page::Extensions {
+            path.push_str(" extension folder startup load behavior reload update");
         }
         if self == Page::Intruder {
             path.push_str(" side panel layout auto placement replace append new tab configuration copy first last closing results windows running background finished save memory predefined payload lists custom directory");
@@ -1148,7 +1153,10 @@ impl App {
             Event::PickIntruderListsDir => {
                 return Task::perform(
                     async {
-                        tokio::task::spawn_blocking(|| {
+                        kibo::core::resource_pool::spawn_blocking_managed(
+                            kibo::core::resource_pool::ThreadClass::Io,
+                            "ui-settings-pick-intruder-lists",
+                            || {
                             rfd::FileDialog::new()
                                 .set_title("Select predefined payload lists directory")
                                 .pick_folder()
@@ -1168,7 +1176,10 @@ impl App {
             Event::PickBrowserDataDir => {
                 return Task::perform(
                     async {
-                        tokio::task::spawn_blocking(|| {
+                        kibo::core::resource_pool::spawn_blocking_managed(
+                            kibo::core::resource_pool::ThreadClass::Io,
+                            "ui-settings-pick-browser-data",
+                            || {
                             rfd::FileDialog::new()
                                 .set_title("Select browser data folder")
                                 .pick_folder()
@@ -1188,7 +1199,10 @@ impl App {
             Event::PickBrowserLogDir => {
                 return Task::perform(
                     async {
-                        tokio::task::spawn_blocking(|| {
+                        kibo::core::resource_pool::spawn_blocking_managed(
+                            kibo::core::resource_pool::ThreadClass::Io,
+                            "ui-settings-pick-browser-log",
+                            || {
                             rfd::FileDialog::new()
                                 .set_title("Select browser log folder")
                                 .pick_folder()

@@ -1,0 +1,31 @@
+[workspace]
+exclude = ["counter"]
+
+[package]
+name = "kibo-extension-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+ui = ["dep:iced"]
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+iced = { version = "0.14", optional = true, default-features = false, features = ["advanced", "tiny-skia", "tokio", "x11", "wayland"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "stable", "validate", "extra-checks", "portable-dispatch"] }
+wasmparser = { version = "0.228", default-features = false }
+zip = { version = "9", default-features = false }
+
+[dev-dependencies]
+iced_runtime = "0.14"
+png = "0.18"
+tempfile = "3"
+wat = "1"
+
+[profile.dev]
+debug = 0

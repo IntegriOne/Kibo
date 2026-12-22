@@ -261,18 +261,7 @@ fn spawn_async<F>(fut: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(fut);
-    } else {
-        std::thread::spawn(move || {
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                rt.block_on(fut);
-            }
-        });
-    }
+    let _ = crate::core::resource_pool::spawn_on_managed_runtime(fut);
 }
 
 fn now_millis() -> i64 {
@@ -384,15 +373,19 @@ async fn open_direct_stream(
     let proxy = select_first(upstream_proxies, &service).cloned();
     let tcp = if let Some(proxy) = proxy {
         let cancel = CancelToken::new();
-        let raw = tokio::task::spawn_blocking(move || {
-            dial_via_upstream_for_ws(
-                &service,
-                &proxy,
-                Duration::from_secs(15),
-                Duration::from_secs(15),
-                &cancel,
-            )
-        })
+        let raw = crate::core::resource_pool::spawn_blocking_managed(
+            crate::core::resource_pool::ThreadClass::Io,
+            "ws-upstream-dial",
+            move || {
+                dial_via_upstream_for_ws(
+                    &service,
+                    &proxy,
+                    Duration::from_secs(15),
+                    Duration::from_secs(15),
+                    &cancel,
+                )
+            },
+        )
         .await
         .map_err(|e| format!("Upstream dial task failed: {e}"))??;
         raw.set_nonblocking(true)

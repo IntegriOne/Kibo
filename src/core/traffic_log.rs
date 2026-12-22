@@ -17,7 +17,7 @@ use std::{
         Arc, Mutex, Weak,
         mpsc::{self, SyncSender},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::SystemTime,
 };
 
@@ -110,9 +110,10 @@ impl TrafficLog {
     ) -> io::Result<Self> {
         let (queue, rx) = mpsc::sync_channel(64);
         let on_error = Arc::clone(&report);
-        let writer = thread::Builder::new()
-            .name("traffic-log".into())
-            .spawn(move || {
+        let writer = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Service,
+            "traffic-log",
+            move || {
                 let mut last = String::new();
                 let mut status = Ok(());
                 while let Ok(task) = rx.recv() {

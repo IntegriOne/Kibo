@@ -23,6 +23,7 @@ pub mod editor_keys;
 pub mod edt_watchdog;
 pub mod engagement;
 pub mod engine;
+pub mod extensions;
 pub mod gate;
 mod har;
 #[path = "ui/help_actions.rs"]

@@ -47,11 +47,91 @@ mod orchestrator;
 mod pentest;
 mod plan;
 mod provider_store;
+mod selection;
 mod sessions_db;
 mod view;
 mod writing;
 
 const AGENT_SYSTEM_PROMPT: &str = "You are Kibo's embedded security engineering assistant. Use the supplied Kibo API tools to inspect HTTP/WebSocket traffic (`search_http_proxy`, `search_websocket_proxy`, `get_http_full`, `get_websocket_full`), Repeater tabs and synchronized single-packet groups (`set_http_to_repeater`, `set_websocket_to_repeater`, `edit_repeater_request`, `send_repeater_http`, `send_repeater_websocket`, `create_repeater_group`, `send_group_single_packet`), Intruder sandbox attacks (`set_http_to_intruder`, `list_intruder_tabs`, `configure_intruder`, `start_intruder`, `list_intruder_attacks`, `control_intruder`, `await_engine_task`, `get_intruder_results`, `get_intruder_result_detail`), dedicated LZ4-compressed graph-first per-target memory (`save_memory`, `read_memory`, `find_memory` storing `.kmem.lz4` per host), and project-scoped full HTTP + JS web memory (`save_web_memory`, `fetch_web_assets`, `read_web_memory`, `find_web_memory`) instead of guessing. Always call `find_memory` / `read_memory` (`action=\"outline\"` or `action=\"coverage\"` before assuming untested, `action=\"trace\"` for BFS relationship walks), and persist every recon fact or test verdict with `save_memory` (`action=\"add_fact\"`, `record_test`, `upsert_node`, `upsert_edge`, or `ingest_batch` so refuted tests are never repeated). Capture full raw HTTP exchanges and full JS bundles via `save_web_memory` / `fetch_web_assets` and inspect them in bounded slices with `read_web_memory`; in `save_memory` store ONLY the compact `location` full proxy URL with `:line:column` (e.g. `\"location\": \"https://example.com/assets/js/01.js:50:100\"`) or `web:` `evidence_ref`, NEVER full JS or HTML bodies. Respect user approvals for state-changing or active network actions, never fabricate tool evidence, and never write secrets or credentials to persistent skills, goals, or memory.";
+
+/// Detects when a tool-enabled model mistakenly checks its native CLI/MCP tool
+/// registry and claims Kibo's host-bridged tools are missing, OR claims in prose
+/// that a bridge request was issued / asks the user for returned JSON without
+/// emitting an `opensuite-tool-call` block.
+fn detect_missing_tool_bridge_claim(text: &str, prior_tool_results: bool) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let pseudo_bridge_prose = [
+        "bridge request has been issued",
+        "provide the bridge",
+        "returned json",
+        "waiting for the bridge",
+        "bridge's returned",
+        "bridge’s returned",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if pseudo_bridge_prose {
+        if prior_tool_results {
+            return Some(
+                "Kibo already executed the previous tool calls and included their JSON results in the conversation transcript. Read those tool result turns and continue from them. If you need more data, emit a new `opensuite-tool-call` fenced JSON block. Do not ask the user to provide bridge output."
+                    .to_owned(),
+            );
+        }
+        return Some(
+            "You did NOT emit an `opensuite-tool-call` fenced JSON block, so Kibo did NOT \
+             execute any tool. Never claim a bridge request was issued in prose or ask the user \
+             to provide returned JSON. Emit the actual `opensuite-tool-call` JSON block right now \
+             with the tools you want Kibo to run."
+                .to_owned(),
+        );
+    }
+
+    let mentions_kibo_surface = [
+        "save_web_memory",
+        "read_web_memory",
+        "search_http_proxy",
+        "web memory",
+        "repeater",
+        "intruder",
+        "delegate_pentest_task",
+        "tool kibo",
+        "kibo tools",
+        "bridge kibo",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if !mentions_kibo_surface {
+        return None;
+    }
+    let claims_missing = [
+        "registry tool",
+        "tool registry",
+        "tidak muncul",
+        "tidak tersedia",
+        "belum bisa",
+        "perlu mengekspos",
+        "not exposed",
+        "no kibo tools",
+        "not in my tool",
+        "missing from",
+        "cannot access kibo",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if !claims_missing {
+        return None;
+    }
+    Some(
+        "Kibo tools ARE active and exposed to this session through the Kibo host bridge \
+         (your native CLI/MCP registry is intentionally empty). Do NOT check your native tool \
+         registry. Invoke the Kibo tools directly right now by replying with a fenced \
+         `opensuite-tool-call` JSON block, for example:\n\
+         ```opensuite-tool-call\n\
+         {\"tool_calls\":[{\"name\":\"save_web_memory\",\"arguments\":{\"action\":\"sync_history\",\"target\":\"<host>\"}}]}\n\
+         ```"
+            .to_owned(),
+    )
+}
 
 fn build_agent_system_prompt(session: &Session, home: Option<&home::Home>) -> String {
     let mut prompt = String::from(AGENT_SYSTEM_PROMPT);
@@ -162,9 +242,12 @@ pub(super) enum Action {
     Open(usize),
     Delete,
     Edit(text_editor::Action),
+    FocusComposer,
     Choose(Provider),
     RefreshModels,
     PickModel(Model),
+    PickReasoning(kibo::agents::orchestrator::ReasoningEffort),
+    SetContextLimit(usize),
     Format(Format),
     Set(Field, Zeroizing<String>),
     Stream(bool),
@@ -219,6 +302,7 @@ pub(super) enum Action {
     ApprovePendingTools { always_allow: bool },
     DenyPendingTools,
     ToolDone(agent_bridge::AsyncToolOutcome),
+    WebMemoryAutoSyncDone { epoch: u64, changed: bool },
     WorkflowSaved(Arc<()>, Result<(), &'static str>),
     WorkflowLoaded(Arc<()>, Result<pentest::ReloadedWorkflow, &'static str>),
     RetryWorkflowSave,
@@ -295,6 +379,7 @@ pub(super) struct State {
     show_writing_goal: bool,
     show_tool_catalog: bool,
     tool_filter: String,
+    pub(super) web_watch: agent_bridge::WebMemoryWatchState,
     saved_sessions: Vec<sessions_db::SessionSummaryRow>,
     session_filter: sessions_db::SessionFilter,
 }
@@ -328,6 +413,7 @@ impl Default for State {
             show_writing_goal: false,
             show_tool_catalog: true,
             tool_filter: String::new(),
+            web_watch: Default::default(),
             saved_sessions: Vec::new(),
             session_filter: sessions_db::SessionFilter::All,
         }
@@ -716,7 +802,7 @@ impl State {
                 )
             })
             .collect();
-        let target_mem_dir = home.root.join("target_memory");
+        let target_mem_dir = home.target_memory_root();
         s.resume_header = if s.record.cleared >= s.turns.len() && s.record.summary.trim().is_empty()
         {
             String::new()
@@ -800,7 +886,9 @@ impl State {
         if !s.is_workflow_session() {
             return Task::none();
         }
-        let empty = s.record.plan.goals.is_empty() && s.evidence_ledger.records.is_empty();
+        let empty = s.record.plan.goals.is_empty()
+            && s.evidence_ledger.records.is_empty()
+            && s.workflow_store == pentest::WorkflowStateStore::default();
         if empty && !self.workflow.has_file && self.workflow.saving.is_none() {
             return Task::none();
         }
@@ -809,6 +897,7 @@ impl State {
             ledger: s.evidence_ledger.clone(),
             strict_verify: s.strict_verify,
             autonomy: s.autonomy_policy,
+            workflow_store: s.workflow_store.clone(),
         };
         if self.workflow.saved.as_ref() == Some(&persisted)
             && self.workflow.error.is_none()
@@ -906,6 +995,8 @@ impl State {
                     target.evidence_ledger = loaded.ledger;
                     target.strict_verify = loaded.strict_verify;
                     target.autonomy_policy = loaded.autonomy;
+                    target.workflow_store = loaded.workflow_store;
+                    target.phase_guard.set_phase(target.workflow_store.phase);
                     target.workflow_active = true;
                 }
             }
@@ -953,6 +1044,7 @@ impl State {
                 s.strict_verify = false;
                 s.autonomy_policy = AutonomyPolicy::Manual;
                 s.workflow_active = false;
+                s.workflow_store = Default::default();
                 s.kibo_reset();
             }
         }
@@ -1089,6 +1181,7 @@ struct Session {
     approved_tools: BTreeSet<String>,
     pending_tools: Option<PendingToolBatch>,
     editor: text_editor::Content,
+    editor_id: Id,
     outgoing: Option<Outgoing>,
     pending: Option<(Arc<()>, iced::task::Handle)>,
     partial: StreamingReply,
@@ -1106,6 +1199,7 @@ struct Session {
     resume_header: String,
     saved_tool_events: Vec<(String, String, String, bool, String)>,
     phase_guard: kibo::agents::orchestrator::PhaseLoopGuard,
+    pub(super) workflow_store: pentest::WorkflowStateStore,
 }
 enum Job {
     Api(Call),
@@ -1171,6 +1265,7 @@ impl Session {
             approved_tools: BTreeSet::new(),
             pending_tools: None,
             editor: text_editor::Content::new(),
+            editor_id: Id::unique(),
             outgoing: None,
             pending: None,
             partial: StreamingReply::default(),
@@ -1188,6 +1283,7 @@ impl Session {
             resume_header: String::new(),
             saved_tool_events: Vec::new(),
             phase_guard: kibo::agents::orchestrator::PhaseLoopGuard::default(),
+            workflow_store: pentest::WorkflowStateStore::default(),
         }
     }
     fn is_workflow_session(&self) -> bool {
@@ -1387,9 +1483,21 @@ impl Session {
         }
     }
 
-    pub(super) fn compact_agent_context(&mut self, home: Option<&home::Home>) -> bool {
+    pub(super) fn compact_agent_context_manual(&mut self, home: Option<&home::Home>) -> bool {
         let prompt = build_agent_system_prompt(self, home);
-        self.compact_agent_context_with_prompt(&prompt)
+        let limit = self
+            .profile
+            .context
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=1_048_576).contains(n))
+            .unwrap_or(524_288);
+        kibo::agents::runtime::compact_agent_turns_forced(
+            &mut self.agent_turns,
+            limit,
+            &prompt,
+            &self.evidence_ledger,
+        )
     }
 
     fn compact_agent_context_with_prompt(&mut self, system_prompt: &str) -> bool {
@@ -1399,7 +1507,7 @@ impl Session {
             .parse::<usize>()
             .ok()
             .filter(|n| (1..=1_048_576).contains(n))
-            .unwrap_or(65536);
+            .unwrap_or(524_288);
         compact_agent_turns(
             &mut self.agent_turns,
             limit,
@@ -1429,6 +1537,24 @@ impl Session {
     pub(super) fn kibo_start(&mut self, max_rounds: usize) {
         if !self.workflow_active || self.record.plan.active().is_none() {
             return;
+        }
+        if let Some(goal_idx) = self.record.plan.goals.len().checked_sub(1)
+            && self
+                .record
+                .goal_meter
+                .is_none_or(|m| m.goal_index != goal_idx)
+        {
+            self.mark_goal_started();
+        }
+        if self.workflow_store.max_rounds == 0 {
+            self.workflow_store.max_rounds = max_rounds;
+            self.workflow_store.phase = self.phase_guard.phase;
+            self.workflow_store.recon_stage = self.phase_guard.recon.current_stage;
+            if let Some(host) = self.target_host.as_deref()
+                && self.workflow_store.target_host.is_empty()
+            {
+                self.workflow_store.target_host = host.to_owned();
+            }
         }
         let objective = self.objective();
         let title = objective
@@ -2200,6 +2326,9 @@ impl App {
                 return Task::none();
             }
             A::Library(cmd @ library::Action::Stored(..)) => return state.library_action(cmd),
+            A::WebMemoryAutoSyncDone { epoch, changed } => {
+                return self.finish_web_memory_autosync(epoch, changed);
+            }
             _ if state.notice_remaining > 0 && !matches!(event, A::Dock) => return Task::none(),
             A::DraftDocument => return state.draft_document(&self.project),
             A::Command(cmd) => return state.command_with_project(cmd, &self.project),
@@ -2236,17 +2365,27 @@ impl App {
                         *text = REPETITION_LOOP_INTERRUPTED.to_owned();
                     } else if !state.sessions[i].plain()
                         && state.sessions[i].tools_enabled
-                        && (state.sessions[i].workflow_active
-                            || state.sessions[i].phase_guard.phase.is_recon()
-                            || state.sessions[i].phase_guard.phase
-                                == kibo::agents::orchestrator::OrchestratorPhase::Testing)
                         && !state.sessions[i].tool_budget.grace_used()
                         && state.sessions[i].stop_gate_nudges
                             < kibo::agents::runtime::MAX_STOP_GATE_NUDGES
                         && !(state.sessions[i].kibo.is_some()
                             && state.sessions[i].kibo_worker.is_none())
                     {
-                        let stop_nudge = {
+                        let stop_nudge = if let Some(nudge) =
+                            detect_missing_tool_bridge_claim(
+                                text,
+                                state.sessions[i]
+                                    .agent_turns
+                                    .iter()
+                                    .any(|turn| matches!(turn, ChatTurn::Tool { .. })),
+                            )
+                        {
+                            Some(nudge)
+                        } else if state.sessions[i].workflow_active
+                            || state.sessions[i].phase_guard.phase.is_recon()
+                            || state.sessions[i].phase_guard.phase
+                                == kibo::agents::orchestrator::OrchestratorPhase::Testing
+                        {
                             let s = &state.sessions[i];
                             if s.phase_guard.phase.is_recon() {
                                 s.phase_guard.evaluate_recon_stop_gate(text)
@@ -2265,6 +2404,8 @@ impl App {
                                     text,
                                 )
                             }
+                        } else {
+                            None
                         };
                         if let Some(nudge) = stop_nudge {
                             let home = state.storage.home.clone();
@@ -2727,6 +2868,9 @@ impl App {
         if s.pending.is_some() || s.pending_tools.is_some() {
             return Task::none();
         }
+        if matches!(event, A::FocusComposer) {
+            return iced::widget::operation::focus(s.editor_id.clone());
+        }
         s.status.clear();
         let unlocked = s.turns.is_empty();
         let edit_route = unlocked || s.reconnecting;
@@ -2764,6 +2908,30 @@ impl App {
             }
             A::PickModel(model) if s.models.options().contains(&model) => {
                 s.profile.model = model.id;
+                if s.profile.provider.cli().is_none() {
+                    let cap = kibo::agents::orchestrator::model_reasoning_capability(
+                        s.profile.provider,
+                        s.profile.format,
+                        &s.profile.model,
+                        &Default::default(),
+                    );
+                    if s.profile
+                        .reasoning_effort
+                        .is_some_and(|effort| !cap.supports_level(effort))
+                    {
+                        s.profile.reasoning_effort = None;
+                    }
+                }
+                state.persist_active_provider(state.index);
+            }
+            A::PickReasoning(effort) => {
+                s.profile.reasoning_effort = (effort
+                    != kibo::agents::orchestrator::ReasoningEffort::Auto)
+                    .then_some(effort);
+                state.persist_active_provider(state.index);
+            }
+            A::SetContextLimit(bytes) if [262_144, 524_288, 921_600, 1_048_576].contains(&bytes) => {
+                s.profile.context = bytes.to_string();
                 state.persist_active_provider(state.index);
             }
             A::Choose(p) if unlocked => {
@@ -3194,6 +3362,20 @@ impl App {
         risk: RiskTier,
         batch_approved: bool,
     ) -> SafetyDecision {
+        let effective_risk = if call.name == "delegate_pentest_task" {
+            match call
+                .arguments
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("readonly")
+            {
+                "active_test" => RiskTier::NetworkActive,
+                "memory_write" => RiskTier::MutateWorkspace,
+                _ => risk,
+            }
+        } else {
+            risk
+        };
         let s = &self.chat.sessions[session_idx];
         let target_urls = self.resolve_tool_target_urls(call);
         let scope_has_rules = !self.project.scope.rules().is_empty();
@@ -3220,7 +3402,7 @@ impl App {
                 .run_deadline
                 .is_some_and(|dl| std::time::Instant::now() >= dl),
         };
-        evaluate_tool_policy(call, risk, &ctx)
+        evaluate_tool_policy(call, effective_risk, &ctx)
     }
 
     fn advance_chat_tools(&mut self, session_idx: usize) -> Task<M> {
@@ -3253,6 +3435,41 @@ impl App {
                             .unwrap_or(usize::MAX)
                     });
                     for res in batch.completed {
+                        s.workflow_store.record_tool_outcome(
+                            &res.name,
+                            res.ok,
+                            &res.content,
+                            s.phase_guard.phase,
+                            s.phase_guard.recon.current_stage,
+                        );
+                        if res.ok
+                            && let Some(goal) = s.record.plan.goals.last_mut()
+                            && !goal.ended()
+                        {
+                            let step_idx = match res.name.as_str() {
+                                "find_memory" | "read_memory" | "find_web_memory" => Some(0),
+                                "search_http_proxy"
+                                | "search_websocket_proxy"
+                                | "get_http_full"
+                                | "get_websocket_full"
+                                | "save_web_memory"
+                                | "fetch_web_assets"
+                                | "read_web_memory" => Some(1),
+                                "send_repeater_http"
+                                | "send_repeater_websocket"
+                                | "send_group_single_packet"
+                                | "start_intruder"
+                                | "delegate_pentest_task" => Some(2),
+                                "save_memory" if s.workflow_store.matrix_done > 0 => Some(3),
+                                "propose_skill" => Some(3),
+                                _ => None,
+                            };
+                            if let Some(idx) = step_idx
+                                && let Some(task) = goal.tasks.get_mut(idx)
+                            {
+                                task.1 = true;
+                            }
+                        }
                         s.agent_turns.push(ChatTurn::Tool {
                             call_id: res.call_id,
                             name: res.name,
@@ -3260,6 +3477,7 @@ impl App {
                         });
                     }
                 }
+                s.workflow_store.rounds_completed = s.tool_budget.used();
                 let now_ts = chrono::Local::now().timestamp();
                 let phase_round_err = s.phase_guard.advance_round().err();
                 let local_budget_ok = phase_round_err.is_none() && s.tool_budget.consume();
@@ -3392,13 +3610,23 @@ impl App {
                     if let Some(batch) = s.pending_tools.as_mut() {
                         let unknown = batch.calls.remove(0);
                         s.tool_log.push(format!("! Unknown tool {}", unknown.name));
+                        let active_specs = kibo::agents::orchestrator::filter_tools_for_phase(
+                            s.phase_guard.phase,
+                            all_tool_specs(),
+                        );
+                        let err_msg = kibo::agents::tools::validate_tool_call_against_registry(
+                            &unknown,
+                            &active_specs,
+                        )
+                        .err()
+                        .unwrap_or_else(|| {
+                            format!("Unknown Kibo tool '{}'. Use one of the declared Kibo tool names.", unknown.name)
+                        });
                         batch.completed.push(ToolResultItem {
                             call_id: unknown.id,
                             name: unknown.name.clone(),
                             ok: false,
-                            content: cap_tool_json(json!({
-                                "error": format!("Unknown Kibo tool '{}'. Use one of the declared Kibo tool names.", unknown.name)
-                            })),
+                            content: cap_tool_json(json!({ "error": err_msg })),
                         });
                     }
                     break;

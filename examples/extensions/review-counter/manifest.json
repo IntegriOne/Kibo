@@ -1,0 +1,18 @@
+{
+  "format": 1,
+  "api": "kibo:ui/number-panel@1",
+  "id": "local.counter",
+  "name": "Review Counter",
+  "version": "1.0.0",
+  "permissions": [],
+  "tab": {
+    "id": "reviews",
+    "title": "Reviews",
+    "label": "Items reviewed",
+    "actions": [
+      { "event": 1, "label": "Add one" },
+      { "event": 2, "label": "Undo one" },
+      { "event": 3, "label": "Reset" }
+    ]
+  }
+}

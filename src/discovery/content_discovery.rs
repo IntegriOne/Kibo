@@ -91,20 +91,28 @@ impl ContentDiscovery {
         let running = Arc::clone(&self.running);
         let done_counter = Arc::clone(&self.done);
 
-        thread::spawn(move || {
-            Self::execute(
-                transport,
-                &service,
-                paths,
-                threads.max(1),
-                throttle_ms,
-                &running,
-                &done_counter,
-                listener.as_ref(),
-            );
-            running.store(false, Ordering::Release);
-            listener.finished();
-        });
+        if crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Io,
+            "kibo-content-discovery",
+            move || {
+                Self::execute(
+                    transport,
+                    &service,
+                    paths,
+                    threads.max(1),
+                    throttle_ms,
+                    &running,
+                    &done_counter,
+                    listener.as_ref(),
+                );
+                running.store(false, Ordering::Release);
+                listener.finished();
+            },
+        )
+        .is_err()
+        {
+            self.running.store(false, Ordering::Release);
+        }
     }
 
     /// Runs content discovery synchronously and returns all discovered hits.

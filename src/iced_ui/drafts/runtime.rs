@@ -523,25 +523,41 @@ impl App {
         let h2_pool = Arc::clone(&self.drafts.runtime.h2_pool);
         let keep_alive = prepared.settings.h1_reuse;
 
-        std::thread::spawn(move || {
-            let result = send_request_with_pools(
-                &prepared,
-                &cancel,
-                Some(pool.as_ref()),
-                Some(h2_pool.as_ref()),
-                keep_alive,
-                None,
-            );
-            if let Ok(mut q) = queue.lock() {
+        if kibo::core::resource_pool::spawn_managed(
+            kibo::core::resource_pool::ThreadClass::Io,
+            "kibo-repeater-single",
+            move || {
+                let result = send_request_with_pools(
+                    &prepared,
+                    &cancel,
+                    Some(pool.as_ref()),
+                    Some(h2_pool.as_ref()),
+                    keep_alive,
+                    None,
+                );
+                if let Ok(mut q) = queue.lock() {
+                    q.push_back(RuntimeEvent::HttpFinished {
+                        tab_id,
+                        send_id,
+                        request_raw,
+                        service,
+                        result,
+                    });
+                }
+            },
+        )
+        .is_err()
+        {
+            if let Ok(mut q) = self.drafts.runtime.queue.lock() {
                 q.push_back(RuntimeEvent::HttpFinished {
                     tab_id,
                     send_id,
-                    request_raw,
-                    service,
-                    result,
+                    request_raw: Vec::new(),
+                    service: HttpService::new("", 80, false),
+                    result: Err("Could not spawn Repeater worker thread.".into()),
                 });
             }
-        });
+        }
         Task::none()
     }
 
@@ -1037,7 +1053,10 @@ impl App {
                     return None;
                 };
                 let write_path = path.clone();
-                let res = tokio::task::spawn_blocking(move || {
+                let res = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "ui-drafts-history-export",
+                    move || {
                     write_history(&write_path, &snaps).map_err(|e| e.to_string())
                 })
                 .await

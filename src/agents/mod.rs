@@ -60,7 +60,7 @@ impl Provider {
             format,
             model: String::new(),
             key: Default::default(),
-            context: "65536".into(),
+            context: "524288".into(),
             output: "2048".into(),
             temperature: String::new(),
             reasoning_effort: None,

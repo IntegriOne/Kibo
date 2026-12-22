@@ -476,7 +476,7 @@ impl Client {
         Ok((
             Self {
                 sender,
-                driver: tokio::spawn(driver),
+                driver: crate::core::resource_pool::spawn_async_managed(driver),
                 expiry: None,
                 remote_ip,
             },
@@ -541,7 +541,7 @@ impl Pool {
         let driver = client.driver.abort_handle();
         let map = Arc::downgrade(&self.0);
         let expiry_key = key.clone();
-        client.expiry = Some(tokio::spawn(async move {
+        client.expiry = Some(crate::core::resource_pool::spawn_async_managed(async move {
             tokio::time::sleep(IDLE_TIMEOUT).await;
             driver.abort();
             if let Some(map) = map.upgrade() {

@@ -16,7 +16,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
     time::Duration,
 };
 
@@ -58,9 +57,10 @@ impl ScriptEngine {
             return Ok(());
         }
         let compiler = Arc::clone(&self.compiler);
-        if let Err(error) = thread::Builder::new()
-            .name("kibo-script-warmup".into())
-            .spawn(move || {
+        if let Err(error) = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Cpu,
+            "kibo-script-warmup",
+            move || {
                 let _ = compiler.compile_action("int a = 0;");
             })
         {

@@ -28,7 +28,7 @@ This roadmap tracks what is **actually implemented in the repository today** alo
 - [x] Untrusted output framing (`wrap_untrusted_http_output`) across active HTTP/WS/JS/Repeater/Intruder object-returning tools.
 
 ### 3. Built-in MCP Server ✅
-- [x] **34 MCP tools** exposed via loopback Streamable HTTP (`http://127.0.0.1:<port>/mcp`) with 43-char Base64URL bearer auth (`src/mcp/mcp_server.rs`, `src/iced_ui/tools/mcp.rs`).
+- [x] **Local MCP server** with a runtime tool catalog, automatic startup on the saved port for text conversions, and authenticated project access.
 - [x] `DesktopMcpBridge` enforcing `Project::scope`, optional wildcard `auto_approve_targets`, and explicit `allow_active_http` (default `false`).
 - [x] Headless stdio mode (`kibo --mcp-stdio <project.osrust> [--allow-http]`) and `mcp_stdio` loopback relay bridge.
 - [x] Bounded search filter (`mcp_search.rs`) for history and Organizer queries.
@@ -37,9 +37,10 @@ This roadmap tracks what is **actually implemented in the repository today** alo
 
 ## Planned / Next Milestones
 
-### 4. Extensions (On hold)
+### 4. Extensions
 
-Implementation is paused.
+- [x] [Extensions workspace](docs/extensions/README.md) with six navigation entries, a session-only folder list, search, reordering, and a native folder picker.
+- [ ] Load and run extensions. Runtime work is on hold.
 
 ### 5. Packaging & Public GitHub Releases (High Priority)
 - [x] Extend `.github/workflows/release.yml` to build and attach **Windows `.msi` (x64 WiX 3.14 & ARM64 WiX v4)**, **Windows portable `.exe` (x64 & ARM64)**, **Linux `.deb`**, **Linux `.rpm`**, **Linux portable binary**, and **macOS binary / `.pkg`** directly to **GitHub Releases** on `v*` tags (with unified `SHA256SUMS.txt`).

@@ -15,7 +15,6 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::thread;
 use std::time::Instant;
 
 /// Maximum number of requests allowed in a single race group.
@@ -168,26 +167,39 @@ impl RaceRunner {
             let started_ref = Arc::clone(&started_nanos);
             let ended_ref = Arc::clone(&ended_nanos);
 
-            let handle = thread::spawn(move || {
-                if let Ok(mut g) = started_ref.lock() {
-                    g[idx] = origin.elapsed().as_nanos();
-                }
-                let res = sender.send(&service, &request, &opt);
-                let end_t = origin.elapsed().as_nanos();
-                if let Ok(mut g) = ended_ref.lock() {
-                    g[idx] = end_t;
-                }
-                if !res.ok() && !res.error.is_empty() {
-                    if let Ok(mut eg) = errors_ref.lock() {
-                        eg[idx] = Some(res.error.clone());
+            let err_on_fail = Arc::clone(&errors);
+            let meeting_on_fail = Arc::clone(&meeting);
+            match crate::core::resource_pool::spawn_managed(
+                crate::core::resource_pool::ThreadClass::Io,
+                format!("kibo-race-{idx}"),
+                move || {
+                    if let Ok(mut g) = started_ref.lock() {
+                        g[idx] = origin.elapsed().as_nanos();
                     }
+                    let res = sender.send(&service, &request, &opt);
+                    let end_t = origin.elapsed().as_nanos();
+                    if let Ok(mut g) = ended_ref.lock() {
+                        g[idx] = end_t;
+                    }
+                    if !res.ok() && !res.error.is_empty() {
+                        if let Ok(mut eg) = errors_ref.lock() {
+                            eg[idx] = Some(res.error.clone());
+                        }
+                    }
+                    if let Ok(mut rg) = results_ref.lock() {
+                        rg[idx] = Some(res);
+                    }
+                    meeting_ref.withdraw(idx);
+                },
+            ) {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    if let Ok(mut eg) = err_on_fail.lock() {
+                        eg[idx] = Some(format!("race worker spawn failed: {err}"));
+                    }
+                    meeting_on_fail.withdraw(idx);
                 }
-                if let Ok(mut rg) = results_ref.lock() {
-                    rg[idx] = Some(res);
-                }
-                meeting_ref.withdraw(idx);
-            });
-            handles.push(handle);
+            }
         }
 
         for handle in handles {

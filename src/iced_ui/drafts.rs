@@ -357,7 +357,10 @@ impl App {
         Task::perform(
             async move {
                 let path = pick.await?;
-                let written = tokio::task::spawn_blocking(move || {
+                let written = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "ui-drafts-write",
+                    move || {
                     write(&path).map(|()| path).map_err(|e| e.to_string())
                 })
                 .await;

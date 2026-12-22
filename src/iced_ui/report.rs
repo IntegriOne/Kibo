@@ -451,7 +451,10 @@ impl Wizard {
                             return Ok(None);
                         };
                         let path = file.path().to_owned();
-                        tokio::task::spawn_blocking(move || {
+                        kibo::core::resource_pool::spawn_blocking_managed(
+                            kibo::core::resource_pool::ThreadClass::Io,
+                            "ui-report-export",
+                            move || {
                             let content = if sarif {
                                 format_sarif_snapshot(&issues, &title)?
                             } else {

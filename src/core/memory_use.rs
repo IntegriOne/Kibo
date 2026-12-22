@@ -389,9 +389,10 @@ impl MemoryUse {
             };
             sample();
             let (stop, rx) = mpsc::channel();
-            let worker = thread::Builder::new()
-                .name("memory-use".into())
-                .spawn(move || {
+            let worker = crate::core::resource_pool::spawn_managed(
+                crate::core::resource_pool::ThreadClass::Service,
+                "memory-use",
+                move || {
                     while let Err(mpsc::RecvTimeoutError::Timeout) =
                         rx.recv_timeout(Duration::from_secs(3))
                     {

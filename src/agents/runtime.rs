@@ -791,7 +791,7 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
     &s[..s.floor_char_boundary(max.min(s.len()))]
 }
 
-/// Compacts `turns` when approaching `max_bytes` while NEVER splitting an
+/// Compacts `turns` when approaching `max_bytes` (auto at 80%) while NEVER splitting an
 /// `Assistant { tool_calls }` turn from its subsequent `Tool` results.
 pub fn compact_agent_turns(
     turns: &mut Vec<ChatTurn>,
@@ -799,12 +799,34 @@ pub fn compact_agent_turns(
     system_prompt: &str,
     ledger: &VerificationLedger,
 ) -> bool {
-    let total_bytes: usize = turns
+    compact_agent_turns_inner(turns, max_bytes, system_prompt, ledger, false)
+}
+
+/// Force-compacts older `turns` on explicit manual `/compact` regardless of the 80% threshold.
+pub fn compact_agent_turns_forced(
+    turns: &mut Vec<ChatTurn>,
+    max_bytes: usize,
+    system_prompt: &str,
+    ledger: &VerificationLedger,
+) -> bool {
+    compact_agent_turns_inner(turns, max_bytes, system_prompt, ledger, true)
+}
+
+fn compact_agent_turns_inner(
+    turns: &mut Vec<ChatTurn>,
+    max_bytes: usize,
+    system_prompt: &str,
+    ledger: &VerificationLedger,
+    force: bool,
+) -> bool {
+    let tail_bytes: usize = turns
         .iter()
+        .skip(usize::from(matches!(turns.first(), Some(ChatTurn::System(_)))))
         .map(ChatTurn::byte_len)
         .fold(0usize, usize::saturating_add);
+    let total_bytes = system_prompt.len().saturating_add(tail_bytes);
     let trigger = max_bytes.saturating_mul(4) / 5;
-    if total_bytes < trigger || turns.len() <= 3 {
+    if !force && total_bytes < trigger && turns.len() <= 200 {
         return false;
     }
 
@@ -829,8 +851,7 @@ pub fn compact_agent_turns(
         }
     }
 
-    if groups.len() <= 1 {
-        turns.extend(groups.into_iter().flatten());
+    if groups.is_empty() {
         return false;
     }
 
@@ -838,8 +859,12 @@ pub fn compact_agent_turns(
     summary.push_str(&ledger.prompt_summary());
     summary.push('\n');
 
-    // Keep as many trailing atomic groups as fit within ~55% of max_bytes (leaving headroom for system + handoff + next output).
-    let keep_budget = (max_bytes / 2).max(2048);
+    // Keep as many trailing atomic groups as fit within ~55% of max_bytes (or 25% when manually forced).
+    let keep_budget = if force {
+        (max_bytes / 4).max(1024)
+    } else {
+        (max_bytes / 2).max(2048)
+    };
     let mut kept_rev: Vec<Vec<ChatTurn>> = Vec::new();
     let mut kept_bytes = 0usize;
     while let Some(group) = groups.pop() {
@@ -847,7 +872,7 @@ pub fn compact_agent_turns(
             .iter()
             .map(ChatTurn::byte_len)
             .fold(0usize, usize::saturating_add);
-        if !kept_rev.is_empty() && kept_bytes.saturating_add(gbytes) > keep_budget {
+        if !kept_rev.is_empty() && (kept_bytes.saturating_add(gbytes) > keep_budget || kept_rev.len() >= 64) {
             groups.push(group);
             break;
         }
@@ -855,63 +880,100 @@ pub fn compact_agent_turns(
         kept_rev.push(group);
     }
 
-    if groups.is_empty() {
-        turns.extend(kept_rev.into_iter().rev().flatten());
-        return false;
-    }
-
-    // Summarize evicted groups compactly without retaining huge raw payloads.
-    let mut evicted_tools = Vec::new();
-    let mut evicted_users = Vec::new();
-    for group in &groups {
-        for turn in group {
-            match turn {
-                ChatTurn::User(text) if !text.starts_with("[Earlier Pentest Workflow Handoff") => {
-                    evicted_users.push(truncate_utf8(text.trim(), 140));
-                }
-                ChatTurn::Assistant { tool_calls, .. } => {
-                    for tc in tool_calls {
-                        evicted_tools.push(tc.name.as_str());
+    let had_evicted = !groups.is_empty();
+    if had_evicted {
+        // Summarize evicted groups compactly without retaining huge raw payloads.
+        let mut evicted_tools = Vec::new();
+        let mut evicted_users = Vec::new();
+        for group in &groups {
+            for turn in group {
+                match turn {
+                    ChatTurn::User(text) if !text.starts_with("[Earlier Pentest Workflow Handoff") => {
+                        evicted_users.push(truncate_utf8(text.trim(), 140));
                     }
+                    ChatTurn::Assistant { tool_calls, .. } => {
+                        for tc in tool_calls {
+                            evicted_tools.push(tc.name.as_str());
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
-    }
-    if !evicted_users.is_empty() {
-        summary.push_str("Earlier requests: ");
-        summary.push_str(
-            &evicted_users
+        if !evicted_users.is_empty() {
+            summary.push_str("Earlier requests: ");
+            summary.push_str(
+                &evicted_users
+                    .into_iter()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            );
+            summary.push('\n');
+        }
+        if !evicted_tools.is_empty() {
+            let total_tools = evicted_tools.len();
+            let preview = evicted_tools
                 .into_iter()
-                .take(4)
+                .rev()
+                .take(12)
                 .collect::<Vec<_>>()
-                .join(" | "),
-        );
-        summary.push('\n');
-    }
-    if !evicted_tools.is_empty() {
-        let total_tools = evicted_tools.len();
-        let preview = evicted_tools
-            .into_iter()
-            .rev()
-            .take(12)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join(", ");
-        summary.push_str(&format!(
-            "Compacted {total_tools} earlier tool call(s) (recent: {preview})."
-        ));
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(", ");
+            summary.push_str(&format!(
+                "Compacted {total_tools} earlier tool call(s) (recent: {preview})."
+            ));
+        }
     }
 
     turns.clear();
     turns.push(ChatTurn::System(system_prompt.to_owned()));
-    turns.push(ChatTurn::User(summary));
+    if had_evicted {
+        turns.push(ChatTurn::User(summary));
+    }
     for group in kept_rev.into_iter().rev() {
         turns.extend(group);
     }
-    true
+
+    // Hard safety cap: if a single recent parallel tool batch still pushes total bytes
+    // above max_bytes, trim the largest Tool outputs in place while preserving tool pairs.
+    let mut final_bytes: usize = turns
+        .iter()
+        .map(ChatTurn::byte_len)
+        .fold(0usize, usize::saturating_add);
+    if final_bytes > max_bytes {
+        let mut trimmed_any = false;
+        while final_bytes > max_bytes {
+            let Some((idx, len)) = turns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| match t {
+                    ChatTurn::Tool { content, .. } if content.len() > 256 => Some((i, content.len())),
+                    _ => None,
+                })
+                .max_by_key(|&(_, len)| len)
+            else {
+                break;
+            };
+            let excess = final_bytes.saturating_sub(max_bytes);
+            let target_len = len.saturating_sub(excess.saturating_add(64)).max(192);
+            if let Some(ChatTurn::Tool { content, .. }) = turns.get_mut(idx) {
+                let prefix = truncate_utf8(content, target_len);
+                let dropped = content.len().saturating_sub(prefix.len());
+                *content = format!("{prefix}\n...[compacted {dropped} bytes to fit context]");
+                trimmed_any = true;
+            }
+            final_bytes = turns
+                .iter()
+                .map(ChatTurn::byte_len)
+                .fold(0usize, usize::saturating_add);
+        }
+        return had_evicted || trimmed_any;
+    }
+
+    had_evicted
 }
 
 // =========================================================================
@@ -1653,6 +1715,40 @@ mod tests {
         assert!(
             matches!(&turns[1], ChatTurn::User(s) if s.contains("Earlier Pentest Workflow Handoff"))
         );
+
+        // Even a single oversized parallel tool batch shrinks strictly <= max_bytes.
+        let mut single_big = vec![
+            ChatTurn::System("SYS".into()),
+            ChatTurn::User("Recon".into()),
+            ChatTurn::Assistant {
+                text: String::new(),
+                tool_calls: vec![
+                    ToolCallRequest {
+                        id: "b1".into(),
+                        name: "get_http_full".into(),
+                        arguments: json!({"id": 1}),
+                    },
+                    ToolCallRequest {
+                        id: "b2".into(),
+                        name: "read_web_memory".into(),
+                        arguments: json!({"target": "example.test"}),
+                    },
+                ],
+            },
+            ChatTurn::Tool {
+                call_id: "b1".into(),
+                name: "get_http_full".into(),
+                content: "X".repeat(6000),
+            },
+            ChatTurn::Tool {
+                call_id: "b2".into(),
+                name: "read_web_memory".into(),
+                content: "Y".repeat(6000),
+            },
+        ];
+        assert!(compact_agent_turns(&mut single_big, 4096, "SYS", &ledger));
+        let total: usize = single_big.iter().map(ChatTurn::byte_len).sum();
+        assert!(total <= 4096, "compacted turns must fit budget: {total}");
     }
 
     #[test]

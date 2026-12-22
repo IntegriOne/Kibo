@@ -101,8 +101,16 @@ pub fn evaluate_dual_run_poc(
     control_hit: bool,
     diff_summary: impl Into<String>,
 ) -> PocVerification {
+    let attack_req = crate::agents::automation::redact_secrets_unbounded(&attack_request.into(), "");
+    let control_req = crate::agents::automation::redact_secrets_unbounded(&control_request.into(), "");
+    let diff = crate::agents::automation::redact_secrets_unbounded(&diff_summary.into(), "");
     let (status, reason) = if mode == PocMode::Off {
         (PocStatus::Off, "PoC verification disabled (mode=off).".to_owned())
+    } else if attack_req.trim().is_empty() || control_req.trim().is_empty() {
+        (
+            PocStatus::Unproven,
+            "Dual-run PoC requires both non-empty attack and control requests.".to_owned(),
+        )
     } else if attack_hit && !control_hit {
         (
             PocStatus::Proven,
@@ -123,11 +131,11 @@ pub fn evaluate_dual_run_poc(
     PocVerification {
         status,
         mode,
-        attack_request: attack_request.into(),
+        attack_request: attack_req,
         attack_response_digest: attack_response_digest.into(),
-        control_request: control_request.into(),
+        control_request: control_req,
         control_response_digest: control_response_digest.into(),
-        diff_summary: diff_summary.into(),
+        diff_summary: diff,
         reason,
     }
 }
@@ -262,7 +270,7 @@ impl KiboFindingWorkflow {
             severity,
             host: normalize_host(host),
             path: path.trim().to_owned(),
-            evidence: evidence.into(),
+            evidence: crate::agents::automation::redact_secrets_unbounded(&evidence.into(), ""),
             status: KiboFindingStatus::Proposed,
             observations: 1,
             fingerprint: fp,
@@ -285,9 +293,23 @@ impl KiboFindingWorkflow {
         self.findings.iter_mut().find(|f| f.id == id)
     }
 
-    /// Marks a finding verified (evidence replay/OOB confirmed it).
+    /// Marks a finding verified only when structural evidence is present and no
+    /// required dual-run PoC is marked `Unproven`.
     pub fn verify(&mut self, id: u64) -> bool {
-        self.set_status(id, KiboFindingStatus::Verified)
+        let Some(f) = self.get_mut(id) else {
+            return false;
+        };
+        if f.evidence.trim().is_empty() {
+            return false;
+        }
+        if f.poc
+            .as_ref()
+            .is_some_and(|p| p.mode == PocMode::Required && p.status == PocStatus::Unproven)
+        {
+            return false;
+        }
+        f.status = KiboFindingStatus::Verified;
+        true
     }
 
     /// Attaches a dual-run PoC verification record (`attack` vs `control`) and
@@ -311,10 +333,16 @@ impl KiboFindingWorkflow {
     }
 
     /// Applies a 3-agent council decision (status + floor-adjusted severity).
+    /// Refuses promotion to `Verified`/`Accepted` when evidence is empty.
     pub fn apply_council(&mut self, id: u64, status: KiboFindingStatus, severity: KiboSeverity) -> bool {
         let Some(f) = self.get_mut(id) else {
             return false;
         };
+        if matches!(status, KiboFindingStatus::Verified | KiboFindingStatus::Accepted)
+            && f.evidence.trim().is_empty()
+        {
+            return false;
+        }
         f.status = status;
         f.severity = severity;
         true
@@ -501,5 +529,46 @@ mod tests {
         assert_eq!(wf.get(0).expect("f").status, KiboFindingStatus::Verified);
         assert!(wf.unproven().is_empty());
         assert_eq!(wf.get(0).expect("f").poc_warnings.len(), 1);
+    }
+
+    #[test]
+    fn verify_and_council_reject_empty_evidence_and_redact_secrets() {
+        let mut wf = KiboFindingWorkflow::new();
+        wf.record("Empty ev", KiboSeverity::High, "qa.local", "/x", "   ", 1);
+        assert!(!wf.verify(0), "empty evidence must not promote to Verified");
+        assert!(
+            !wf.apply_council(0, KiboFindingStatus::Verified, KiboSeverity::High),
+            "council must not verify empty evidence"
+        );
+        assert!(
+            !wf.apply_council(0, KiboFindingStatus::Accepted, KiboSeverity::High),
+            "council must not accept empty evidence"
+        );
+
+        let missing_req = evaluate_dual_run_poc(
+            PocMode::Required,
+            "",
+            "h1",
+            true,
+            "GET /control",
+            "h2",
+            false,
+            "missing attack request",
+        );
+        assert_eq!(missing_req.status, PocStatus::Unproven);
+
+        wf.record(
+            "Leak test",
+            KiboSeverity::Medium,
+            "qa.local",
+            "/leak",
+            "Authorization: Bearer super_secret_token_123",
+            2,
+        );
+        let stored_ev = &wf.get(1).expect("leak finding").evidence;
+        assert!(
+            !stored_ev.contains("super_secret_token_123"),
+            "finding evidence must redact secrets: {stored_ev}"
+        );
     }
 }

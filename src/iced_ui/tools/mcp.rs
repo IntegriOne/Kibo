@@ -5,16 +5,35 @@ use iced::widget::{checkbox, column};
 use kibo::{
     core::{scope::Scope, suite_context::SuiteContext, upstream_proxy::UpstreamProxy},
     mcp::mcp_server::{
-        McpAccessPolicy, McpBridge, McpServer, TEXT_TOOLS, TOOLS, is_valid_auto_approve_target,
+        McpAccessPolicy, McpBridge, McpServer, TEXT_TOOLS, is_valid_auto_approve_target,
+        tool_catalog,
     },
     organizer::organizer_item::OrganizerItem,
 };
 use std::sync::{Arc, Mutex};
 
+const DEFAULT_PORT: u16 = 9877;
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Startup {
+    port: u16,
+    enabled: bool,
+}
+
+impl Default for Startup {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_PORT,
+            enabled: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     Port(String),
-    Step(i32),
+    AutoStart(bool),
     Toggle,
     Stopped,
     CopyToken,
@@ -28,6 +47,7 @@ pub enum Event {
 }
 
 pub struct Panel {
+    pub(crate) startup: Startup,
     port: String,
     server: Option<Arc<McpServer>>,
     bridge: Option<Arc<bridge::DesktopMcpBridge>>,
@@ -47,13 +67,14 @@ pub struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
-            port: "9877".into(),
+            startup: Startup::default(),
+            port: DEFAULT_PORT.to_string(),
             server: None,
             bridge: None,
             context: None,
             stopping: false,
             error: None,
-            last: Arc::new(Mutex::new("none".into())),
+            last: Arc::default(),
             full_access: false,
             allow_http: false,
             policy: McpAccessPolicy::desktop_default(),
@@ -74,6 +95,24 @@ impl Drop for Panel {
 }
 
 impl Panel {
+    pub(crate) fn restore(&mut self, startup: Startup) {
+        if self.server.is_some() || self.stopping || self.full_access {
+            return;
+        }
+        self.startup = startup;
+        self.port = startup.port.to_string();
+        if startup.enabled {
+            self.start_selected_port();
+        }
+    }
+
+    fn start_selected_port(&mut self) {
+        match self.port.parse::<u16>() {
+            Ok(port @ 1024..) => self.start(port),
+            _ => self.error = Some("Enter a port from 1024 to 65535.".into()),
+        }
+    }
+
     pub fn subscription(&self, visible: bool) -> Subscription<M> {
         if visible && self.server.is_some() {
             iced::time::every(std::time::Duration::from_millis(500)).map(|_| M::Ignore)
@@ -128,6 +167,7 @@ impl Panel {
     }
 
     fn start(&mut self, port: u16) {
+        self.last = Arc::default();
         let last = Arc::clone(&self.last);
         let listener = Arc::new(move |tool: &str, allowed: bool| {
             let verdict = if allowed { "allowed" } else { "denied" };
@@ -176,7 +216,13 @@ impl Panel {
             Ok(server) => {
                 self.error = None;
                 self.port = server.port().to_string();
+                if !self.full_access {
+                    self.startup.port = server.port();
+                }
                 self.server = Some(server);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                self.error = Some(format!("Port {port} is in use. Choose another port."));
             }
             Err(err) => self.error = Some(format!("Could not start: {err}")),
         }
@@ -189,11 +235,7 @@ impl Panel {
                 self.port = s;
                 self.error = None;
             }
-            Event::Step(delta) if idle => {
-                let port = self.port.parse::<i32>().unwrap_or(9877);
-                self.port = (port + delta).clamp(1024, 65535).to_string();
-                self.error = None;
-            }
+            Event::AutoStart(enabled) => self.startup.enabled = enabled,
             Event::FullAccess(on) if idle => {
                 self.full_access = on;
                 self.error = None;
@@ -233,17 +275,21 @@ impl Panel {
                     self.bridge = None;
                     self.stopping = true;
                     return Task::perform(
-                        async move { tokio::task::spawn_blocking(move || server.close()).await },
+                        async move {
+                            kibo::core::resource_pool::spawn_blocking_managed(
+                                kibo::core::resource_pool::ThreadClass::Io,
+                                "ui-mcp-close",
+                                move || server.close(),
+                            )
+                            .await
+                        },
                         |_| M::Mcp(Event::Stopped),
                     );
                 }
-                match self.port.parse::<u16>() {
-                    Ok(port @ 1024..) => self.start(port),
-                    _ => self.error = Some("Enter a port from 1024 to 65535.".into()),
-                }
+                self.start_selected_port();
             }
             Event::Stopped => self.stopping = false,
-            Event::CopyToken => {
+            Event::CopyToken if self.full_access => {
                 if let Some(server) = &self.server {
                     return iced::clipboard::write(server.token().to_owned());
                 }
@@ -263,84 +309,84 @@ impl Panel {
         } else {
             "Stopped"
         };
-        let step = |symbol, delta| {
-            control(
-                container(label(symbol).size(10)).center_x(20).center_y(13),
-                M::Ignore,
-                HEAD,
-            )
-            .on_press_maybe(idle.then_some(M::Mcp(Event::Step(delta))))
-            .padding(0)
-        };
-        let copy = |name, message| {
-            let color = if running {
-                INK
-            } else {
-                iced::Color::from_rgb8(107, 107, 107)
-            };
-            control(label(name).tone(color), M::Ignore, HEAD)
-                .on_press_maybe(running.then_some(message))
-        };
         let controls = row![
-            label("Port"),
             row![
+                label("Port"),
                 field("", &self.port, |s| M::Mcp(Event::Port(s)))
                     .on_input_maybe(idle.then_some(|s| M::Mcp(Event::Port(s))))
                     .on_submit_maybe(idle.then_some(M::Mcp(Event::Toggle)))
-                    .width(68),
-                column![step("▴", 1), step("▾", -1)]
+                    .width(72),
+                btn(if running { "Stop" } else { "Start" }, M::Ignore)
+                    .on_press_maybe((!self.stopping).then_some(M::Mcp(Event::Toggle))),
             ]
+            .spacing(8)
             .align_y(Center),
-            btn(if running { "Stop" } else { "Start" }, M::Ignore)
-                .on_press_maybe((!self.stopping).then_some(M::Mcp(Event::Toggle))),
-            copy("Copy access token", M::Mcp(Event::CopyToken)),
+            checkbox(self.startup.enabled)
+                .label("Start text tools with Kibo")
+                .on_toggle(|on| M::Mcp(Event::AutoStart(on)))
+                .size(14),
         ]
-        .spacing(6)
-        .align_y(Center);
-        let endpoint = self
-            .server
-            .as_ref()
-            .map(|s| s.endpoint())
-            .unwrap_or_default();
-        let last = self.last.lock().map(|s| s.clone()).unwrap_or_default();
-        let list = if self.full_access {
-            TOOLS
-                .iter()
-                .map(|t| {
-                    format!(
-                        "{} — {}",
-                        t.name,
-                        if t.read_only {
-                            "read-only"
-                        } else {
-                            "changes state"
-                        }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            TEXT_TOOLS
-                .map(|name| format!("{name} — read-only"))
-                .join("\n")
-        };
-        let catalog = scrollable(mono(list).wrapping(text::Wrapping::None))
-            .direction(scrollable::Direction::Both {
-                horizontal: Default::default(),
-                vertical: Default::default(),
-            })
-            .width(Fill)
-            .height(Fill);
-        let mode_row = checkbox(self.full_access)
-            .label("Expose full project MCP tools (34 tools; off = text helpers only)")
-            .on_toggle_maybe(idle.then_some(|on| M::Mcp(Event::FullAccess(on))))
-            .size(14);
+        .spacing(14)
+        .align_y(Center)
+        .wrap();
         let mut content = column![
-            label("Connect local MCP clients to Kibo over Streamable HTTP (/mcp)."),
+            row![title("Local MCP server").size(18), bold(status)]
+                .align_y(Center)
+                .spacing(12),
             controls,
-            mode_row,
         ]
-        .spacing(8);
+        .width(Fill)
+        .spacing(10);
+        if let Some(error) = &self.error {
+            content = content.push(label(error));
+        }
+        if let Some(server) = &self.server {
+            let endpoint = server.endpoint();
+            let mut address = row![
+                mono(endpoint.clone()),
+                btn("Copy endpoint", M::Copy(endpoint)),
+            ]
+            .spacing(8)
+            .align_y(Center);
+            if self.full_access {
+                address = address.push(btn("Copy access token", M::Mcp(Event::CopyToken)));
+            }
+            content = content.push(paper(address.wrap(), BG).padding(10).width(Fill));
+        }
+        if !self.full_access {
+            content = content.push(label(
+                "No token needed. Agents can only convert text they supply. No project data is shared.",
+            ));
+        }
+        if running
+            && let Ok(last) = self.last.lock()
+            && !last.is_empty()
+        {
+            content = content.push(label(format!("Last call  ·  {last}")).size(12));
+        }
+        let total = tool_catalog(false).count();
+        let local = tool_catalog(true).count();
+        content = content
+            .push(hline())
+            .push(title(format!("Tools ({total})")))
+            .push(bold(format!("Text conversions ({local})")));
+        for tool in tool_catalog(true) {
+            content = content.push(
+                row![mono(tool.name).width(150), label(tool.description)]
+                    .spacing(6)
+                    .align_y(Center)
+                    .wrap(),
+            );
+        }
+        content = content
+            .push(hline())
+            .push(bold(format!("Project tools ({})", total - local)))
+            .push(
+                checkbox(self.full_access)
+                    .label("Project access (token required)")
+                    .on_toggle_maybe(idle.then_some(|on| M::Mcp(Event::FullAccess(on))))
+                    .size(14),
+            );
         if self.full_access {
             content = content
                 .push(
@@ -381,32 +427,34 @@ impl Panel {
                     .spacing(6)
                     .align_y(Center),
                 );
+        } else {
+            content =
+                content.push(label("These tools are unavailable to local text clients.").size(12));
         }
-        content = content
-            .push(label(self.error.as_deref().unwrap_or(status)))
-            .push(
-                row![
-                    field("", &endpoint, M::Copy).on_input_maybe(None::<fn(String) -> M>),
-                    copy("Copy endpoint", M::Copy(endpoint.clone()))
-                ]
-                .spacing(6)
-                .align_y(Center),
-            )
-            .push(label(format!("Last tool call: {last}")))
-            .push(label(if self.full_access {
-                "Tools shared with the MCP client (full mode):"
+        for tool in tool_catalog(false).filter(|t| !TEXT_TOOLS.contains(&t.name)) {
+            let access = if tool.read_only {
+                "Read-only"
             } else {
-                "Tools shared with the MCP client (read-only):"
-            }))
-            .push(paper(paper(catalog, WHITE).padding(8), LINE).padding(1));
-        container(content).padding(16).width(Fill).height(Fill).into()
+                "Changes state"
+            };
+            content = content.push(
+                row![mono(tool.name).size(13).width(300), label(access).size(12)]
+                    .spacing(12)
+                    .align_y(Center)
+                    .wrap(),
+            );
+        }
+        let body = container(content.max_width(840)).center_x(Fill).padding(16);
+        scrollable(body).width(Fill).height(Fill).into()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::TestLayout;
     use iced::futures::StreamExt;
+    use kibo::mcp::mcp_server::TOOLS;
     use serde_json::{Value, json};
     use std::{
         io::{Read, Write},
@@ -426,41 +474,136 @@ mod tests {
             let _ = app.update(M::Mcp(Event::Toggle));
             assert!(app.tools.mcp.server.is_none());
             assert!(app.tools.mcp.error.is_some());
+            assert_eq!(app.settings.store.mcp.port, DEFAULT_PORT);
             assert!(!app.dirty);
         }
         let _ = app.update(M::Mcp(Event::Port("65535".into())));
-        let _ = app.update(M::Mcp(Event::Step(1)));
+        let _ = app.update(M::Mcp(Event::Port("655350".into())));
         assert_eq!(app.tools.mcp.port, "65535");
     }
 
+    #[test]
+    fn local_settings_restore_the_port_without_project_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut store = crate::settings::Store::default();
+        assert!(store.mcp.enabled);
+        let mut panel = Panel::default();
+        panel.start(0);
+        let port = panel.server.as_ref().unwrap().port();
+        store.mcp = panel.startup;
+        store.save(&path).unwrap();
+        drop(panel);
+
+        let mut restored = Panel::default();
+        restored.restore(crate::settings::Store::load(&path).unwrap().mcp);
+        assert_eq!(restored.server.as_ref().unwrap().port(), port);
+        assert!(restored.bridge.is_none() && !restored.full_access);
+        let _ = restored.update(Event::AutoStart(false));
+        store.mcp = restored.startup;
+        store.save(&path).unwrap();
+        drop(restored);
+
+        let mut stopped = Panel::default();
+        stopped.restore(crate::settings::Store::load(&path).unwrap().mcp);
+        assert_eq!(stopped.port, port.to_string());
+        assert!(stopped.server.is_none() && stopped.error.is_none());
+    }
+
+    #[test]
+    fn local_panel_discloses_the_runtime_catalog_and_access_boundary() {
+        let mut app = App::default();
+        app.go(Tab::Mcp, 0);
+        app.tools.mcp.start(0);
+        app.height = 2400. * app.zoom;
+        let view = TestLayout::window(&app, app.main_window);
+        assert!(view.has_exact("Running"));
+        assert!(view.has_exact("Copy endpoint"));
+        assert!(!view.has_exact("Copy access token"));
+        assert!(view.has_exact(&format!("Tools ({})", TOOLS.len())));
+        for tool in TOOLS {
+            assert!(view.has_exact(tool.name), "missing {}", tool.name);
+        }
+        for (width, height) in [(360., 460.), (1280., 720.)] {
+            let size = iced::Size::new(width, height);
+            let mut renderer = crate::tests::renderer(crate::FACE, iced::Pixels(16.));
+            let mut ui = iced_runtime::UserInterface::build(
+                app.tools.mcp.view(),
+                size,
+                Default::default(),
+                &mut renderer,
+            );
+            let mut layout = TestLayout::default();
+            ui.operate(&renderer, &mut layout);
+            for name in [
+                "Running",
+                "Stop",
+                "Copy endpoint",
+                "Start text tools with Kibo",
+            ] {
+                let bounds = layout.rect(name, 0);
+                assert!(
+                    bounds.x >= 0. && bounds.x + bounds.width <= width,
+                    "{name} {bounds:?}"
+                );
+                assert!(
+                    bounds.y >= 0. && bounds.y + bounds.height <= height,
+                    "{name} {bounds:?}"
+                );
+            }
+        }
+    }
+
+    fn post(port: u16, headers: &str, method: &str, params: Value) -> String {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn project_listener_still_requires_authentication() {
+        let mut panel = Panel::default();
+        let _ = panel.update(Event::FullAccess(true));
+        panel.start(0);
+        let port = panel.server.as_ref().unwrap().port();
+        for headers in ["", "Authorization: Bearer invalid\r\n"] {
+            assert!(post(port, headers, "tools/list", json!({})).starts_with("HTTP/1.1 401"));
+        }
+    }
+
     #[tokio::test]
-    async fn local_text_panel_requires_a_token_and_only_serves_the_listed_tools() {
+    async fn local_text_panel_only_serves_text_conversions_without_a_token() {
         let mut panel = Panel::default();
         panel.start(0);
         let server = panel.server.as_ref().unwrap();
         let port = server.port();
         assert_eq!(server.endpoint(), format!("http://127.0.0.1:{port}/mcp"));
-        let request = |token: &str, method: &str, params: Value| {
-            let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            socket
-                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-                .unwrap();
-            let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
-            let raw = format!(
-                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(raw.as_bytes()).unwrap();
-            let mut response = String::new();
-            socket.read_to_string(&mut response).unwrap();
-            response
-        };
-        assert!(request("bad", "tools/list", json!({})).starts_with("HTTP/1.1 401"));
+        assert!(
+            post(
+                port,
+                "Origin: https://example.org\r\n",
+                "tools/list",
+                json!({})
+            )
+            .starts_with("HTTP/1.1 403")
+        );
         let rpc = |method, params| {
-            let reply = request(server.token(), method, params);
+            let reply = post(port, "", method, params);
+            assert!(reply.starts_with("HTTP/1.1 200"));
             let body = reply.split_once("\r\n\r\n").unwrap().1;
             serde_json::from_str::<Value>(body).unwrap()["result"].take()
         };
+        assert!(rpc("initialize", json!({}))["capabilities"]["tools"].is_object());
         let list = rpc("tools/list", json!({}));
         let names = list["tools"]
             .as_array()
@@ -499,7 +642,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_mode_exposes_all_34_tools_and_enforces_live_toggles() {
+    async fn project_mode_uses_the_runtime_catalog_and_enforces_live_toggles() {
         let mut panel = Panel::default();
         let _ = panel.update(Event::FullAccess(true));
         let _ = panel.update(Event::AutoApproveTargets(
@@ -533,12 +676,18 @@ mod tests {
         assert_eq!(list["tools"].as_array().unwrap().len(), TOOLS.len());
         // Least privilege default: HTTP history denied until toggled on.
         assert_eq!(
-            call("tools/call", json!({"name":"get_http_traffics","arguments":{}}))["isError"],
+            call(
+                "tools/call",
+                json!({"name":"get_http_traffics","arguments":{}})
+            )["isError"],
             true
         );
         let _ = panel.update(Event::AllowHttpHistory(true));
         assert!(
-            call("tools/call", json!({"name":"get_http_traffics","arguments":{}}))["isError"]
+            call(
+                "tools/call",
+                json!({"name":"get_http_traffics","arguments":{}})
+            )["isError"]
                 .is_null()
         );
         let _ = panel.update(Event::Toggle);

@@ -1,0 +1,63 @@
+{
+  "format": 1,
+  "api": "kibo:lab/views@1",
+  "id": "local.reading-room",
+  "name": "Reading Room",
+  "version": "1.0.0",
+  "permissions": [],
+  "tab": {
+    "id": "main",
+    "title": "Reading Room",
+    "views": [
+      {
+        "id": "overview",
+        "title": "Library",
+        "root": {
+          "type": "column",
+          "children": [
+            { "type": "text", "style": "heading", "value": "Reading list" },
+            { "type": "text", "style": "caption", "value": "Filter by any field or click a column heading to sort the list." },
+            {
+              "type": "table",
+              "id": "books",
+              "columns": ["Title", "Author", "Shelf", "Status"],
+              "rows": [
+                ["The Secret Garden", "Frances Hodgson Burnett", "Fiction", "Reading"],
+                ["A Room of One’s Own", "Virginia Woolf", "Essays", "Next"],
+                ["The Time Machine", "H. G. Wells", "Sci-fi", "Finished"],
+                ["Persuasion", "Jane Austen", "Fiction", "Reading"],
+                ["The Art of Travel", "Francis Galton", "Travel", "Next"],
+                ["Walden", "Henry David Thoreau", "Essays", "Finished"],
+                ["The Moonstone", "Wilkie Collins", "Mystery", "Reading"],
+                ["Villette", "Charlotte Brontë", "Fiction", "Next"]
+              ]
+            },
+            { "type": "button", "id": "open-notes", "label": "Open notebook", "action": { "type": "open", "view": "notes" } }
+          ]
+        }
+      },
+      {
+        "id": "notes",
+        "title": "Notebook",
+        "root": {
+          "type": "column",
+          "children": [
+            { "type": "markdown", "value": "# A note for the next reader\n\n**Capture one detail** before you close a book. A short note is enough.\n\n- What surprised you?\n- Which line would you revisit?\n- What should you read next?" },
+            { "type": "divider" },
+            { "type": "input", "id": "note", "label": "Reading note", "value": "Look for descriptions of the garden." },
+            { "type": "panel", "title": "Markdown preview", "children": [
+              { "type": "preview", "target": "note" }
+            ] },
+            {
+              "type": "row",
+              "children": [
+                { "type": "button", "id": "clear", "label": "Clear note", "action": { "type": "clear", "target": "note" } },
+                { "type": "button", "id": "back", "label": "Back to library", "action": { "type": "open", "view": "overview" } }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

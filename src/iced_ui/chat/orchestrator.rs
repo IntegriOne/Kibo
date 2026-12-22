@@ -51,7 +51,7 @@ impl UsageTotals {
 /// Only the latest goal's numeric totals are needed after a chat is restored.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct GoalMeter {
-    goal_index: usize,
+    pub(super) goal_index: usize,
     baseline: UsageTotals,
     finished: Option<UsageTotals>,
 }
@@ -372,8 +372,11 @@ impl Session {
         let goal = self.record.plan.goals.last();
         // A later reply in the same session does not reactivate a finished goal.
         if !goal.is_some_and(|g| g.ended()) {
-            if self.pending_tools.is_some() {
-                return ExecutionStatus::AwaitingApproval;
+            if let Some(batch) = &self.pending_tools {
+                if batch.in_flight.is_empty() {
+                    return ExecutionStatus::AwaitingApproval;
+                }
+                return ExecutionStatus::Running;
             }
             if matches!(self.writing, Some(writing::Step::Review(_)))
                 || (self.stop_gate_nudges > 0 && self.pending.is_some())
@@ -419,17 +422,7 @@ impl Session {
             return None;
         }
         let status = self.execution_status();
-        let done = goal.done();
-        let total = goal.tasks.len();
-        let percent = if total == 0 {
-            if matches!(status, ExecutionStatus::Completed) {
-                100
-            } else {
-                0
-            }
-        } else {
-            ((done.saturating_mul(100)) / total).min(100) as u8
-        };
+        let (done, total, percent) = self.workflow_store.progress_fraction(goal, status);
 
         let active_step = self.writing;
         let first_pending = goal.tasks.iter().position(|(_, d)| !*d);
@@ -442,7 +435,9 @@ impl Session {
                     TaskRunState::Completed
                 } else if matches!(active_step, Some(writing::Step::Review(ri)) if ri == i) {
                     TaskRunState::Verifying
-                } else if matches!(active_step, Some(writing::Step::Section(si)) if si == i) {
+                } else if matches!(active_step, Some(writing::Step::Section(si)) if si == i)
+                    || (status == ExecutionStatus::Running && first_pending == Some(i))
+                {
                     TaskRunState::Running
                 } else if status == ExecutionStatus::Paused && first_pending == Some(i) {
                     TaskRunState::Paused
@@ -647,6 +642,15 @@ impl Session {
             .align_y(Center),
         ]
         .spacing(if compact { 4 } else { 6 });
+
+        if self.workflow_store.tools_succeeded > 0
+            || self.workflow_store.tools_failed > 0
+            || self.workflow_store.matrix_total > 0
+            || self.workflow_store.web_exchanges > 0
+            || self.workflow_store.active_tool.is_some()
+        {
+            col = col.push(label(self.workflow_store.summary_line()).size(11).tone(MUTED));
+        }
 
         if let Some(run) = self
             .orchestration

@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -62,9 +62,10 @@ impl Writer {
         let (queue, inbox) = mpsc::sync_channel::<(Change, usize)>(4096);
         let (finished, results) = mpsc::channel();
         let target = Arc::clone(&disk);
-        let worker = thread::Builder::new()
-            .name("traffic-offload".into())
-            .spawn(move || {
+        let worker = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Service,
+            "traffic-offload",
+            move || {
                 let interval = Duration::from_secs(2);
                 let mut last = Instant::now();
                 loop {
@@ -406,6 +407,7 @@ mod tests {
     use super::*;
     use crate::core::{http_message::HttpMessage, http_service::HttpService};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
     use tempfile::tempdir;
 
     #[derive(Default)]

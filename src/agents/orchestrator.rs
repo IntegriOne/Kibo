@@ -1279,13 +1279,13 @@ pub enum OrchestratorPhase {
     /// Unconstrained access to all registered tools (default manual chat).
     #[default]
     Full,
-    /// Passive Recon (12 tools): zero outbound network requests, no Repeater/Intruder.
+    /// Passive Recon (13 tools): zero outbound network requests, no Repeater/Intruder.
     ReconPassive,
-    /// Recon + unauthenticated JS/CDN fetch (13 tools): adds `fetch_web_assets`, no Repeater/Intruder.
+    /// Recon + unauthenticated JS/CDN fetch (14 tools): adds `fetch_web_assets`, no Repeater/Intruder.
     ReconWithFetch,
-    /// Matrix-driven Testing phase (all 29 tools, with `record_test` settlement guard).
+    /// Matrix-driven Testing phase (all 30 tools, with `record_test` settlement guard).
     Testing,
-    /// Optional Discovery Expansion phase (22 tools: Memory + Proxy + Intruder + `fetch_web_assets` + Skills).
+    /// Optional Discovery Expansion phase (23 tools: Memory + Proxy + Intruder + `fetch_web_assets` + Skills + Subagent).
     DiscoveryExpansion,
 }
 
@@ -1333,14 +1333,14 @@ impl OrchestratorPhase {
             Self::Full => None,
             Self::ReconPassive => Some(
                 "## Active Orchestrator Phase: Recon (Passive)\n\
-                 - Only 12 passive Memory + Proxy + Web Memory + Skill tools are enabled (zero outbound requests; Repeater/Intruder disabled).\n\
+                 - Only 13 passive Memory + Proxy + Web Memory + Skill + Read-Only Subagent (`delegate_pentest_task`) tools are enabled (zero outbound requests; Repeater/Intruder disabled).\n\
                  - Follow Stage 1-6: find_memory/read_memory -> Proxy inventory -> save_web_memory(sync_history -> extract_js -> sync_index) -> read_web_memory static JS analysis -> save_memory(URL:line:col refs only, never full JS/HTML) -> coverage verification.\n\
                  - Only call `propose_skill` when you verify a genuinely reusable, non-trivial procedure not already saved (no target secrets or raw HTTP/JS bodies).\n\
                  - Do not repeat identical read-only calls without new state. Stop and ask the user only when all autonomous work is exhausted or click-crawling is required.",
             ),
             Self::ReconWithFetch => Some(
                 "## Active Orchestrator Phase: Recon (+ Fetch JS)\n\
-                 - 13 tools enabled: passive Recon tools + unauthenticated `fetch_web_assets` (no Cookie/Authorization; Repeater/Intruder disabled).\n\
+                 - 14 tools enabled: passive Recon tools + unauthenticated `fetch_web_assets` (no Cookie/Authorization; Repeater/Intruder disabled).\n\
                  - Run `fetch_web_assets` only while `remaining_pending` decreases (capped by `max_fetch_passes`), or pass explicit `urls: [...]` discovered from chunk maps/bootloaders (capped by `max_bootloader_passes`).\n\
                  - Follow with `save_web_memory(sync_index)`, static JS analysis, `save_memory` with `URL:line:col` pointers, and `coverage` check. Stage reusable discovery recipes via `propose_skill` only when warranted.",
             ),
@@ -1352,7 +1352,7 @@ impl OrchestratorPhase {
             ),
             Self::DiscoveryExpansion => Some(
                 "## Active Orchestrator Phase: Expansion (Discovery)\n\
-                 - 22 tools enabled: Memory + Proxy + Skills + `fetch_web_assets` + Intruder (Repeater disabled).\n\
+                 - 23 tools enabled: Memory + Proxy + Skills + Read-Only Subagent + `fetch_web_assets` + Intruder (Repeater disabled).\n\
                  - Use contextual wordlists from Proxy/JS with `baseline_request: true` to filter SPA/soft-404 responses, respect `max_expansion_rounds`, and seed confirmed paths into `save_memory` as `not_tested`.",
             ),
         }
@@ -1378,6 +1378,7 @@ impl OrchestratorPhase {
                     | "save_memory"
                     | "read_skill"
                     | "propose_skill"
+                    | "delegate_pentest_task"
             ),
             Self::ReconWithFetch => {
                 Self::ReconPassive.allows_tool(name) || name == "fetch_web_assets"
@@ -2219,6 +2220,12 @@ impl PhaseLoopGuard {
             .retain(|key| !prefixes.iter().any(|p| key.starts_with(p)));
     }
 
+    /// Invalidates cached `read_web_memory` / `find_web_memory` entries after a
+    /// background auto-sync adds new Proxy exchanges, JS assets, or index rows.
+    pub fn invalidate_web_memory_reads(&mut self) {
+        self.invalidate_seen_prefix(&["find_web_memory::", "read_web_memory::"]);
+    }
+
     /// Pre-dispatch check enforcing phase allowlist, per-stage round caps,
     /// round/error/no-progress caps, fetch/bootloader/expansion/pagination caps,
     /// duplicate-call guard, and cell `record_test` settlement reminder.
@@ -2809,10 +2816,15 @@ mod tests {
         let with_fetch = filter_tools_for_phase(OrchestratorPhase::ReconWithFetch, all);
         let testing = filter_tools_for_phase(OrchestratorPhase::Testing, all);
         let expansion = filter_tools_for_phase(OrchestratorPhase::DiscoveryExpansion, all);
-        assert_eq!(passive.len(), 12);
-        assert_eq!(with_fetch.len(), 13);
+        assert_eq!(passive.len(), 13);
+        assert_eq!(with_fetch.len(), 14);
         assert_eq!(testing.len(), all.len());
-        assert_eq!(expansion.len(), 22);
+        assert_eq!(expansion.len(), 23);
+        for phase in OrchestratorPhase::ALL {
+            let phase_specs = filter_tools_for_phase(phase, all);
+            super::super::tools::validate_tool_registry(&phase_specs)
+                .unwrap_or_else(|errs| panic!("invalid registry for {phase:?}: {errs:?}"));
+        }
         assert!(OrchestratorPhase::ReconPassive.allows_tool("read_skill"));
         assert!(OrchestratorPhase::ReconPassive.allows_tool("propose_skill"));
         assert!(!OrchestratorPhase::ReconPassive.allows_tool("fetch_web_assets"));

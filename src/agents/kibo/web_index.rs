@@ -20,6 +20,7 @@ use super::target_graph::TraceDirection;
 use super::target_memory::{now_unix_secs, sanitize_target_key};
 use super::web_memory::WebManifest;
 use crate::core::private_files;
+use crate::core::resource_pool;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1077,6 +1078,78 @@ pub fn sync_manifest_to_index(
         }
     }
 
+    let to_parse: Vec<(&str, &str, &str)> = current_js_assets
+        .iter()
+        .copied()
+        .filter(|(asset_ref, sha, _)| {
+            rebuild || prev_js.get(*asset_ref).map(String::as_str) != Some(*sha)
+        })
+        .collect();
+
+    struct ParsedJsAsset<'a> {
+        asset_ref: &'a str,
+        sha: &'a str,
+        asset_url: &'a str,
+        parsed: super::js_call_graph::JsCallGraph,
+    }
+
+    let parsed_js: Vec<ParsedJsAsset<'_>> = if to_parse.len() < 2 {
+        to_parse
+            .into_iter()
+            .filter_map(|(asset_ref, sha, asset_url)| {
+                let raw = super::web_memory::read_blob(root, sha).ok()?;
+                let text = String::from_utf8_lossy(&raw);
+                let parsed = extract_js_call_graph(&text);
+                Some(ParsedJsAsset {
+                    asset_ref,
+                    sha,
+                    asset_url,
+                    parsed,
+                })
+            })
+            .collect()
+    } else {
+        let workers = resource_pool::clamp_worker_threads(to_parse.len()).min(8);
+        let total = to_parse.len();
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<ParsedJsAsset<'_>>>> =
+            (0..total).map(|_| std::sync::Mutex::new(None)).collect();
+        let items_ref = &to_parse;
+        let run_worker = || loop {
+            let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= total {
+                break;
+            }
+            let (asset_ref, sha, asset_url) = items_ref[i];
+            let Ok(raw) = super::web_memory::read_blob(root, sha) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&raw);
+            let parsed = extract_js_call_graph(&text);
+            *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(ParsedJsAsset {
+                asset_ref,
+                sha,
+                asset_url,
+                parsed,
+            });
+        };
+        std::thread::scope(|s| {
+            for wid in 0..workers.saturating_sub(1) {
+                let _ = resource_pool::spawn_managed_scoped(
+                    s,
+                    resource_pool::ThreadClass::Cpu,
+                    format!("kibo-web-index-{wid}"),
+                    run_worker,
+                );
+            }
+            run_worker();
+        });
+        slots
+            .into_iter()
+            .filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .collect()
+    };
+
     let mut js_changed = rebuild;
     {
         let mut sym_stmt = tx
@@ -1104,15 +1177,13 @@ pub fn sync_manifest_to_index(
             )
             .map_err(|e| format!("prepare insert js_parsed_assets: {e}"))?;
 
-        for (asset_ref, sha, asset_url) in &current_js_assets {
-            if !rebuild && prev_js.get(*asset_ref).map(String::as_str) == Some(*sha) {
-                continue;
-            }
-            let Ok(raw) = super::web_memory::read_blob(root, sha) else {
-                continue;
-            };
+        for item in &parsed_js {
+            let asset_ref = item.asset_ref;
+            let sha = item.sha;
+            let asset_url = item.asset_url;
+            let parsed = &item.parsed;
             js_changed = true;
-            if !rebuild && prev_js.contains_key(*asset_ref) {
+            if !rebuild && prev_js.contains_key(asset_ref) {
                 tx.execute(
                     "DELETE FROM js_calls WHERE target_key = ?1 AND caller_asset_ref = ?2",
                     params![target, asset_ref],
@@ -1124,8 +1195,6 @@ pub fn sync_manifest_to_index(
                 )
                 .map_err(|e| format!("clear changed js_symbols: {e}"))?;
             }
-            let text = String::from_utf8_lossy(&raw);
-            let parsed = extract_js_call_graph(&text);
             let safe_url = redact_url_query(asset_url);
             for s in &parsed.symbols {
                 sym_stmt
@@ -1145,7 +1214,7 @@ pub fn sync_manifest_to_index(
             }
             for c in &parsed.calls {
                 let (callee_asset, callee_sym) = if c.resolved_symbol_id.is_some() {
-                    (Some(*asset_ref), c.resolved_symbol_id.as_deref())
+                    (Some(asset_ref), c.resolved_symbol_id.as_deref())
                 } else {
                     (None, None)
                 };

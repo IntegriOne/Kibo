@@ -711,7 +711,10 @@ impl App {
                 let Some(path) = pick.await else {
                     return Ok(None);
                 };
-                tokio::task::spawn_blocking(move || {
+                kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "ui-project-settings-read",
+                    move || {
                     Dialog::read(owner, &path, &current)
                         .map(|dialog| Some(Arc::new(dialog)))
                         .map_err(|err| err.to_string())
@@ -745,7 +748,10 @@ impl App {
             Snapshot::with_interception(&self.project, Some(self.settings.current_interception()));
         Task::future(async move {
             let path = pick.await?;
-            let result = tokio::task::spawn_blocking(move || {
+            let result = kibo::core::resource_pool::spawn_blocking_managed(
+                kibo::core::resource_pool::ThreadClass::Io,
+                "ui-project-settings-save",
+                move || {
                 if properties {
                     let proxy = Project {
                         proxy_interception: snapshot.proxy_interception,

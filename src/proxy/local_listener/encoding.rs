@@ -54,8 +54,12 @@ pub(super) async fn unpack(headers: &mut HeaderMap, body: Bytes, max: usize) -> 
     }
     // Each listener has one I/O thread. Do not run decompression on it.
     let compressed = body.clone();
-    let decoded =
-        tokio::task::spawn_blocking(move || decode_body(&layers.join(","), &compressed, max)).await;
+    let decoded = crate::core::resource_pool::spawn_blocking_managed(
+        crate::core::resource_pool::ThreadClass::Cpu,
+        "proxy-decode-body",
+        move || decode_body(&layers.join(","), &compressed, max),
+    )
+    .await;
     if let Ok(Ok(Some(plain))) = decoded {
         headers.remove(header::CONTENT_ENCODING);
         headers.remove(header::CONTENT_LENGTH);

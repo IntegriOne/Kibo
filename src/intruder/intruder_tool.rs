@@ -544,9 +544,10 @@ impl AttackRun {
         let sink = Arc::new(SharedSink::default());
         let thread_engine = Arc::clone(&engine);
         let thread_sink = Arc::clone(&sink);
-        if std::thread::Builder::new()
-            .name("intruder-attack".to_owned())
-            .spawn(move || {
+        if crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Io,
+            "intruder-attack",
+            move || {
                 thread_engine.run(transport.as_ref(), thread_sink.as_ref());
             })
             .is_err()

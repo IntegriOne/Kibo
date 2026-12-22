@@ -1005,42 +1005,32 @@ impl Session {
     pub fn library_view(&self) -> View<'_> {
         use Action::*;
         let l = &self.record.library;
-        let preferences = column![
-            checkbox(!l.disabled)
-                .label("Enable memory & skills")
-                .on_toggle(|v| send(Toggle(v))),
-            checkbox(l.review)
-                .label("Auto-suggest skills locally")
-                .on_toggle(|v| send(Review(v))),
-            label("Checks every 10 exchanges. Suggestions need your approval.")
-                .size(12)
-                .tone(super::view::MUTED),
-            label(format!(
-                "{} pending  ·  {} reviews  ·  local only",
-                l.pending.len(),
-                l.reviews
-            ))
-            .size(12)
-            .tone(super::view::MUTED),
-        ]
-        .spacing(8);
         let mut view = column![
             btn("Back to chat", msg(A::Page(Page::Chat))),
             title("Memory and skills").size(20),
             super::notes::scope_tabs(None),
-            label("Notes and approved skills are saved on this device.")
-                .size(12)
-                .tone(super::view::MUTED),
-            super::view::panel(preferences),
-            bold("Notes").size(15),
-            label("/memory <note>  ·  Keep passwords, keys, and tokens out of notes.")
-                .size(12)
-                .tone(super::view::MUTED),
+            row![
+                checkbox(!l.disabled)
+                    .label("Enable memory & skills")
+                    .on_toggle(|v| send(Toggle(v))),
+                checkbox(l.review)
+                    .label("Auto-suggest skills locally")
+                    .on_toggle(|v| send(Review(v))),
+            ]
+            .spacing(16)
+            .wrap(),
         ]
-        .spacing(9);
-        if l.notes.is_empty() {
-            view = view.push(label("No notes yet.").size(12).tone(super::view::MUTED));
-        } else {
+        .spacing(10);
+        if l.notes.is_empty() && l.pending.is_empty() && l.skills.is_empty() {
+            view = view.push(
+                label("Empty. Use /memory <note> or /skills add <name> <text>.")
+                    .size(12)
+                    .tone(super::view::MUTED),
+            );
+            return scrollable(view.width(Fill)).height(Fill).into();
+        }
+        if !l.notes.is_empty() {
+            view = view.push(bold("Notes").size(15));
             for (i, note) in l.notes.iter().enumerate() {
                 view = view.push(super::view::panel(
                     column![
@@ -1055,21 +1045,8 @@ impl Session {
                 ));
             }
         }
-        view = view
-            .push(hline())
-            .push(bold("Pending review").size(15))
-            .push(
-                label("/skills add <name> <text>  ·  /refine")
-                    .size(12)
-                    .tone(super::view::MUTED),
-            );
-        if l.pending.is_empty() {
-            view = view.push(
-                label("No pending suggestions.")
-                    .size(12)
-                    .tone(super::view::MUTED),
-            );
-        } else {
+        if !l.pending.is_empty() {
+            view = view.push(hline()).push(bold("Pending review").size(15));
             for (
                 i,
                 Candidate {
@@ -1126,18 +1103,8 @@ impl Session {
                 view = view.push(super::view::panel(card));
             }
         }
-        view = view.push(hline()).push(bold("Skills").size(15)).push(
-            label("Type /<name> in chat to insert a skill.")
-                .size(12)
-                .tone(super::view::MUTED),
-        );
-        if l.skills.is_empty() {
-            view = view.push(
-                label("No approved skills yet.")
-                    .size(12)
-                    .tone(super::view::MUTED),
-            );
-        } else {
+        if !l.skills.is_empty() {
+            view = view.push(hline()).push(bold("Skills").size(15));
             for (i, s) in l.skills.iter().enumerate() {
                 let mut meta = vec![if s.global { "Global" } else { "Project" }.to_owned()];
                 if s.archived {

@@ -201,6 +201,66 @@ fn unsent_goal_draft_can_be_replaced_and_blocked_goal_mentions_cancel() {
     send_cmd(&mut app, "/goal cancel");
     assert!(matches!(app.chat.page, Page::Chat));
     assert!(app.chat.sessions[0].record.plan.goals.last().unwrap().ended());
+    assert!(!app.chat.sessions[0].workflow_active);
+}
+
+#[test]
+fn goal_cancel_persists_workflow_end_and_does_not_resurrect_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home::Home::new(dir.path().to_path_buf(), None);
+    let mut paused = plan::Goal::new_running(
+        "Recon & Scope Mapping Workflow (pentest-recon-scope)".into(),
+        vec![("Step 1".into(), true)],
+        vec![plan::Brief::manual("Step 1")],
+        vec![],
+        "",
+    );
+    paused.transition(plan::Phase::Paused, "");
+    pentest::PersistedWorkflow {
+        goals: vec![paused],
+        ledger: Default::default(),
+        strict_verify: true,
+        autonomy: AutonomyPolicy::Manual,
+        workflow_store: Default::default(),
+    }
+    .save_with_key(&home, "")
+    .unwrap();
+
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    finish(
+        &mut app,
+        msg(A::Journal(super::journal::Event::TestHome(home.clone()))),
+    );
+    assert!(app.chat.sessions[0].workflow_active);
+
+    // Cancel via /goal cancel: persists cancelled state to disk and clears workflow_active.
+    app.chat.sessions[0].editor = text_editor::Content::with_text("/goal cancel");
+    finish(&mut app, msg(A::Send));
+    assert!(!app.chat.sessions[0].workflow_active);
+    assert!(app.chat.sessions[0].record.plan.goals.last().unwrap().ended());
+    let on_disk = pentest::PersistedWorkflow::load(&home).unwrap().unwrap();
+    assert!(on_disk.goals.last().unwrap().ended());
+
+    // Starting a new /goal right after works immediately.
+    app.chat.sessions[0].editor = text_editor::Content::with_text("/goal Fresh objective");
+    finish(&mut app, msg(A::Send));
+    assert_eq!(
+        app.chat.sessions[0].record.plan.active().unwrap().title,
+        "Fresh objective"
+    );
+
+    // Reopening a fresh app does NOT restore the cancelled workflow goal.
+    let mut reopened = App::default();
+    reopened.chat.notice_remaining = 0;
+    reopened.go(Tab::Chat, 0);
+    finish(
+        &mut reopened,
+        msg(A::Journal(super::journal::Event::TestHome(home))),
+    );
+    assert!(reopened.chat.sessions[0].record.plan.goals.is_empty());
+    assert!(!reopened.chat.sessions[0].workflow_active);
 }
 
 #[test]
@@ -209,18 +269,26 @@ fn memory_and_skills_view_is_simplified_without_legacy_controls() {
     app.chat.notice_remaining = 0;
     app.go(Tab::Chat, 0);
     app.height = 1200. * app.zoom;
+    act(&mut app, A::Page(Page::Library));
+    let empty = TestLayout::window(&app, app.main_window);
+    assert!(empty.has_text("Memory and skills"));
+    assert!(empty.has_text("Empty. Use /memory <note> or /skills add <name> <text>."));
+    assert!(!empty.has_exact("Notes"));
+    assert!(!empty.has_exact("Pending review"));
+    assert!(!empty.has_exact("Skills"));
+
     let i = app.chat.index;
     app.chat.sessions[i]
         .record
         .library
         .command("skills", "add concise-note Keep findings brief.", &[])
         .expect("stage skill");
-    act(&mut app, A::Page(Page::Library));
     let pending = TestLayout::window(&app, app.main_window);
     assert!(pending.has_text("Memory and skills"));
     assert!(pending.has_text("Enable memory & skills"));
     assert!(pending.has_text("Auto-suggest skills locally"));
-    assert!(pending.has_text("Skills"));
+    assert!(pending.has_text("Pending review"));
+    assert!(!pending.has_exact("Skills"));
     assert!(pending.has_text("Approve globally"));
     assert!(pending.has_text("Reject"));
     assert!(!pending.has_text("Import SKILL.md"));
@@ -233,6 +301,8 @@ fn memory_and_skills_view_is_simplified_without_legacy_controls() {
         msg(A::Library(super::library::Action::Approve(0))),
     );
     let approved = TestLayout::window(&app, app.main_window);
+    assert!(approved.has_exact("Skills"));
+    assert!(!approved.has_exact("Pending review"));
     assert!(approved.has_text("/concise-note"));
     assert!(approved.has_text("Keep findings brief."));
     assert!(!approved.has_exact("Details"));
@@ -1224,6 +1294,7 @@ fn workflow_save_as_isolates_projects_and_loads_into_empty_tool_session() {
         ledger: Default::default(),
         strict_verify: true,
         autonomy: AutonomyPolicy::Manual,
+        workflow_store: Default::default(),
     }
     .save_with_key(&home_b, "")
     .unwrap();
@@ -1981,27 +2052,53 @@ fn web_memory_tools_capture_search_read_and_isolate_projects() {
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nok",
     ));
 
-    // 1. Capture via sync_history.
-    let (cap, _) = call_sync_tool(
-        &mut app,
-        "save_web_memory",
-        json!({"target": "https://shop.webtest.local", "action": "sync_history"}),
-    );
-    assert_eq!(cap["captured_exchanges"], 1);
-    assert_eq!(cap["skipped_other_host"], 1);
-    assert_eq!(cap["assets_created"], 1);
-    assert_eq!(cap["refs_pending"], 2);
-    assert_eq!(cap["history_watermark"], 2);
+    // 1. Capture via sync_history (offloaded to crate::workers CPU pool).
+    let cap_call = ToolCallRequest {
+        id: "sync-hist-1".into(),
+        name: "save_web_memory".into(),
+        arguments: json!({"target": "https://shop.webtest.local", "action": "sync_history"}),
+    };
+    let agent_bridge::ToolDispatch::Pending { task, ui_task } =
+        app.dispatch_agent_tool(0, &cap_call)
+    else {
+        panic!("expected background ToolDispatch::Pending for save_web_memory sync_history");
+    };
+    if let Some(ui) = ui_task {
+        drain_task(&mut app, ui);
+    }
+    drain_task(&mut app, task);
     assert!(web_dir.join("targets").join("shop.webtest.local.web.json.lz4").is_file());
+    let (stats_after_cap, _) = call_sync_tool(
+        &mut app,
+        "read_web_memory",
+        json!({"target": "shop.webtest.local", "action": "stats"}),
+    );
+    assert_eq!(stats_after_cap["exchanges"], 1);
+    assert_eq!(stats_after_cap["history_watermark"], 2);
+    assert_eq!(stats_after_cap["assets"]["inline"], 1);
+    assert_eq!(stats_after_cap["refs"]["pending"], 2);
 
     // 2. Idempotent second sync skips already captured entries.
-    let (cap2, _) = call_sync_tool(
+    let cap2_call = ToolCallRequest {
+        id: "sync-hist-2".into(),
+        name: "save_web_memory".into(),
+        arguments: json!({"target": "shop.webtest.local", "action": "sync_history"}),
+    };
+    let agent_bridge::ToolDispatch::Pending { task: task2, ui_task: ui2 } =
+        app.dispatch_agent_tool(0, &cap2_call)
+    else {
+        panic!("expected background ToolDispatch::Pending for idempotent sync_history");
+    };
+    if let Some(ui) = ui2 {
+        drain_task(&mut app, ui);
+    }
+    drain_task(&mut app, task2);
+    let (stats_after_cap2, _) = call_sync_tool(
         &mut app,
-        "save_web_memory",
-        json!({"target": "shop.webtest.local", "action": "sync_history"}),
+        "read_web_memory",
+        json!({"target": "shop.webtest.local", "action": "stats"}),
     );
-    assert_eq!(cap2["captured_exchanges"], 0);
-    assert_eq!(cap2["scanned"], 0);
+    assert_eq!(stats_after_cap2["exchanges"], 1);
 
     // 3. read_web_memory stats/index/exchange/asset/search/extract.
     let (stats, _) = call_sync_tool(
@@ -4131,4 +4228,611 @@ fn examples_tab_renders_english_commands_substitutes_target_and_inserts_into_com
     app.chat.sessions[app.chat.index].pending = Some((token, handle.abort_on_drop()));
     act(&mut app, A::UseExampleCommand("/compact".into()));
     assert_eq!(app.chat.sessions[app.chat.index].editor.text(), cmd);
+}
+
+#[test]
+fn web_memory_auto_sync_watches_proxy_only_extracts_js_indexes_and_resets_on_replace() {
+    use kibo::agents::kibo::{web_index, web_memory};
+    use kibo::agents::orchestrator::OrchestratorPhase;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_path = dir.path().join("shop.osrust");
+    let mut app = App::default();
+    let home = super::home::Home::new(dir.path().to_path_buf(), Some(&project_path));
+    home.prepare().unwrap();
+    app.project_file = Some(project_path.clone());
+    app.chat.storage.home = Some(home);
+    let web_dir = super::home::web_memory_dir(Some(&project_path));
+
+    let make_entry = |url: &str, body: &str| {
+        let har = serde_json::json!({
+            "log": {
+                "entries": [{
+                    "request": { "method": "GET", "url": url },
+                    "response": {
+                        "status": 200,
+                        "headers": [{ "name": "Content-Type", "value": "text/html" }],
+                        "content": { "text": body }
+                    }
+                }]
+            }
+        });
+        kibo::Project::from_har(har.to_string().as_bytes())
+            .unwrap()
+            .entries
+            .into_iter()
+            .next()
+            .unwrap()
+    };
+
+    // 1. In ReconPassive, auto_sync enables watch with allow_fetch=false (zero outbound requests).
+    app.chat.sessions[0]
+        .phase_guard
+        .set_phase(OrchestratorPhase::ReconPassive);
+    let call_passive = ToolCallRequest {
+        id: "wm-watch-passive".into(),
+        name: "save_web_memory".into(),
+        arguments: serde_json::json!({
+            "target": "shop.example",
+            "action": "sync_history",
+            "auto_sync": true,
+            "auto_fetch_js": true
+        }),
+    };
+    let agent_bridge::ToolDispatch::Pending { task, .. } =
+        app.dispatch_agent_tool(0, &call_passive)
+    else {
+        panic!("expected pending save_web_memory task");
+    };
+    drop(task);
+    assert!(
+        !app.chat
+            .web_watch
+            .targets
+            .get("shop.example")
+            .unwrap()
+            .allow_fetch
+    );
+
+    // 2. Outside ReconPassive, allow_fetch=true and initial call succeeds in one shot.
+    app.chat.sessions[0]
+        .phase_guard
+        .set_phase(OrchestratorPhase::ReconWithFetch);
+    app.project.entries.push(make_entry(
+        "https://shop.example/",
+        "<html><script>function initApp(){return '/api/v1/cart';}</script></html>",
+    ));
+    let call_watch = ToolCallRequest {
+        id: "wm-watch-1".into(),
+        name: "save_web_memory".into(),
+        arguments: serde_json::json!({
+            "target": "shop.example",
+            "action": "sync_history",
+            "auto_sync": true,
+            "auto_fetch_js": true,
+            "include_cdn": true
+        }),
+    };
+    let agent_bridge::ToolDispatch::Pending { task, .. } = app.dispatch_agent_tool(0, &call_watch)
+    else {
+        panic!("expected pending save_web_memory task");
+    };
+    let rt = kibo::core::resource_pool::shared_io_runtime().unwrap();
+    let _ = rt.block_on(async {
+        use iced::futures::StreamExt;
+        let mut s = iced_runtime::task::into_stream(task).unwrap();
+        let _ = s.next().await;
+    });
+    assert!(
+        app.chat
+            .web_watch
+            .targets
+            .get("shop.example")
+            .unwrap()
+            .allow_fetch
+    );
+    let m0 = web_memory::load_manifest(&web_dir, "shop.example").unwrap();
+    assert_eq!(m0.exchanges.len(), 1);
+    assert_eq!(m0.assets.len(), 1);
+
+    // 3. Unrelated host is ignored by schedule_web_memory_autosync.
+    app.project
+        .entries
+        .push(make_entry("https://other.example/", "<html>noop</html>"));
+    let _ = app.schedule_web_memory_autosync(1..2, &[]);
+    assert!(!app.chat.web_watch.in_flight);
+    assert!(app.chat.web_watch.pending_indices.is_empty());
+
+    // 4. Matching subdomain Proxy entry arriving while in_flight is queued, not dropped.
+    app.project.entries.push(make_entry(
+        "https://api.shop.example/app",
+        "<html><script>function loadOrders(){return '/api/v1/orders';}</script></html>",
+    ));
+    app.chat.web_watch.in_flight = true;
+    let _ = app.schedule_web_memory_autosync(2..3, &[]);
+    assert!(app.chat.web_watch.pending_indices.contains(&2));
+
+    // Finishing the prior cycle drains pending_indices and triggers the follow-up auto-sync.
+    let follow_task = app.finish_web_memory_autosync(app.project_epoch, true);
+    assert!(app.chat.web_watch.in_flight);
+    let done_msg = rt.block_on(async {
+        use iced::futures::StreamExt;
+        let mut s = iced_runtime::task::into_stream(follow_task).unwrap();
+        match s.next().await {
+            Some(iced_runtime::Action::Output(m)) => Some(m),
+            _ => None,
+        }
+    });
+    let _ = app.update(done_msg.expect("expected WebMemoryAutoSyncDone"));
+    assert!(!app.chat.web_watch.in_flight);
+    let m1 = web_memory::load_manifest(&web_dir, "shop.example").unwrap();
+    assert_eq!(m1.exchanges.len(), 1);
+    assert_eq!(m1.assets.len(), 1);
+    let m_sub = web_memory::load_manifest(&web_dir, "api.shop.example").unwrap();
+    assert_eq!(m_sub.exchanges.len(), 1);
+    assert_eq!(m_sub.assets.len(), 1);
+    let idx_cov = web_index::coverage_report(&web_dir, "api.shop.example").unwrap();
+    assert_eq!(idx_cov["indexed"], true, "{idx_cov}");
+    assert!(
+        idx_cov["ready_documents"].as_u64().unwrap_or(0) >= 1,
+        "{idx_cov}"
+    );
+
+    // 5. action=unwatch removes target cleanly.
+    let unwatch = ToolCallRequest {
+        id: "wm-unwatch".into(),
+        name: "save_web_memory".into(),
+        arguments: serde_json::json!({
+            "target": "shop.example",
+            "action": "unwatch"
+        }),
+    };
+    let agent_bridge::ToolDispatch::Ready { item, .. } = app.dispatch_agent_tool(0, &unwatch)
+    else {
+        panic!("expected sync ready unwatch result");
+    };
+    assert!(item.ok);
+    assert!(app.chat.web_watch.targets.is_empty());
+
+    // 6. Re-enable then replace project: in-memory watch resets cleanly.
+    app.chat.web_watch.targets.insert(
+        "shop.example".into(),
+        agent_bridge::WebMemoryWatchTarget {
+            target_key: "shop.example".into(),
+            target: "shop.example".into(),
+            include_cdn: true,
+            cdn_host: None,
+            allow_fetch: true,
+        },
+    );
+    app.replace(kibo::Project::default(), "Other".into());
+    assert!(app.chat.web_watch.targets.is_empty());
+    assert!(app.chat.web_watch.pending_indices.is_empty());
+}
+
+#[test]
+fn subagent_delegation_exposes_readonly_tools_and_steers_codex_native_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home::Home::new(dir.path().to_path_buf(), None);
+    home.prepare().unwrap();
+
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    finish(
+        &mut app,
+        msg(A::Journal(super::journal::Event::TestHome(home))),
+    );
+
+    let har = r#"{"log":{"entries":[
+        {"request":{"method":"POST","url":"https://api.example.test/graphql","headers":[{"name":"Host","value":"api.example.test"}]},"response":{"status":200,"content":{"text":"{\"data\":{\"viewer\":{}}}"}}}
+    ]}}"#;
+    app.project = kibo::Project::from_har(har.as_bytes()).unwrap();
+
+    // 1. Native Codex multi_agent_v1__* returns clear steering toward delegate_pentest_task.
+    let native_call = ToolCallRequest {
+        id: "codex-native-1".into(),
+        name: "multi_agent_v1__spawn_agent".into(),
+        arguments: json!({"task": "inspect graphql"}),
+    };
+    let agent_bridge::ToolDispatch::Ready { item, .. } = app.dispatch_agent_tool(0, &native_call)
+    else {
+        panic!("expected sync corrective error for multi_agent_v1__spawn_agent");
+    };
+    assert!(!item.ok);
+    assert!(
+        item.content.contains("delegate_pentest_task"),
+        "expected steering toward delegate_pentest_task: {}",
+        item.content
+    );
+
+    // 2. Subagent snapshot executor supports all 14 modern read-only tools and blocks nested spawns.
+    let snap = agent_bridge::SubagentSnapshot {
+        project: Arc::new(app.project.clone()),
+        project_name: app.name.clone(),
+        web_memory_dir: app.web_memory_dir().ok(),
+        target_memory_dir: app.target_memory_dir().ok(),
+        library: std::sync::Mutex::new(app.chat.sessions[0].record.library.clone()),
+        intruder_tabs: json!({"tabs": []}),
+        intruder_attacks: json!({"attacks": []}),
+        allow_memory_write: false,
+        allow_network_test: false,
+        allow_out_of_scope: false,
+        api_key: None,
+        active_requests_budget: Arc::new(std::sync::atomic::AtomicUsize::new(10)),
+        active_requests_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let (ok_search, search_out) = agent_bridge::execute_readonly_snapshot_tool(
+        &snap,
+        "search_http_proxy",
+        &json!({"query": "graphql"}),
+    );
+    assert!(ok_search, "{search_out}");
+    assert!(search_out.contains("api.example.test"), "{search_out}");
+
+    let (ok_full, full_out) = agent_bridge::execute_readonly_snapshot_tool(
+        &snap,
+        "get_http_full",
+        &json!({"id": 1}),
+    );
+    assert!(ok_full, "{full_out}");
+    assert!(full_out.contains("viewer"), "{full_out}");
+
+    let (ok_find, find_out) =
+        agent_bridge::execute_readonly_snapshot_tool(&snap, "find_memory", &json!({}));
+    assert!(ok_find, "{find_out}");
+    assert!(find_out.contains("targets"), "{find_out}");
+
+    let (ok_tabs, _) =
+        agent_bridge::execute_readonly_snapshot_tool(&snap, "list_intruder_tabs", &json!({}));
+    assert!(ok_tabs);
+
+    let (ok_nested, nested_out) = agent_bridge::execute_readonly_snapshot_tool(
+        &snap,
+        "delegate_pentest_task",
+        &json!({"goal": "recurse"}),
+    );
+    assert!(!ok_nested);
+    assert!(nested_out.contains("cannot spawn nested subagents"));
+
+    // 3. delegate_pentest_task dispatches as ToolDispatch::Pending in ReconPassive too.
+    app.chat.sessions[0]
+        .phase_guard
+        .set_phase(kibo::agents::orchestrator::OrchestratorPhase::ReconPassive);
+    let del_call = ToolCallRequest {
+        id: "del-1".into(),
+        name: "delegate_pentest_task".into(),
+        arguments: json!({
+            "tasks": [
+                {"role": "GraphQL Analyst", "goal": "Inspect GraphQL operations"},
+                {"role": "JS Analyst", "goal": "Inspect JS memory"}
+            ]
+        }),
+    };
+    let dispatched = app.dispatch_agent_tool(0, &del_call);
+    assert!(
+        matches!(dispatched, agent_bridge::ToolDispatch::Pending { .. }),
+        "delegate_pentest_task should dispatch async subagents"
+    );
+
+    // 4. Subagent mode='memory_write' allows save_memory in ReconPassive (and blocks test_endpoint),
+    //    while mode='active_test' is blocked in ReconPassive and allowed in Testing + loopback HTTP.
+    let mem_snap = agent_bridge::SubagentSnapshot {
+        project: Arc::new(app.project.clone()),
+        project_name: app.name.clone(),
+        web_memory_dir: app.web_memory_dir().ok(),
+        target_memory_dir: app.target_memory_dir().ok(),
+        library: std::sync::Mutex::new(app.chat.sessions[0].record.library.clone()),
+        intruder_tabs: json!({"tabs": []}),
+        intruder_attacks: json!({"attacks": []}),
+        allow_memory_write: true,
+        allow_network_test: false,
+        allow_out_of_scope: false,
+        api_key: None,
+        active_requests_budget: Arc::new(std::sync::atomic::AtomicUsize::new(5)),
+        active_requests_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let (ok_save, save_out) = agent_bridge::execute_readonly_snapshot_tool(
+        &mem_snap,
+        "save_memory",
+        &json!({
+            "target": "api.example.test",
+            "action": "add_fact",
+            "kind": "endpoint",
+            "text": "POST /graphql viewer query"
+        }),
+    );
+    assert!(ok_save, "memory_write subagent should write .kmem.lz4: {save_out}");
+
+    let (ok_net_blocked, net_blocked_out) =
+        agent_bridge::execute_subagent_test_endpoint(&mem_snap, &json!({"url": "https://api.example.test/graphql"}));
+    assert!(!ok_net_blocked);
+    assert!(net_blocked_out.contains("active_test"));
+
+    let active_in_recon = ToolCallRequest {
+        id: "del-active-recon".into(),
+        name: "delegate_pentest_task".into(),
+        arguments: json!({
+            "mode": "active_test",
+            "goal": "Probe /graphql"
+        }),
+    };
+    let agent_bridge::ToolDispatch::Ready { item: blocked_active, .. } =
+        app.dispatch_agent_tool(0, &active_in_recon)
+    else {
+        panic!("active_test must be rejected synchronously in ReconPassive");
+    };
+    assert!(!blocked_active.ok);
+    assert!(blocked_active.content.contains("Testing or Full"));
+
+    // 5. In Testing phase with loopback scope, active_test subagent test_endpoint sends HTTP and enforces scope.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"tested\":true}");
+        }
+    });
+    app.project
+        .scope
+        .add(&format!("http://127.0.0.1:{port}"), false, false)
+        .unwrap();
+    let active_snap = agent_bridge::SubagentSnapshot {
+        project: Arc::new(app.project.clone()),
+        project_name: app.name.clone(),
+        web_memory_dir: app.web_memory_dir().ok(),
+        target_memory_dir: app.target_memory_dir().ok(),
+        library: std::sync::Mutex::new(app.chat.sessions[0].record.library.clone()),
+        intruder_tabs: json!({"tabs": []}),
+        intruder_attacks: json!({"attacks": []}),
+        allow_memory_write: true,
+        allow_network_test: true,
+        allow_out_of_scope: false,
+        api_key: None,
+        active_requests_budget: Arc::new(std::sync::atomic::AtomicUsize::new(5)),
+        active_requests_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let (ok_oos, oos_out) = agent_bridge::execute_subagent_test_endpoint(
+        &active_snap,
+        &json!({"url": "https://outside.invalid/"}),
+    );
+    assert!(!ok_oos);
+    assert!(oos_out.contains("outside Project::scope"), "{oos_out}");
+
+    let (ok_hit, hit_out) = agent_bridge::execute_subagent_test_endpoint(
+        &active_snap,
+        &json!({"url": format!("http://127.0.0.1:{port}/api/check"), "method": "POST", "body": "{\"ping\":1}"}),
+    );
+    srv.join().unwrap();
+    assert!(ok_hit, "{hit_out}");
+    assert!(hit_out.contains("\"status\":200"), "{hit_out}");
+    assert!(hit_out.contains("tested"), "{hit_out}");
+}
+
+#[test]
+fn workflow_state_store_tracks_real_agent_progress_and_persists() {
+    use kibo::agents::orchestrator::{OrchestratorPhase, ReconStage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = home::Home::new(dir.path().to_path_buf(), None);
+
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    finish(
+        &mut app,
+        msg(A::Journal(super::journal::Event::TestHome(home.clone()))),
+    );
+
+    let mut goal = pentest::build_workflow_goal("api-scan https://api.example.test");
+    goal.transition(plan::Phase::Running, "");
+    {
+        let s = &mut app.chat.sessions[0];
+        s.workflow_active = true;
+        s.record.plan.goals.push(goal);
+        s.mark_goal_started();
+        s.workflow_store.reset_for_goal(
+            OrchestratorPhase::Testing,
+            ReconStage::Stage6VerificationHandoff,
+            "api.example.test",
+            24,
+        );
+
+        s.workflow_store.record_tool_start(
+            "save_web_memory",
+            OrchestratorPhase::Testing,
+            ReconStage::Stage6VerificationHandoff,
+            1,
+            24,
+        );
+        s.workflow_store.record_tool_outcome(
+            "save_web_memory",
+            true,
+            r#"{"captured_exchanges":5,"assets_created":2,"refs_pending":1}"#,
+            OrchestratorPhase::Testing,
+            ReconStage::Stage6VerificationHandoff,
+        );
+
+        s.workflow_store.record_tool_start(
+            "save_memory",
+            OrchestratorPhase::Testing,
+            ReconStage::Stage6VerificationHandoff,
+            2,
+            24,
+        );
+        s.workflow_store.record_tool_outcome(
+            "save_memory",
+            true,
+            r#"{"target":"api.example.test","matrix_summary":{"total":4,"vuln":1,"refuted":1,"skipped":0}}"#,
+            OrchestratorPhase::Testing,
+            ReconStage::Stage6VerificationHandoff,
+        );
+
+        s.workflow_store.record_tool_start(
+            "record_test",
+            OrchestratorPhase::Testing,
+            ReconStage::Stage6VerificationHandoff,
+            3,
+            24,
+        );
+        s.workflow_store.record_tool_outcome(
+            "record_test",
+            true,
+            r#"{"result":{"matrix_summary":{"total":4,"vuln":1,"refuted":2,"skipped":0}}}"#,
+            OrchestratorPhase::Testing,
+            ReconStage::Stage6VerificationHandoff,
+        );
+
+        let orch_cfg = Default::default();
+        let snap = s
+            .activity_snapshot(&orch_cfg)
+            .expect("activity snapshot should be present");
+        assert!(snap.goal_usage_known, "goal_meter must be initialized");
+        assert_eq!(snap.done, 3);
+        assert_eq!(snap.total, 4);
+        assert_eq!(snap.percent, 75);
+        assert_eq!(s.workflow_store.web_exchanges, 5);
+        assert_eq!(s.workflow_store.web_assets, 2);
+        assert_eq!(s.workflow_store.web_pending_refs, 1);
+        assert_eq!(s.workflow_store.tools_succeeded, 3);
+
+        let summary = s.workflow_store.summary_line();
+        assert!(summary.contains("Matrix 3/4"), "{summary}");
+        assert!(summary.contains("Tools 3 ok"), "{summary}");
+
+        pentest::PersistedWorkflow {
+            goals: s.record.plan.goals.clone(),
+            ledger: Default::default(),
+            strict_verify: s.strict_verify,
+            autonomy: s.autonomy_policy,
+            workflow_store: s.workflow_store.clone(),
+        }
+        .save_with_key(&home, "")
+        .unwrap();
+    }
+
+    let mut app2 = App::default();
+    app2.chat.notice_remaining = 0;
+    app2.go(Tab::Chat, 0);
+    finish(
+        &mut app2,
+        msg(A::Journal(super::journal::Event::TestHome(home.clone()))),
+    );
+    let restored = &app2.chat.sessions[0].workflow_store;
+    assert_eq!(restored.matrix_done, 3);
+    assert_eq!(restored.matrix_total, 4);
+    assert_eq!(restored.web_exchanges, 5);
+    assert_eq!(restored.tools_succeeded, 3);
+}
+
+#[test]
+fn target_memory_and_web_memory_isolate_by_project_and_canonical_host() {
+    use kibo::agents::kibo::{target_memory, web_memory};
+
+    let dir = tempfile::tempdir().unwrap();
+    let proj_a = dir.path().join("project-a.osrust");
+    let proj_b = dir.path().join("project-b.osrust");
+    let home_a = home::Home::new(dir.path().join("root"), Some(&proj_a));
+    let home_b = home::Home::new(dir.path().join("root"), Some(&proj_b));
+
+    assert_ne!(home_a.target_memory_root(), home_b.target_memory_root());
+    assert_ne!(
+        home_a.web_memory_root(Some(&proj_a)),
+        home_b.web_memory_root(Some(&proj_b))
+    );
+
+    let temp_a = home::Home::new(dir.path().join("root"), None);
+    let temp_b = home::Home::new(dir.path().join("root"), None);
+    assert_ne!(temp_a.target_memory_root(), temp_b.target_memory_root());
+    assert_ne!(temp_a.web_memory_root(None), temp_b.web_memory_root(None));
+
+    // Within one project, canonical hostnames share one store while distinct subdomains stay separate.
+    let tm_dir_a = home_a.target_memory_root();
+    let path_1 = target_memory::target_memory_path(&tm_dir_a, "https://App.Example.com.:8443/login")
+        .unwrap();
+    let path_2 = target_memory::target_memory_path(&tm_dir_a, "app.example.com").unwrap();
+    let path_api = target_memory::target_memory_path(&tm_dir_a, "https://api.example.com/v1")
+        .unwrap();
+    assert_eq!(path_1, path_2);
+    assert_ne!(path_1, path_api);
+
+    let wm_dir_a = home_a.web_memory_root(Some(&proj_a));
+    let wm_dir_b = home_b.web_memory_root(Some(&proj_b));
+    assert_ne!(wm_dir_a, wm_dir_b);
+    let wm_1 = web_memory::WebManifest::new("https://App.Example.com.:8443/", 0).unwrap();
+    let wm_2 = web_memory::WebManifest::new("app.example.com", 0).unwrap();
+    let wm_api = web_memory::WebManifest::new("https://api.example.com/", 0).unwrap();
+    assert_eq!(wm_1.target_key, wm_2.target_key);
+    assert_ne!(wm_1.target_key, wm_api.target_key);
+}
+
+#[test]
+fn tool_bridge_refusal_detector_nudges_and_cli_bridge_lists_save_web_memory() {
+    let refusal = "Saya cek ulang registry tool yang bisa dipanggil di sesi ini. Tool Kibo untuk proxy, web memory, Repeater, Intruder, dan delegasi tidak muncul. Bridge Kibo perlu mengekspos save_web_memory ke sesi ini.";
+    let nudge = super::detect_missing_tool_bridge_claim(refusal, false)
+        .expect("should detect false missing-tool-registry refusal");
+    assert!(nudge.contains("opensuite-tool-call"), "{nudge}");
+    assert!(nudge.contains("save_web_memory"), "{nudge}");
+
+    let normal_reply = "Web memory sync selesai untuk target example.com.";
+    assert!(super::detect_missing_tool_bridge_claim(normal_reply, false).is_none());
+
+    let pseudo_bridge = "The Kibo bridge request has been issued for:\nHTTP proxy history\nPlease provide the bridge’s returned JSON so I can continue.";
+    let pseudo_nudge = super::detect_missing_tool_bridge_claim(pseudo_bridge, false)
+        .expect("should detect pseudo-bridge prose without opensuite-tool-call");
+    assert!(pseudo_nudge.contains("opensuite-tool-call"), "{pseudo_nudge}");
+    let after_tools = super::detect_missing_tool_bridge_claim(pseudo_bridge, true)
+        .expect("should direct the model to existing tool results");
+    assert!(after_tools.contains("already executed"), "{after_tools}");
+    assert!(!after_tools.contains("did NOT execute"), "{after_tools}");
+}
+
+#[test]
+fn subagent_test_endpoint_blocks_destructive_urls_host_override_and_invalid_marker() {
+    let mut app = App::default();
+    app.project = kibo::Project::from_har(
+        r#"{"log":{"entries":[{"request":{"method":"GET","url":"https://api.example.test/health","headers":[{"name":"Host","value":"api.example.test"}]},"response":{"status":200,"content":{"text":"ok"}}}]}}"#
+            .as_bytes(),
+    )
+    .unwrap();
+    app.project.scope.add("https://api.example.test/", false, false).unwrap();
+    let snap = agent_bridge::SubagentSnapshot {
+        project: Arc::new(app.project.clone()),
+        project_name: app.name.clone(),
+        web_memory_dir: None,
+        target_memory_dir: None,
+        library: std::sync::Mutex::new(app.chat.sessions[0].record.library.clone()),
+        intruder_tabs: json!({"tabs": []}),
+        intruder_attacks: json!({"attacks": []}),
+        allow_memory_write: false,
+        allow_network_test: true,
+        allow_out_of_scope: false,
+        api_key: None,
+        active_requests_budget: Arc::new(std::sync::atomic::AtomicUsize::new(5)),
+        active_requests_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+
+    let (ok_logout, out_logout) = agent_bridge::execute_subagent_test_endpoint(
+        &snap,
+        &json!({"url": "https://api.example.test/logout"}),
+    );
+    assert!(!ok_logout);
+    assert!(out_logout.contains("destructive URL"), "{out_logout}");
+
+    let (ok_host, out_host) = agent_bridge::execute_subagent_test_endpoint(
+        &snap,
+        &json!({"url": "https://api.example.test/health", "headers": {"Host": "evil.invalid"}}),
+    );
+    assert!(!ok_host);
+    assert!(out_host.contains("Host header"), "{out_host}");
+
+    let (ok_marker, out_marker) = agent_bridge::execute_subagent_test_endpoint(
+        &snap,
+        &json!({"url": "https://api.example.test/health", "marker": "bad\r\nX-Injected: 1"}),
+    );
+    assert!(!ok_marker);
+    assert!(out_marker.contains("engagement marker"), "{out_marker}");
 }

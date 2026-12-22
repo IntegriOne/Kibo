@@ -230,7 +230,10 @@ impl Panel {
         self.status = "registering with the Collaborator server...".into();
         let session = Arc::clone(&self.session);
         Task::perform(
-            tokio::task::spawn_blocking(move || {
+            kibo::core::resource_pool::spawn_blocking_managed(
+                kibo::core::resource_pool::ThreadClass::Io,
+                "ui-collaborator-register",
+                move || {
                 session.start(&options, || {
                     HttpOastBackend::new().map(|backend| {
                         Box::new(backend) as Box<dyn kibo::oast::interactsh::OastBackend>

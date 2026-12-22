@@ -1942,9 +1942,10 @@ impl LiveCaptureHandle {
             let max_samples = config.max_samples;
             let suite = suite.clone();
 
-            let spawn_res = thread::Builder::new()
-                .name(format!("sequencer-capture-{idx}"))
-                .spawn(move || {
+            let spawn_res = crate::core::resource_pool::spawn_managed(
+                crate::core::resource_pool::ThreadClass::Io,
+                format!("sequencer-capture-{idx}"),
+                move || {
                     let _guard = ActiveWorkerGuard(active);
                     let repeater_settings = RepeaterSettings {
                         h1_reuse: true,

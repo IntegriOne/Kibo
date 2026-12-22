@@ -55,8 +55,9 @@ pub fn redact_trajectory_text_with_secrets(
     redact_trajectory_text(&pre, active_api_key)
 }
 
-/// Redacts sensitive headers, credentials, and API keys before recording into trajectory logs.
-pub fn redact_trajectory_text(input: &str, active_api_key: &str) -> String {
+/// Redacts sensitive headers, credentials, and API keys without truncating long
+/// reports, PoC requests, or finding evidence.
+pub fn redact_secrets_unbounded(input: &str, active_api_key: &str) -> String {
     let mut out = input.to_owned();
     if !active_api_key.is_empty() {
         out = out.replace(active_api_key, "[REDACTED_KEY]");
@@ -91,7 +92,12 @@ pub fn redact_trajectory_text(input: &str, active_api_key: &str) -> String {
             .collect();
         cleaned_lines.push(redacted_words.join(" "));
     }
-    let joined = cleaned_lines.join("\n");
+    cleaned_lines.join("\n")
+}
+
+/// Redacts sensitive headers, credentials, and API keys before recording into trajectory logs.
+pub fn redact_trajectory_text(input: &str, active_api_key: &str) -> String {
+    let joined = redact_secrets_unbounded(input, active_api_key);
     if joined.len() > 600 {
         let mut end = 600.min(joined.len());
         while end > 0 && !joined.is_char_boundary(end) {

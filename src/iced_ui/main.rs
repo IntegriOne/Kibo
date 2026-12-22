@@ -5,6 +5,7 @@ mod decoder;
 mod discover;
 mod drafts;
 mod edit_menu;
+mod extensions;
 mod files;
 mod frame_audit;
 mod frames;
@@ -190,6 +191,7 @@ impl App {
         }
         let mut app = Self::default();
         app.load_settings();
+        app.tools.mcp.restore(app.settings.store.mcp);
         app.init_suite();
         if let Some(home) = user_home() {
             kibo::core::debug::keep_errors_on_disk(&home);
@@ -336,6 +338,7 @@ impl App {
                         self.popup,
                         Some(
                             Popup::Editor(_)
+                                | Popup::Extension(_)
                                 | Popup::DecoderHelp
                                 | Popup::Decoded
                                 | Popup::Menu(_)
@@ -375,12 +378,13 @@ enum Tab {
     Comparer,
     Logger,
     Organizer,
+    Extensions,
     Mcp,
     Discover,
     Chat,
 }
 impl Tab {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Dashboard,
         Self::Target,
         Self::Proxy,
@@ -392,6 +396,7 @@ impl Tab {
         Self::Comparer,
         Self::Logger,
         Self::Organizer,
+        Self::Extensions,
         Self::Mcp,
         Self::Discover,
         Self::Chat,
@@ -409,6 +414,7 @@ impl Tab {
             Self::Comparer => "Comparer",
             Self::Logger => "Logger",
             Self::Organizer => "Organizer",
+            Self::Extensions => "Extensions",
             Self::Mcp => "MCP",
             Self::Discover => "Discover",
             Self::Chat => "Chat",
@@ -435,6 +441,7 @@ impl Tab {
             ],
             Self::Intruder | Self::Collaborator => &["1"],
             Self::Sequencer => &["Live capture", "Manual load", "Sequencer settings"],
+            Self::Extensions => extensions::PAGES,
             Self::Discover => &["Getting started", "Roadmap"],
             _ => &[],
         }
@@ -444,6 +451,7 @@ impl Tab {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Popup {
     Help(help::Dialog),
+    Extension(extensions::Dialog),
     Dock(dock::Dialog),
     Menu(menubar::Menu),
     Palette,
@@ -498,6 +506,7 @@ enum Window {
 #[derive(Clone, Debug)]
 enum Message {
     Select(Tab),
+    Extension(extensions::Event),
     ScrollTabs(f32),
     Mcp(tools::mcp::Event),
     Page(usize),
@@ -938,6 +947,7 @@ struct App {
     sessions: Option<std::sync::Arc<kibo::session::session_manager::SharedSessionManager>>,
     main_window: window::Id,
     comparer: comparer::Shelf,
+    extensions: extensions::State,
     decoder: decoder::Pipeline,
     comparisons: std::collections::HashMap<window::Id, comparer::Comparison>,
     searches: std::collections::HashMap<window::Id, search::Window>,
@@ -1028,6 +1038,7 @@ impl Default for App {
             sessions: None,
             main_window: window::Id::unique(),
             comparer: Default::default(),
+            extensions: Default::default(),
             decoder: Default::default(),
             comparisons: Default::default(),
             searches: Default::default(),
@@ -1195,7 +1206,7 @@ impl App {
         use iced::widget::operation;
         let x = match self.tab {
             Tab::Dashboard | Tab::Target => 0.,
-            Tab::Mcp | Tab::Discover | Tab::Chat => 1.,
+            Tab::Extensions | Tab::Mcp | Tab::Discover | Tab::Chat => 1.,
             tab => tab as usize as f32 / (Tab::ALL.len() - 1) as f32,
         };
         operation::snap_to("tool-tabs", operation::RelativeOffset { x, y: 0. })
@@ -1455,6 +1466,7 @@ impl App {
                 traffic::intercept::Action::Scroll(_) | traffic::intercept::Action::ColumnWidths(_),
             )) => false,
             Message::ScrollTabs(_)
+            | Message::Extension(_)
             | Message::Mcp(_)
             | Message::AttackRun(..)
             | Message::AttackPump
@@ -1527,6 +1539,7 @@ impl App {
             M::FrameWindow(id, event) => return self.frame_window_event(id, *event),
             M::SearchWindow(id, event) => return self.search_event(id, event),
             M::RefreshSearch => return self.refresh_searches(),
+            M::Extension(event) => return self.extension_event(event),
             M::Mcp(event) => {
                 self.tools.mcp.sync_project(
                     &self.project.scope,
@@ -1534,6 +1547,10 @@ impl App {
                     self.project.organizer_items(),
                 );
                 let task = self.tools.mcp.update(event);
+                if self.settings.store.mcp != self.tools.mcp.startup {
+                    self.settings.store.mcp = self.tools.mcp.startup;
+                    self.settings.persist();
+                }
                 if let Some(intercept) = self.tools.mcp.take_pending_intercept() {
                     self.traffic.intercept.enabled = intercept;
                 }
@@ -2393,9 +2410,10 @@ impl App {
             cancelled,
         };
         self.status = "Downloading Kibo's browser…".into();
-        if std::thread::Builder::new()
-            .name("browser-download".to_string())
-            .spawn(move || {
+        if kibo::core::resource_pool::spawn_managed(
+            kibo::core::resource_pool::ThreadClass::Io,
+            "browser-download",
+            move || {
                 let installer = SystemBrowserInstaller::default();
                 let mut cb = |what: &str, done: i64, total: i64| {
                     let step = if total > 0 {

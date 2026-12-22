@@ -251,7 +251,10 @@ async fn read_editor_file(
     charset: Option<String>,
 ) -> Option<Result<String, String>> {
     let path = pick.await?;
-    let loaded = tokio::task::spawn_blocking(move || {
+    let loaded = kibo::core::resource_pool::spawn_blocking_managed(
+        kibo::core::resource_pool::ThreadClass::Io,
+        "ui-edit-menu-load",
+        move || {
         kibo::read_local(&path)
             .and_then(|data| match charset {
                 Some(label) => Ok(kibo::script::api::messages::decode_text(&data, &label)),

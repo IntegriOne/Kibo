@@ -162,7 +162,7 @@ pub use terminal::{
 };
 pub use untrusted::{Channel, KIBO_UNTRUSTED_REMINDER, KiboDataEnvelope, KiboUntrustedBoundary};
 pub use worker::{KiboRoundBlock, KiboRoundGrant, KiboWorker, KiboWorkerOutcome};
-pub use wrapup::{KiboWrapupReport, build_wrapup, intent_status_for};
+pub use wrapup::{KiboCompletionStatus, KiboWrapupReport, build_wrapup, intent_status_for};
 
 /// Extracts the host from a URL-ish target string (`scheme://host:port/path`,
 /// bare host, or `host:port`). Lowercased; empty when nothing parses.
@@ -173,12 +173,19 @@ pub fn host_of(target: &str) -> String {
         .map(|(_, rest)| rest)
         .unwrap_or(trimmed);
     let host_port = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host_port
+    let authority = host_port
         .rsplit_once('@')
         .map(|(_, h)| h)
         .unwrap_or(host_port);
-    let host = host.split(':').next().unwrap_or("");
-    host.trim().to_ascii_lowercase()
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else if authority.matches(':').count() >= 2 {
+        // Unbracketed IPv6 literal (e.g., "::1" or "2001:db8::1").
+        authority
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// The assembled Kibo agent: every ledger and gate for one task, plus the
@@ -412,6 +419,12 @@ mod tests {
         assert_eq!(host_of("qa.local"), "qa.local");
         assert_eq!(host_of("127.0.0.1:8080"), "127.0.0.1");
         assert_eq!(host_of("user@host.test/path"), "host.test");
+        assert_eq!(host_of("https://App.Example.com./api"), "app.example.com");
+        assert_eq!(host_of("http://[::1]:8080/api"), "::1");
+        assert_eq!(host_of("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(host_of("2001:db8::1"), "2001:db8::1");
+        assert_ne!(host_of("api.example.com"), host_of("app.example.com"));
+        assert_ne!(host_of("www.example.com"), host_of("example.com"));
         assert_eq!(host_of("   "), "");
     }
 

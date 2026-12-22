@@ -306,7 +306,10 @@ impl App {
     ) -> Task<M> {
         Task::stream(iced::stream::channel(3, async move |mut output| {
             let mut progress = output.clone();
-            let result = tokio::task::spawn_blocking(move || {
+            let result = kibo::core::resource_pool::spawn_blocking_managed(
+                kibo::core::resource_pool::ThreadClass::Cpu,
+                "ui-sequencer-analyse",
+                move || {
                 analyse_with_kind(&raw, &options, &stop, kind, |phase| {
                     let _ = progress
                         .try_send(send(A::Finished(Completion::Phase(id, revision, phase))));
@@ -440,7 +443,11 @@ impl App {
                     return Ok(None);
                 };
                 let display = path.display().to_string();
-                tokio::task::spawn_blocking(move || std::fs::write(&path, text))
+                kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "ui-sequencer-export",
+                    move || std::fs::write(&path, text),
+                )
                     .await
                     .map_err(|_| "Export task failed.".to_owned())?
                     .map_err(|err| format!("Could not save {display}: {err}"))?;
@@ -474,7 +481,10 @@ impl App {
                 let Some(path) = select.await else {
                     return Ok(None);
                 };
-                tokio::task::spawn_blocking(move || {
+                kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "ui-sequencer-import",
+                    move || {
                     let data = kibo::read_local(&path).map_err(|err| err.to_string())?;
                     let text = std::str::from_utf8(&data).map_err(|err| err.to_string())?;
                     SampleBatch::parse(text).map(Arc::new).map(Some)
@@ -559,9 +569,13 @@ impl App {
                         Task::perform(
                             async move {
                                 let text = text.ok_or("No clipboard text available.")?;
-                                tokio::task::spawn_blocking(move || {
+                                kibo::core::resource_pool::spawn_blocking_managed(
+                                    kibo::core::resource_pool::ThreadClass::Cpu,
+                                    "ui-sequencer-parse-clipboard",
+                                    move || {
                                     SampleBatch::parse_clipboard(&text)
-                                })
+                                },
+                                )
                                 .await
                                 .map_err(|_| "Clipboard samples could not be parsed.")?
                                 .map(Arc::new)

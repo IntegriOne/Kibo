@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -82,9 +82,10 @@ impl ScriptRunner {
         let flag = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&flag);
         let (tx, rx) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("kibo-script".into())
-            .spawn(move || {
+        let worker = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Cpu,
+            "kibo-script",
+            move || {
                 let result = panic::catch_unwind(AssertUnwindSafe(|| body(cancel)))
                     .unwrap_or_else(|_| Err("callback panicked".into()));
                 let _ = tx.send(result);

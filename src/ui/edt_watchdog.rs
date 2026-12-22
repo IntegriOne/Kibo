@@ -49,9 +49,10 @@ impl EdtWatchdog {
         }));
         let (stop, rx) = mpsc::channel();
         let shared = Arc::clone(&state);
-        let handle = thread::Builder::new()
-            .name("ui-watchdog".into())
-            .spawn(move || {
+        let handle = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Service,
+            "ui-watchdog",
+            move || {
                 let mut sampled = Instant::now();
                 let mut reported = 0;
                 let mut previous_beat = None;

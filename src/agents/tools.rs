@@ -174,16 +174,20 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         def(
             "save_web_memory",
             RiskTier::MutateWorkspace,
-            "Capture FULL raw HTTP request/response bytes and inline/history JavaScript assets into project web memory (stored in `<project_dir>/<project_stem>.web-memory/` for saved projects, or OS temp `/tmp/kibo-web-memory-temp-<pid>/` for temporary projects). Separate from `.kmem.lz4`. Automatically updates the rebuildable SQLite metadata sidecar (`index.db`). Supports action=sync_history (default), capture_repeater, extract_js, and sync_index (runs in background worker).",
+            "Capture FULL raw HTTP request/response bytes and inline/history JavaScript assets into project web memory (stored in `<project_dir>/<project_stem>.web-memory/` for saved projects, or OS temp `/tmp/kibo-web-memory-temp-<pid>/` for temporary projects). Separate from `.kmem.lz4`. Automatically updates the rebuildable SQLite metadata sidecar (`index.db`). Set `auto_sync: true` once to watch future new Proxy requests for this target in memory (auto-capture, extract JS, fetch new unauthenticated external/CDN JS when outside ReconPassive, and incremental sync_index). Supports action=sync_history (default), capture_repeater, extract_js, sync_index, and unwatch.",
             json!({
                 "type":"object",
                 "properties":{
-                    "target":{"type":"string","minLength":1,"description":"Target host or URL."},
-                    "action":{"type":"string","enum":["sync_history","capture_repeater","extract_js","sync_index"],"default":"sync_history"},
+                    "target":{"type":"string","minLength":1,"description":"Target host or URL (or \"*\" / \"all\" with action=unwatch)."},
+                    "action":{"type":"string","enum":["sync_history","capture_repeater","extract_js","sync_index","unwatch"],"default":"sync_history"},
                     "ids":{"type":"array","items":{"type":"integer","minimum":1},"description":"Specific 1-based proxy history IDs to capture (sync_history)."},
                     "since_id":{"type":"integer","minimum":0,"description":"Start scanning proxy history after this ID."},
                     "limit":{"type":"integer","minimum":1,"maximum":2000,"default":200},
                     "extract_js":{"type":"boolean","default":true,"description":"Extract inline scripts and external script refs from captured HTML."},
+                    "auto_sync":{"type":"boolean","default":false,"description":"Keep watching this target in memory (Proxy traffic only) so future new requests auto-capture, extract JS, fetch new CDN/JS assets, and sync index.db until app close or unwatch."},
+                    "auto_fetch_js":{"type":"boolean","default":true,"description":"Auto-fetch newly discovered unauthenticated external/CDN JS refs during auto_sync (skipped while Orchestrator phase is ReconPassive)."},
+                    "include_cdn":{"type":"boolean","default":true,"description":"Include CDN JS refs when auto-fetching during auto_sync."},
+                    "cdn_host":{"type":"string","description":"Optional CDN hostname filter when auto-fetching during auto_sync."},
                     "index":{"type":"integer","minimum":1,"description":"1-based Repeater tab number for capture_repeater."},
                     "force":{"type":"boolean","default":false,"description":"Re-scan already extracted HTML exchanges (extract_js)."},
                     "rebuild":{"type":"boolean","default":false,"description":"Force full rebuild of SQLite index.db for target (sync_index)."}
@@ -620,6 +624,37 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "additionalProperties":false
             }),
         ),
+        def(
+            "delegate_pentest_task",
+            RiskTier::ReadOnly,
+            "Delegate one or more bounded security subtasks to isolated Kibo subagents (runs in parallel when 'tasks' array is provided). mode='readonly' (default) gives 14 read-only tools; mode='memory_write' adds serialized `save_memory` to write recon facts/matrix cells; mode='active_test' (Testing/Full phase only) adds `save_memory` + `test_endpoint` for in-scope HTTP testing. Subagents inherit Kibo tools and the active provider/CLI login; never emit CLI-native spawn_agent/wait_agent/multi_agent_v1__*.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "mode":{"type":"string","enum":["readonly","memory_write","active_test"],"default":"readonly","description":"Subagent capability tier: readonly (default), memory_write (+save_memory), or active_test (+save_memory +test_endpoint in Testing/Full phase)."},
+                    "target_urls":{"type":"array","items":{"type":"string"},"description":"Optional target URLs for scope/approval validation when mode=active_test."},
+                    "goal":{"type":"string","minLength":1,"description":"Objective for a single subagent."},
+                    "context":{"type":"string","description":"Optional concise context or constraints for the subagent."},
+                    "role":{"type":"string","description":"Optional short specialist role label (e.g. 'GraphQL Analyst')."},
+                    "tasks":{
+                        "type":"array",
+                        "minItems":1,
+                        "description":"Parallel subagent batch: each item spawns an isolated Kibo subagent.",
+                        "items":{
+                            "type":"object",
+                            "properties":{
+                                "role":{"type":"string"},
+                                "goal":{"type":"string","minLength":1},
+                                "context":{"type":"string"}
+                            },
+                            "required":["goal"],
+                            "additionalProperties":false
+                        }
+                    }
+                },
+                "additionalProperties":false
+            }),
+        ),
     ]
 });
 
@@ -650,6 +685,26 @@ static SUBAGENT_READONLY_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         .collect()
 });
 
+static SUBAGENT_TEST_ENDPOINT_SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+    def(
+        "test_endpoint",
+        RiskTier::NetworkActive,
+        "Send a bounded HTTP/1.1 or HTTP/2 request directly to an in-scope endpoint (or replay/mutate a Proxy history_id) and return status, timing, headers, and redacted body preview. Enforces Project::scope and active request budget.",
+        json!({
+            "type":"object",
+            "properties":{
+                "url":{"type":"string","description":"Full target URL (e.g. https://api.example.com/graphql). Optional when history_id is provided."},
+                "history_id":{"type":"integer","minimum":1,"description":"Optional 1-based HTTP Proxy history id to clone method/url/headers/body from before applying overrides."},
+                "method":{"type":"string","enum":["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"],"description":"HTTP method override (defaults to history method or GET)."},
+                "headers":{"type":"object","additionalProperties":{"type":"string"},"description":"Optional header overrides or additions."},
+                "body":{"type":"string","description":"Optional raw request body override (auto-updates Content-Length)."},
+                "redact_secrets":{"type":"boolean","default":true}
+            },
+            "additionalProperties":false
+        }),
+    )
+});
+
 pub fn all_tool_specs() -> &'static [ToolSpec] {
     &TOOL_SPECS
 }
@@ -658,8 +713,396 @@ pub fn readonly_subagent_tool_specs() -> &'static [ToolSpec] {
     &SUBAGENT_READONLY_SPECS
 }
 
+/// Returns the subagent tool list for the requested capability mode.
+pub fn subagent_tool_specs(allow_memory_write: bool, allow_network_test: bool) -> Vec<ToolSpec> {
+    let mut specs = SUBAGENT_READONLY_SPECS.clone();
+    if (allow_memory_write || allow_network_test)
+        && let Some(save_mem) = find_tool_spec("save_memory")
+    {
+        specs.push(save_mem.clone());
+    }
+    if allow_network_test {
+        specs.push(SUBAGENT_TEST_ENDPOINT_SPEC.clone());
+    }
+    specs
+}
+
 pub fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
     TOOL_SPECS.iter().find(|spec| spec.name == name)
+}
+
+fn validate_schema_node(path: &str, schema: &Value, depth: usize, errors: &mut Vec<String>) {
+    if depth > 8 {
+        errors.push(format!("{path}: schema nesting exceeds max depth 8"));
+        return;
+    }
+    let Some(obj) = schema.as_object() else {
+        errors.push(format!("{path}: schema node must be an object"));
+        return;
+    };
+    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
+        if !matches!(
+            ty,
+            "string" | "integer" | "number" | "boolean" | "array" | "object"
+        ) {
+            errors.push(format!("{path}: unsupported JSON type '{ty}'"));
+        }
+        if ty == "array" {
+            match obj.get("items") {
+                Some(items) => validate_schema_node(&format!("{path}[]"), items, depth + 1, errors),
+                None => errors.push(format!(
+                    "{path}: array property must define 'items' for strict providers"
+                )),
+            }
+        }
+        if ty == "object" {
+            if let Some(props_val) = obj.get("properties") {
+                let Some(props) = props_val.as_object() else {
+                    errors.push(format!("{path}: schema.properties must be an object"));
+                    return;
+                };
+                if let Some(req) = obj.get("required") {
+                    let Some(req_arr) = req.as_array() else {
+                        errors.push(format!("{path}: schema.required must be an array"));
+                        return;
+                    };
+                    for r in req_arr {
+                        let Some(key) = r.as_str() else {
+                            errors.push(format!("{path}: schema.required entries must be strings"));
+                            continue;
+                        };
+                        if !props.contains_key(key) {
+                            errors.push(format!(
+                                "{path}: required field '{key}' missing from schema.properties"
+                            ));
+                        }
+                    }
+                }
+                for (pkey, pval) in props {
+                    validate_schema_node(&format!("{path}.{pkey}"), pval, depth + 1, errors);
+                }
+            }
+            if let Some(ap) = obj.get("additionalProperties")
+                && ap.is_object()
+            {
+                validate_schema_node(&format!("{path}.*"), ap, depth + 1, errors);
+            }
+        }
+        if matches!(ty, "integer" | "number")
+            && let (Some(min), Some(max)) = (
+                obj.get("minimum").and_then(Value::as_f64),
+                obj.get("maximum").and_then(Value::as_f64),
+            )
+            && min > max
+        {
+            errors.push(format!("{path}: minimum ({min}) > maximum ({max})"));
+        }
+    } else if !obj.contains_key("enum") {
+        errors.push(format!("{path}: property must define 'type' or 'enum'"));
+    }
+    if let Some(en) = obj.get("enum")
+        && en.as_array().is_none_or(|a| a.is_empty())
+    {
+        errors.push(format!("{path}: enum must be a non-empty array"));
+    }
+}
+
+/// Validates that every [`ToolSpec`] in `specs` has a unique provider-safe name,
+/// non-empty description, well-formed recursive JSON Schema object, and serializes
+/// cleanly for all model wire formats (`Format::Chat`, `Format::Messages`, `Format::Responses`).
+pub fn validate_tool_registry(specs: &[ToolSpec]) -> Result<(), Vec<String>> {
+    use std::collections::HashSet;
+    let mut errors = Vec::new();
+    let mut seen = HashSet::with_capacity(specs.len());
+
+    for spec in specs {
+        let name = spec.name;
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            errors.push(format!(
+                "tool '{name}': name must be 1..=64 ASCII [a-z0-9_] chars for provider compatibility"
+            ));
+        }
+        if !seen.insert(name) {
+            errors.push(format!("tool '{name}': duplicate tool name"));
+        }
+        if spec.description.trim().is_empty() {
+            errors.push(format!("tool '{name}': description cannot be empty"));
+        }
+        if spec.schema.get("type").and_then(Value::as_str) != Some("object") {
+            errors.push(format!("tool '{name}': top-level schema.type must be 'object'"));
+        }
+        if !spec.schema.get("properties").is_some_and(Value::is_object) {
+            errors.push(format!("tool '{name}': schema.properties must be an object"));
+            continue;
+        }
+        validate_schema_node(&format!("tool '{name}'"), &spec.schema, 0, &mut errors);
+    }
+
+    for fmt in [Format::Chat, Format::Messages, Format::Responses] {
+        let formatted = format_tools_for(fmt, specs);
+        if formatted.len() != specs.len() {
+            errors.push(format!(
+                "format_tools_for({fmt:?}): length mismatch ({} != {})",
+                formatted.len(),
+                specs.len()
+            ));
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn suggest_similar_tools<'a>(unknown: &str, specs: &'a [ToolSpec]) -> Vec<&'a str> {
+    let u_lc = unknown.to_ascii_lowercase();
+    if u_lc.starts_with("multi_agent_v1__")
+        || matches!(
+            u_lc.as_str(),
+            "spawn_agent" | "wait_agent" | "close_agent" | "send_input"
+        )
+        && specs.iter().any(|s| s.name == "delegate_pentest_task")
+    {
+        return vec!["delegate_pentest_task"];
+    }
+    let tokens: Vec<&str> = u_lc
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .collect();
+    let mut scored: Vec<(usize, &str)> = specs
+        .iter()
+        .filter_map(|s| {
+            let s_lc = s.name.to_ascii_lowercase();
+            let mut score = 0usize;
+            if s_lc.contains(&u_lc) || u_lc.contains(&s_lc) {
+                score += 5;
+            }
+            for t in &tokens {
+                if s_lc.contains(t) {
+                    score += 2;
+                }
+            }
+            (score > 0).then_some((score, s.name))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    scored.into_iter().take(4).map(|(_, name)| name).collect()
+}
+
+/// Validates a model's [`ToolCallRequest`] against `active_specs` (the tools
+/// currently available to that model in its active phase/role). Returns clear
+/// available-tool guidance and close-match suggestions when an invalid or
+/// unavailable tool is selected.
+pub fn validate_tool_call_against_registry<'a>(
+    call: &ToolCallRequest,
+    active_specs: &'a [ToolSpec],
+) -> Result<&'a ToolSpec, String> {
+    let Some(spec) = active_specs.iter().find(|s| s.name == call.name) else {
+        let available = active_specs
+            .iter()
+            .map(|s| s.name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suggestions = suggest_similar_tools(&call.name, active_specs);
+        let hint = if suggestions.is_empty() {
+            String::new()
+        } else {
+            format!(" Closest match: {}.", suggestions.join(", "))
+        };
+        if call.name.starts_with("multi_agent_v1__")
+            || matches!(
+                call.name.as_str(),
+                "spawn_agent" | "wait_agent" | "close_agent" | "send_input"
+            )
+        {
+            return Err(format!(
+                "Native CLI multi-agent tool '{}' does not exist in Kibo.{hint} Available tools: [{available}].",
+                call.name
+            ));
+        }
+        return Err(format!(
+            "Unknown or unavailable tool '{}' in current mode.{hint} Available tools: [{available}].",
+            call.name
+        ));
+    };
+
+    let empty_obj = json!({});
+    let args = if call.arguments.is_null() {
+        &empty_obj
+    } else {
+        &call.arguments
+    };
+    validate_tool_arguments(spec, args)?;
+    Ok(spec)
+}
+
+/// Recursively validates `args` against `spec.schema` (typed JSON schema: object,
+/// string `minLength`, integer/number `minimum`/`maximum`, array `minItems`/`items`,
+/// `enum`, `required`, and `additionalProperties`) without echoing raw secret values.
+pub fn validate_tool_arguments(spec: &ToolSpec, args: &Value) -> Result<(), String> {
+    let mut issues = Vec::new();
+    validate_value_against_schema(spec.name, args, &spec.schema, 0, &mut issues);
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        issues.truncate(5);
+        Err(issues.join("; "))
+    }
+}
+
+fn validate_value_against_schema(
+    path: &str,
+    value: &Value,
+    schema: &Value,
+    depth: usize,
+    issues: &mut Vec<String>,
+) {
+    if issues.len() >= 5 {
+        return;
+    }
+    if depth > 8 {
+        issues.push(format!("{path}: argument nesting exceeds max depth 8."));
+        return;
+    }
+    let Some(s_obj) = schema.as_object() else {
+        return;
+    };
+    if let Some(expected) = s_obj.get("type").and_then(Value::as_str) {
+        let type_ok = match expected {
+            "string" => value.is_string(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            "array" => value.is_array(),
+            "object" => value.is_object(),
+            _ => true,
+        };
+        if !type_ok {
+            issues.push(format!("{path}: invalid_type({expected})"));
+            return;
+        }
+    }
+    if let Some(enum_vals) = s_obj.get("enum").and_then(Value::as_array)
+        && !enum_vals.contains(value)
+    {
+        let allowed = enum_vals
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("|");
+        issues.push(format!(
+            "{path}: invalid enum value; expected one of [{allowed}]."
+        ));
+    }
+    if let Some(s) = value.as_str()
+        && let Some(min_len) = s_obj.get("minLength").and_then(Value::as_u64)
+        && (s.chars().count() as u64) < min_len
+    {
+        issues.push(format!(
+            "{path}: string length must be >= {min_len} character(s)."
+        ));
+    }
+    if (value.is_i64() || value.is_u64() || value.is_number())
+        && let Some(num) = value.as_f64()
+    {
+        if let Some(min) = s_obj.get("minimum").and_then(Value::as_f64)
+            && num < min
+        {
+            issues.push(format!("{path}: value must be >= {min}."));
+        }
+        if let Some(max) = s_obj.get("maximum").and_then(Value::as_f64)
+            && num > max
+        {
+            issues.push(format!("{path}: value must be <= {max}."));
+        }
+    }
+    if let Some(arr) = value.as_array() {
+        if let Some(min_items) = s_obj.get("minItems").and_then(Value::as_u64)
+            && (arr.len() as u64) < min_items
+        {
+            issues.push(format!(
+                "{path}: array must contain at least {min_items} item(s)."
+            ));
+        }
+        if let Some(item_schema) = s_obj.get("items") {
+            for (idx, item) in arr.iter().enumerate() {
+                if issues.len() >= 5 {
+                    break;
+                }
+                validate_value_against_schema(
+                    &format!("{path}[{idx}]"),
+                    item,
+                    item_schema,
+                    depth + 1,
+                    issues,
+                );
+            }
+        }
+    }
+    if let Some(obj) = value.as_object() {
+        if let Some(required) = s_obj.get("required").and_then(Value::as_array) {
+            for req in required.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(req) {
+                    issues.push(format!("{path}: missing required parameter '{req}'."));
+                }
+            }
+        }
+        let props = s_obj.get("properties").and_then(Value::as_object);
+        match s_obj.get("additionalProperties") {
+            Some(Value::Bool(false)) => {
+                if let Some(props) = props {
+                    for key in obj.keys() {
+                        if !props.contains_key(key) {
+                            let allowed = props.keys().cloned().collect::<Vec<_>>().join(", ");
+                            issues.push(format!(
+                                "{path}.<field>: unexpected_property (allowed: [{allowed}])"
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(ap_schema @ Value::Object(_)) => {
+                for (key, val) in obj {
+                    if issues.len() >= 5 {
+                        break;
+                    }
+                    if props.is_none_or(|p| !p.contains_key(key)) {
+                        validate_value_against_schema(
+                            &format!("{path}.{key}"),
+                            val,
+                            ap_schema,
+                            depth + 1,
+                            issues,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(props) = props {
+            for (key, val) in obj {
+                if issues.len() >= 5 {
+                    break;
+                }
+                if let Some(prop_schema) = props.get(key) {
+                    validate_value_against_schema(
+                        &format!("{path}.{key}"),
+                        val,
+                        prop_schema,
+                        depth + 1,
+                        issues,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Format tool schemas for the selected wire protocol.
@@ -794,8 +1237,8 @@ mod tests {
         let specs = all_tool_specs();
         assert_eq!(
             specs.len(),
-            29,
-            "agent chat should expose memory + proxy + repeater + group + intruder + skill tools"
+            30,
+            "agent chat should expose memory + proxy + repeater + group + intruder + skill + subagent delegation tools"
         );
         let mut seen = HashSet::new();
         for spec in specs {
@@ -924,5 +1367,119 @@ mod tests {
         );
         let parsed: Value = serde_json::from_str(&capped).expect("valid JSON");
         assert_eq!(parsed["truncated"], true);
+    }
+
+    #[test]
+    fn tool_registry_validator_accepts_all_catalogs_and_guides_model_selection() {
+        validate_tool_registry(all_tool_specs()).expect("main tool registry valid");
+        validate_tool_registry(readonly_subagent_tool_specs())
+            .expect("readonly subagent registry valid");
+        validate_tool_registry(&subagent_tool_specs(true, false))
+            .expect("memory_write subagent registry valid");
+        validate_tool_registry(&subagent_tool_specs(true, true))
+            .expect("active_test subagent registry valid");
+
+        // Unknown tool returns close match + available tool names.
+        let bad_call = ToolCallRequest {
+            id: "v1".into(),
+            name: "search_proxy".into(),
+            arguments: json!({"query": "login"}),
+        };
+        let err = validate_tool_call_against_registry(&bad_call, all_tool_specs()).unwrap_err();
+        assert!(err.contains("search_http_proxy"), "{err}");
+        assert!(err.contains("Available tools:"), "{err}");
+
+        // Invalid enum value is caught before dispatch.
+        let bad_enum = ToolCallRequest {
+            id: "v2".into(),
+            name: "delegate_pentest_task".into(),
+            arguments: json!({"mode": "bogus", "goal": "test"}),
+        };
+        let err_enum =
+            validate_tool_call_against_registry(&bad_enum, all_tool_specs()).unwrap_err();
+        assert!(err_enum.contains("readonly|memory_write|active_test"), "{err_enum}");
+
+        // Valid call passes.
+        let ok_call = ToolCallRequest {
+            id: "v3".into(),
+            name: "search_http_proxy".into(),
+            arguments: json!({"query": "graphql"}),
+        };
+        assert_eq!(
+            validate_tool_call_against_registry(&ok_call, all_tool_specs())
+                .unwrap()
+                .name,
+            "search_http_proxy"
+        );
+
+        // Typed bounds: minLength, integer minimum/maximum, array minItems/items, nested object, additionalProperties.
+        let empty_query = ToolCallRequest {
+            id: "v4".into(),
+            name: "search_http_proxy".into(),
+            arguments: json!({"query": ""}),
+        };
+        assert!(
+            validate_tool_call_against_registry(&empty_query, all_tool_specs())
+                .unwrap_err()
+                .contains("minLength")
+                || validate_tool_call_against_registry(&empty_query, all_tool_specs())
+                    .unwrap_err()
+                    .contains(">= 1")
+        );
+
+        let zero_id = ToolCallRequest {
+            id: "v5".into(),
+            name: "get_http_full".into(),
+            arguments: json!({"id": 0}),
+        };
+        assert!(
+            validate_tool_call_against_registry(&zero_id, all_tool_specs())
+                .unwrap_err()
+                .contains(">= 1")
+        );
+
+        let bad_array_item = ToolCallRequest {
+            id: "v6".into(),
+            name: "create_repeater_group".into(),
+            arguments: json!({"tab_ids": [1, 0]}),
+        };
+        assert!(
+            validate_tool_call_against_registry(&bad_array_item, all_tool_specs())
+                .unwrap_err()
+                .contains("tab_ids[1]")
+        );
+
+        let bad_nested_task = ToolCallRequest {
+            id: "v7".into(),
+            name: "delegate_pentest_task".into(),
+            arguments: json!({"tasks": [{"role": "Analyst"}]}),
+        };
+        assert!(
+            validate_tool_call_against_registry(&bad_nested_task, all_tool_specs())
+                .unwrap_err()
+                .contains("missing required parameter 'goal'")
+        );
+
+        let bad_attrs = ToolCallRequest {
+            id: "v8".into(),
+            name: "save_memory".into(),
+            arguments: json!({"target": "example.test", "attrs": {"count": 42}}),
+        };
+        assert!(
+            validate_tool_call_against_registry(&bad_attrs, all_tool_specs())
+                .unwrap_err()
+                .contains("attrs.count")
+        );
+
+        let bad_nested_enum = ToolCallRequest {
+            id: "v9".into(),
+            name: "configure_intruder".into(),
+            arguments: json!({"id": 1, "options": {"redirects": "invalid_policy"}}),
+        };
+        assert!(
+            validate_tool_call_against_registry(&bad_nested_enum, all_tool_specs())
+                .unwrap_err()
+                .contains("never|onsite|inscope|always")
+        );
     }
 }

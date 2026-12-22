@@ -1069,12 +1069,12 @@ impl State {
                     s.editor = text_editor::Content::new();
                 }
                 let home = self.storage.home.clone();
-                if s.compact_agent_context(home.as_ref()) {
+                if s.compact_agent_context_manual(home.as_ref()) {
                     s.status =
                         "Agent tool context compacted safely (tool pairs & evidence preserved)."
                             .into();
                 } else {
-                    s.status = "Agent context is already within budget.".into();
+                    s.status = "Agent context is already minimal.".into();
                 }
             }
             "memory" | "skills" | "refine" => {
@@ -1393,6 +1393,14 @@ impl State {
                             }
                             s.strict_verify = super::pentest::preset_uses_strict_verify(first);
                             s.record.plan.goals.push(goal);
+                            s.mark_goal_started();
+                            let max_r = kibo::agents::runtime::PENTEST_WORKFLOW_ROUNDS;
+                            s.workflow_store.reset_for_goal(
+                                s.phase_guard.phase,
+                                s.phase_guard.recon.current_stage,
+                                target_url.unwrap_or(""),
+                                max_r,
+                            );
                             let prompt = if let Some(p) = preset_proc {
                                 let target_line = target_url
                                     .map(|u| format!("\nAuthorized Target URL: {u}\n"))
@@ -1482,6 +1490,13 @@ impl State {
                         s.workflow_active = true;
                         s.strict_verify = super::pentest::preset_uses_strict_verify(args);
                         s.record.plan.goals.push(goal);
+                        s.mark_goal_started();
+                        s.workflow_store.reset_for_goal(
+                            s.phase_guard.phase,
+                            s.phase_guard.recon.current_stage,
+                            "",
+                            kibo::agents::runtime::PENTEST_WORKFLOW_ROUNDS,
+                        );
                         if let Some(p) = preset_proc {
                             s.editor = text_editor::Content::with_text(&format!(
                                 "Execute workflow `{}` using Kibo internal tools:\n\n{}",
@@ -1526,8 +1541,13 @@ impl State {
         }
         let mut tasks = Vec::new();
         if save {
-            if name == "workflow" {
+            if matches!(name, "workflow" | "goal") {
                 tasks.push(self.save_workflow_goals(self.index));
+                if let Some(session) = self.sessions.get_mut(self.index)
+                    && session.record.plan.goals.last().is_some_and(|g| g.ended())
+                {
+                    session.workflow_active = false;
+                }
             }
             tasks.push(self.publish_library(self.index));
             if matches!(name, "memory" | "compact" | "clear" | "goal" | "refine") {

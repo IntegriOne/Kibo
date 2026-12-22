@@ -156,9 +156,10 @@ impl PerformanceLog {
             return Ok(());
         }
         let (stop, rx) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("performance-log".into())
-            .spawn(move || {
+        let worker = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Service,
+            "performance-log",
+            move || {
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     rx.recv_timeout(Duration::from_secs(60))
                 {

@@ -172,9 +172,11 @@ impl FreezeWatch {
         });
         let locations = Locations(state.clone());
         let (stop, rx) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("freeze-watch".into())
-            .spawn(move || watch(state, app_home, rx))?;
+        let worker = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Service,
+            "freeze-watch",
+            move || watch(state, app_home, rx),
+        )?;
         Ok(Self {
             locations,
             stop,

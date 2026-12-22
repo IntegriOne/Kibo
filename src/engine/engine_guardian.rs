@@ -121,9 +121,10 @@ pub fn supervise_with_descendants(
     let mut owned = OwnedChild(child);
     let child = &mut owned.0;
     let (lifetime, closed) = mpsc::channel::<()>();
-    thread::Builder::new()
-        .name("parent-pipe".into())
-        .spawn(move || {
+    crate::core::resource_pool::spawn_managed(
+        crate::core::resource_pool::ThreadClass::Service,
+        "parent-pipe",
+        move || {
             let mut buffer = [0u8; 256];
             loop {
                 match pipe.read(&mut buffer) {

@@ -9,7 +9,7 @@ Kibo is structured as a single-binary pure-Rust desktop application (`src/iced_u
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                     Desktop UI Shell (iced 0.14)                        │
-│  src/iced_ui/  — 14 tabs, dockable Chat, MCP panel                      │
+│  src/iced_ui/  — 15 tabs, dockable Chat, MCP panel                      │
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │
 ┌───────────────────────────────▼─────────────────────────────────────────┐
@@ -39,7 +39,7 @@ Kibo is structured as a single-binary pure-Rust desktop application (`src/iced_u
 
 ---
 
-## 2. Desktop UI Tabs (14)
+## 2. Desktop UI Tabs (15)
 
 Defined by `enum Tab` in `src/iced_ui/main.rs`:
 
@@ -54,9 +54,10 @@ Defined by `enum Tab` in `src/iced_ui/main.rs`:
 9. `Comparer` — Byte and text diffing
 10. `Logger` — Workspace traffic/tool event log
 11. `Organizer` — Saved items and triage annotations
-12. `Mcp` — Loopback MCP server configuration, bearer token, scope & active-HTTP controls
-13. `Discover` — Content discovery and spidering UI
-14. `Chat` — Dockable native AI agent & text chat workspace
+12. [`Extensions`](extensions/README.md) — Session-only folder list and extension management UI
+13. `Mcp` — Loopback MCP server configuration, bearer token, scope & active-HTTP controls
+14. `Discover` — Content discovery and spidering UI
+15. `Chat` — Dockable native AI agent & text chat workspace
 
 ---
 

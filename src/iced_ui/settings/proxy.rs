@@ -252,7 +252,10 @@ impl State {
         let password = std::mem::take(&mut bundle.password);
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
+                kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "ui-settings-proxy-io",
+                    move || {
                     CustomCertificate::load(&path, &password.0).map_err(|e| e.to_string())
                 })
                 .await
@@ -1637,6 +1640,7 @@ impl App {
         } else {
             Task::none()
         };
+        let web_sync_task = self.schedule_web_memory_autosync(added.clone(), &updated);
         // Local delivery has already made both decisions. Only imports use
         // queue_local_history, otherwise Forward would prompt twice.
         if !added.is_empty() {
@@ -1665,6 +1669,7 @@ impl App {
             panes,
             self.sync_frame_windows(),
             passive_task,
+            web_sync_task,
         ])
     }
 }

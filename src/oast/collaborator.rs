@@ -8,7 +8,7 @@ use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Default polling interval in milliseconds.
@@ -215,7 +215,10 @@ impl Collaborator {
         let status = Arc::clone(&self.status);
         let poll_signal = Arc::clone(&self.poll_signal);
 
-        let handle = thread::spawn(move || {
+        let handle = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Service,
+            "kibo-collaborator-poll",
+            move || {
             while running.load(Ordering::Acquire) {
                 if let Err(err) = poll_once(&client_ref, &running, &interactions, &listeners) {
                     if !running.load(Ordering::Acquire) {
@@ -241,7 +244,9 @@ impl Collaborator {
                     *triggered = false;
                 }
             }
-        });
+        },
+        )
+        .map_err(|e| format!("could not start collaborator poller thread: {e}"))?;
 
         if let Ok(mut guard) = self.poller.lock() {
             *guard = Some(handle);

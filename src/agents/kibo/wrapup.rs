@@ -21,9 +21,30 @@ use super::terminal::{
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
+/// Honest run completion state distinguishing full finish from partial or
+/// interrupted work so open goals/intents never look fully completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KiboCompletionStatus {
+    Complete,
+    Partial,
+    Incomplete,
+}
+
+impl KiboCompletionStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KiboWrapupReport {
     pub reason: KiboTerminalReason,
+    pub completion_status: KiboCompletionStatus,
     pub cancel_cause_code: Option<String>,
     pub objective: String,
     pub turns: usize,
@@ -60,7 +81,7 @@ pub fn build_wrapup(
     egress: &KiboEgressLog,
     scope_key: &str,
 ) -> KiboWrapupReport {
-    let (summary_line, mut markdown) = terminal_markdown(&KiboTerminalSummary {
+    let (mut summary_line, mut markdown) = terminal_markdown(&KiboTerminalSummary {
         reason,
         cancel_cause,
         stop_reason,
@@ -75,16 +96,32 @@ pub fn build_wrapup(
     });
 
     let progress = KiboProgress::compute(goals, intents, frontier);
+    let open_hypotheses = hypotheses.open().len();
+    let frontier_pending = frontier.pending();
+    let goals_unmet = goals.unmet().len();
+    let completion_status = if reason != KiboTerminalReason::Completed {
+        KiboCompletionStatus::Incomplete
+    } else if goals_unmet > 0 || frontier_pending > 0 || open_hypotheses > 0 {
+        KiboCompletionStatus::Partial
+    } else {
+        KiboCompletionStatus::Complete
+    };
+    if completion_status == KiboCompletionStatus::Partial {
+        summary_line.push_str(" [partial: open work remains]");
+    }
     let _ = writeln!(
         markdown,
-        "\n### Settlement\n\n{}",
+        "\n### Settlement\n\nStatus: {}\n{}",
+        completion_status.label(),
         settlement_body(
             goals, findings, facts, hypotheses, ledger, frontier, egress, &progress, scope_key
         )
     );
+    let markdown = crate::agents::automation::redact_secrets_unbounded(&markdown, "");
 
     KiboWrapupReport {
         reason,
+        completion_status,
         cancel_cause_code: cancel_cause.map(|c| c.code().to_owned()),
         objective: objective.to_owned(),
         turns,
@@ -92,9 +129,9 @@ pub fn build_wrapup(
         markdown,
         reportable_findings: findings.reportable().len(),
         facts_recorded: facts.len(),
-        open_hypotheses: hypotheses.open().len(),
-        frontier_pending: frontier.pending(),
-        goals_unmet: goals.unmet().len(),
+        open_hypotheses,
+        frontier_pending,
+        goals_unmet,
     }
 }
 
@@ -270,6 +307,7 @@ mod tests {
             "task-1",
         );
         assert_eq!(report.reason, KiboTerminalReason::Timeout);
+        assert_eq!(report.completion_status, KiboCompletionStatus::Incomplete);
         assert_eq!(
             report.cancel_cause_code.as_deref(),
             Some("budget_exhausted")
@@ -319,6 +357,9 @@ mod tests {
             intent_status_for(report.reason),
             KiboIntentStatus::Completed
         );
+        assert_eq!(report.completion_status, KiboCompletionStatus::Partial);
+        assert!(report.summary_line.contains("[partial: open work remains]"));
+        assert!(report.markdown.contains("Status: partial"));
         assert!(report.cancel_cause_code.is_none());
         assert!(report.summary_line.contains("terminal state completed"));
     }

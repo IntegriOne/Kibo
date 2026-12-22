@@ -28,6 +28,14 @@ impl Session {
     }
 
     fn request_bytes(&self, incoming: usize) -> usize {
+        if !self.plain() && !self.agent_turns.is_empty() {
+            return self
+                .agent_turns
+                .iter()
+                .map(kibo::agents::tools::ChatTurn::byte_len)
+                .fold(0usize, usize::saturating_add)
+                .saturating_add(incoming);
+        }
         let (base, start) = if self.plain() {
             (
                 self.record.summary.len() + self.objective().len(),

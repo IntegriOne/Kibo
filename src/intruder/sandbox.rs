@@ -27,7 +27,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
 };
 
 /// CLI flag passed to `kibo` to launch in isolated Intruder worker mode
@@ -268,10 +267,12 @@ pub fn spawn_sandboxed_attack(
         guard: Mutex::new(Some(launched.guard)),
     });
     let io_handle = Arc::clone(&handle);
-    if thread::Builder::new()
-        .name(format!("intruder-sandbox-io-{}", handle.pid))
-        .spawn(move || pump_worker_events(reader, &sink, &io_handle))
-        .is_err()
+    if crate::core::resource_pool::spawn_managed(
+        crate::core::resource_pool::ThreadClass::Service,
+        format!("intruder-sandbox-io-{}", handle.pid),
+        move || pump_worker_events(reader, &sink, &io_handle),
+    )
+    .is_err()
     {
         handle.stop();
         return Err("failed spawning intruder sandbox I/O reader thread".to_owned());
@@ -383,9 +384,10 @@ pub fn run_worker_host() -> i32 {
 
     // Dedicated control reader thread in the subprocess listens for live Pause / Resume / Stop.
     let ctrl_engine = Arc::clone(&engine);
-    if thread::Builder::new()
-        .name("intruder-worker-ctrl".to_owned())
-        .spawn(move || {
+    if crate::core::resource_pool::spawn_managed(
+        crate::core::resource_pool::ThreadClass::Service,
+        "intruder-worker-ctrl",
+        move || {
             let mut reader = io::stdin().lock();
             while let Ok(Some(cmd)) = read_frame::<_, WorkerCommand>(&mut reader) {
                 match cmd {

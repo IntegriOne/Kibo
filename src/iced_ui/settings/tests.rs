@@ -59,7 +59,7 @@ fn pages_reuse_one_independent_window_and_filter_by_owner() {
     send(&mut app, Event::Open(Page::Proxy));
     let id = app.settings.id.unwrap();
     assert_ne!(id, app.main_window);
-    assert_eq!(Page::ALL.len(), 27);
+    assert_eq!(Page::ALL.len(), 28);
     for &page in Page::ALL {
         send(&mut app, Event::Open(page));
         assert_eq!(app.settings.id, Some(id));

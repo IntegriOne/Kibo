@@ -1,0 +1,87 @@
+{
+  "format": 1,
+  "api": "kibo:lab/views@1",
+  "id": "local.workshop",
+  "name": "Workshop Planner",
+  "version": "1.0.0",
+  "permissions": [],
+  "tab": {
+    "id": "main",
+    "title": "Workshop",
+    "views": [
+      {
+        "id": "overview",
+        "title": "Session",
+        "root": {
+          "type": "column",
+          "children": [
+            { "type": "text", "style": "heading", "value": "Studio workshop" },
+            { "type": "text", "style": "caption", "value": "Track arrivals and prepare the room for a group session." },
+            {
+              "type": "split",
+              "children": [
+                {
+                  "type": "panel",
+                  "title": "Attendance",
+                  "children": [
+                    { "type": "number", "id": "people", "label": "Guests checked in", "value": 6, "max": 12 },
+                    { "type": "progress", "target": "people" },
+                    {
+                      "type": "row",
+                      "children": [
+                        { "type": "button", "id": "add", "label": "Check in", "action": { "type": "adjust", "target": "people", "by": 1 } },
+                        { "type": "button", "id": "undo", "label": "Undo", "action": { "type": "adjust", "target": "people", "by": -1 } }
+                      ]
+                    },
+                    { "type": "input", "id": "note", "label": "Session name", "value": "Introduction to bookbinding" }
+                  ]
+                },
+                {
+                  "type": "panel",
+                  "title": "Room setup",
+                  "children": [
+                    { "type": "checkbox", "id": "chairs", "label": "Set out twelve chairs", "checked": true },
+                    { "type": "checkbox", "id": "tools", "label": "Place tools at each table" },
+                    { "type": "checkbox", "id": "show", "label": "Show materials list", "checked": true },
+                    {
+                      "type": "when",
+                      "target": "show",
+                      "children": [
+                        { "type": "markdown", "value": "**For each guest**\n\n- Six sheets of paper\n- A length of cotton thread\n- One folded cover" }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            { "type": "button", "id": "plan", "label": "View agenda", "action": { "type": "open", "view": "notes" } }
+          ]
+        }
+      },
+      {
+        "id": "notes",
+        "title": "Agenda",
+        "root": {
+          "type": "panel",
+          "title": "Facilitator notes",
+          "children": [
+            { "type": "markdown", "value": "## A 45-minute session\n\n1. **Welcome** the group and demonstrate the fold.\n2. Sew the spine in pairs.\n3. Share the finished books.\n\n> Leave the last five minutes for questions." },
+            { "type": "select", "id": "mode", "label": "Show", "options": ["Reminder", "Schedule"], "value": "Reminder" },
+            { "type": "when", "target": "mode", "equals": "Reminder", "children": [
+              { "type": "input", "id": "note", "label": "Reminder", "value": "Bring a sample book." },
+              { "type": "button", "id": "clear", "label": "Clear reminder", "action": { "type": "clear", "target": "note" } }
+            ] },
+            { "type": "when", "target": "mode", "equals": "Schedule", "children": [
+              { "type": "table", "id": "schedule", "columns": ["Time", "Activity"], "rows": [
+                ["09:00", "Welcome and demonstration"],
+                ["09:10", "Sew the spine"],
+                ["09:35", "Show finished books"],
+                ["09:40", "Questions"]
+              ] }
+            ] }
+          ]
+        }
+      }
+    ]
+  }
+}

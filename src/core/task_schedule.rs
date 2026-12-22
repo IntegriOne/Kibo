@@ -328,9 +328,10 @@ impl ScheduleWorker {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
-        let handle = thread::Builder::new()
-            .name("task-schedule".into())
-            .spawn(move || {
+        let handle = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Service,
+            "task-schedule",
+            move || {
                 let mut last = Local::now().naive_local();
                 while !signal.load(Ordering::Acquire) {
                     thread::park_timeout(Duration::from_secs(30));

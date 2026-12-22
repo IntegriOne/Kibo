@@ -331,9 +331,7 @@ fn download_http_to_file(
     progress: &mut dyn FnMut(&str, i64, i64),
     cancelled: &AtomicBool,
 ) -> io::Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = crate::core::resource_pool::shared_io_runtime()?;
     rt.block_on(download_async(url_str, dest, step, progress, cancelled))
 }
 
@@ -408,7 +406,7 @@ async fn download_async(
             let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
                 .await
                 .map_err(|e| io::Error::other(format!("HTTP handshake failed: {e}")))?;
-            tokio::spawn(async move {
+            crate::core::resource_pool::spawn_async_managed(async move {
                 let _ = conn.await;
             });
             sender
@@ -419,7 +417,7 @@ async fn download_async(
             let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
                 .await
                 .map_err(|e| io::Error::other(format!("HTTP handshake failed: {e}")))?;
-            tokio::spawn(async move {
+            crate::core::resource_pool::spawn_async_managed(async move {
                 let _ = conn.await;
             });
             sender

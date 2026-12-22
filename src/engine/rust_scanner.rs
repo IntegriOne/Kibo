@@ -271,9 +271,10 @@ impl LiveScanHandle {
         } else {
             format!("kibo-rust-scan-{id}")
         };
-        let thread = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
+        let thread = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Cpu,
+            thread_name,
+            move || {
                 if uses_external_scanner {
                     let mut runner = LiveRunner {
                         id,
@@ -1631,9 +1632,11 @@ impl<'a> NativeRunner<'a> {
                 let req_count_ref = &requests_sent;
                 let preview_ref = &latest_preview_url;
                 let worker_pacer = Arc::clone(&pacer);
-                if let Ok(handle) = thread::Builder::new()
-                    .name(format!("kibo-crawl-{run_id}-w{wid}"))
-                    .spawn_scoped(s, move || {
+                if let Ok(handle) = crate::core::resource_pool::spawn_managed_scoped(
+                    s,
+                    crate::core::resource_pool::ThreadClass::Io,
+                    format!("kibo-crawl-{run_id}-w{wid}"),
+                    move || {
                         let mut engine = EngineGuard(crawl_engine_for(
                             crawl_engine_kind,
                             CrawlEngineContext {
@@ -1952,9 +1955,11 @@ impl<'a> NativeRunner<'a> {
                     let preview_ref = &latest_preview_url;
                     let crawl_done_ref = &crawl_done;
                     let ports = cdp_ports.clone();
-                    thread::Builder::new()
-                        .name(format!("kibo-crawl-watch-{run_id}"))
-                        .spawn_scoped(s, move || {
+                    crate::core::resource_pool::spawn_managed_scoped(
+                        s,
+                        crate::core::resource_pool::ThreadClass::Service,
+                        format!("kibo-crawl-watch-{run_id}"),
+                        move || {
                             let mut watch = super::crawl_watch::LiveBrowserWatch::default();
                             let mut last_shot_at: Option<Instant> = None;
                             let hold =

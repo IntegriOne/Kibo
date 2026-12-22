@@ -688,8 +688,15 @@ impl EntropyPool {
     }
 }
 
-/// The Iced panel exposes text conversions in isolation from the open project.
+/// Only these pure conversions may run on the isolated local text listener.
 pub const TEXT_TOOLS: [&str; 4] = ["url_encode", "url_decode", "base64_encode", "base64_decode"];
+
+/// The same catalog is used for desktop disclosure and MCP discovery.
+pub fn tool_catalog(text_only: bool) -> impl Iterator<Item = &'static ToolDef> {
+    TOOLS
+        .iter()
+        .filter(move |tool| !text_only || TEXT_TOOLS.contains(&tool.name))
+}
 
 pub struct McpServer {
     text_only: bool,
@@ -747,6 +754,7 @@ impl McpServer {
         Self::new_offline(context, bridge).listen(port)
     }
 
+    /// Local text conversions accept no project state and require no client credentials.
     pub fn bind_text_tools(port: u16, listener: ToolCallListener) -> io::Result<Arc<Self>> {
         let context = SuiteContext::new(Arc::default())?;
         let mut server = Self::new_offline(Arc::new(context), Arc::new(DefaultMcpBridge));
@@ -766,9 +774,10 @@ impl McpServer {
         for index in 0..WORKER_COUNT {
             let rx_clone = Arc::clone(&shared_rx);
             let srv = Arc::clone(&server);
-            let handle = thread::Builder::new()
-                .name(format!("mcp-worker-{index}"))
-                .spawn(move || {
+            let handle = crate::core::resource_pool::spawn_managed(
+                crate::core::resource_pool::ThreadClass::Service,
+                format!("mcp-worker-{index}"),
+                move || {
                     loop {
                         let stream = {
                             let guard = rx_clone.lock().unwrap_or_else(|e| e.into_inner());
@@ -784,9 +793,10 @@ impl McpServer {
         }
 
         let accept_srv = Arc::clone(&server);
-        let accept_handle = thread::Builder::new()
-            .name("mcp-accept".to_string())
-            .spawn(move || {
+        let accept_handle = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Service,
+            "mcp-accept",
+            move || {
                 while !accept_srv.stop_flag.load(Ordering::Acquire) {
                     match tcp.accept() {
                         Ok((stream, _)) => {
@@ -913,15 +923,17 @@ impl McpServer {
             Self::drain_small_body(&mut reader, &headers);
             return;
         }
-        let expected_auth = format!("Bearer {}", self.token);
-        let actual_auth = headers
-            .get("authorization")
-            .map(String::as_str)
-            .unwrap_or_default();
-        if !constant_time_eq(expected_auth.as_bytes(), actual_auth.as_bytes()) {
-            self.write_http(&mut stream, 401, &[("WWW-Authenticate", "Bearer")], None);
-            Self::drain_small_body(&mut reader, &headers);
-            return;
+        if !self.text_only {
+            let expected_auth = format!("Bearer {}", self.token);
+            let actual_auth = headers
+                .get("authorization")
+                .map(String::as_str)
+                .unwrap_or_default();
+            if !constant_time_eq(expected_auth.as_bytes(), actual_auth.as_bytes()) {
+                self.write_http(&mut stream, 401, &[("WWW-Authenticate", "Bearer")], None);
+                Self::drain_small_body(&mut reader, &headers);
+                return;
+            }
         }
         if method != "POST" {
             self.write_http(&mut stream, 405, &[("Allow", "POST")], None);
@@ -1104,9 +1116,7 @@ impl McpServer {
             "initialize" if !modern => Some(initialize_result(params)),
             "ping" if !modern => Some(json!({})),
             "tools/list" => {
-                let defs: Vec<Value> = TOOLS
-                    .iter()
-                    .filter(|t| !self.text_only || TEXT_TOOLS.contains(&t.name))
+                let defs: Vec<Value> = tool_catalog(self.text_only)
                     .filter_map(|t| t.definition_value().ok())
                     .collect();
                 let mut res = json!({ "tools": defs });
@@ -2874,6 +2884,38 @@ fn form_url_decode(input: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::core::issue::{Confidence, IssueDetails, Severity};
+
+    #[test]
+    fn discovery_matches_the_runtime_catalog() {
+        let context = Arc::new(SuiteContext::new(Arc::default()).unwrap());
+        let mut server = McpServer::new_offline(context, Arc::new(DefaultMcpBridge));
+        for text_only in [false, true] {
+            server.text_only = text_only;
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+            let reply = server.dispatch(&request.to_string(), &HashMap::new());
+            assert_eq!(reply.status, 200);
+            let rpc: Value = serde_json::from_str(&reply.body.unwrap()).unwrap();
+            let tools = rpc["result"]["tools"].as_array().unwrap();
+            let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+            let unique: std::collections::HashSet<_> = names.iter().collect();
+            assert_eq!(names.len(), unique.len());
+            assert!(
+                names
+                    .iter()
+                    .copied()
+                    .eq(tool_catalog(text_only).map(|t| t.name))
+            );
+            if text_only {
+                assert_eq!(names, TEXT_TOOLS);
+            } else {
+                assert_eq!(names.len(), TOOLS.len());
+            }
+            println!(
+                "tools/list (text_only={text_only}) returned {} unique tools",
+                unique.len()
+            );
+        }
+    }
 
     #[test]
     fn normalize_http_content_fixes_prelude_and_preserves_body_verbatim() {

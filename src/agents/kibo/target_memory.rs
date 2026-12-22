@@ -9,10 +9,11 @@ use super::facts::KiboProvenance;
 use super::target_graph::{TargetGraph, UpsertStatus};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::Write as _,
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -193,6 +194,7 @@ pub fn sanitize_target_key(target: &str) -> Result<String, String> {
     if candidate.is_empty() {
         return Err("target host cannot be empty".into());
     }
+    let is_ipv6 = candidate.contains(':');
     let mut safe = String::with_capacity(candidate.len());
     for ch in candidate.chars() {
         if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
@@ -205,18 +207,37 @@ pub fn sanitize_target_key(target: &str) -> Result<String, String> {
     if trimmed.is_empty() || trimmed.contains("..") {
         return Err(format!("invalid target identifier '{target}'"));
     }
-    if trimmed.len() <= 120 {
-        return Ok(trimmed.to_owned());
+    let key = if is_ipv6 {
+        format!("ipv6_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    if key.len() <= 120 {
+        return Ok(key);
     }
     // Preserve prefix + SHA-256 suffix so long targets with shared prefixes never collide.
-    let digest = super::journal::sha256_hex(trimmed.as_bytes());
-    let prefix: String = trimmed.chars().take(103).collect();
+    let digest = super::journal::sha256_hex(key.as_bytes());
+    let prefix: String = key.chars().take(103).collect();
     Ok(format!("{prefix}-{}", &digest[..16]))
 }
 
 pub fn target_memory_path(dir: &Path, target: &str) -> Result<PathBuf, String> {
     let key = sanitize_target_key(target)?;
     Ok(dir.join(format!("{key}{FILE_EXT}")))
+}
+
+/// Per-(directory, target_key) mutex so parallel subagents calling `save_memory`
+/// serialize their load-mutate-save cycle without lost updates.
+pub fn target_memory_lock(dir: &Path, target: &str) -> Result<Arc<Mutex<()>>, String> {
+    static LOCKS: LazyLock<Mutex<HashMap<(PathBuf, String), Arc<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = sanitize_target_key(target)?;
+    let map_key = (dir.to_path_buf(), key);
+    let mut map = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(Arc::clone(
+        map.entry(map_key)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    ))
 }
 
 fn part_file_name(key: &str, part_index: usize) -> String {
@@ -1202,6 +1223,17 @@ mod tests {
     #[test]
     fn target_key_sanitizes_urls_and_blocks_traversal() {
         assert_eq!(sanitize_target_key("https://App.Example.com:8443/api").unwrap(), "app.example.com");
+        assert_eq!(sanitize_target_key("https://App.Example.com./api").unwrap(), "app.example.com");
+        assert_eq!(sanitize_target_key("http://[::1]:8080/api").unwrap(), "ipv6_1");
+        assert_eq!(sanitize_target_key("[2001:db8::1]").unwrap(), "ipv6_2001_db8__1");
+        assert_ne!(
+            sanitize_target_key("https://api.example.com").unwrap(),
+            sanitize_target_key("https://app.example.com").unwrap()
+        );
+        assert_ne!(
+            sanitize_target_key("https://www.example.com").unwrap(),
+            sanitize_target_key("https://example.com").unwrap()
+        );
         assert!(sanitize_target_key("   ").is_err());
         assert!(sanitize_target_key("../../../etc/passwd").is_err());
     }

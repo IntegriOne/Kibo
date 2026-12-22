@@ -6,10 +6,15 @@ Kibo ships a built-in **Model Context Protocol (MCP)** server (`src/mcp/`) with 
 
 ## 1. Transports & Entry Points
 
-### Desktop Loopback Server (`Tab::Mcp`)
-- Binds strictly to loopback: **`http://127.0.0.1:<port>/mcp`** (Streamable HTTP JSON-RPC).
-- Requires a **43-character Base64URL bearer token** (`Authorization: Bearer <token>`, validated by `src/mcp/mcp_stdio.rs`).
-- Configurable directly in Kibo's **MCP** tab with live sync from the active project (`DesktopMcpBridge`).
+### Desktop loopback server
+
+Kibo starts a local text service at **`http://127.0.0.1:9877/mcp`** by default. The **MCP** tab shows the running address, a **Copy endpoint** button and the runtime tool catalog.
+
+Any local client can convert text it supplies using URL or Base64 encoding and decoding. These four tools require no token and have no access to the open project. The server rejects requests with a browser Origin header. The panel shows the last tool name, time and access decision without displaying its input.
+
+To change the port, stop the service, enter a port from 1024 to 65535 and press Enter. Kibo remembers the last successful text service port on this device. If the port is busy, Kibo reports the conflict and stays stopped. Turn off **Start text tools with Kibo** to keep the listener off at the next launch.
+
+The catalog also lists project tools so users can review what is restricted. Project access always requires a separate manual decision and a bearer token. Kibo never restores project access at startup.
 
 ### Headless Stdio Mode
 Run directly against a saved `.osrust` project without launching the GUI:

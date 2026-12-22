@@ -8,9 +8,13 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
-type Job = Box<dyn FnOnce() + Send>;
+struct Job {
+    id: usize,
+    slot: OwnedSemaphorePermit,
+    work: Box<dyn FnOnce() + Send>,
+}
 const IDLE: Duration = Duration::from_secs(10);
 const SLOTS: usize = 2;
 static LOGICAL: LazyLock<usize> =
@@ -76,27 +80,21 @@ pub(super) struct DesktopExecutor(tokio::runtime::Runtime);
 
 // Tokio's async workers are a fixed set, so they start at the minimum (25% of
 // logical threads). Blocking threads are spawned on demand and retire when idle;
-// they may grow to the 75% ceiling (floor 8, since they mostly wait on I/O).
+// they are capped strictly at the 75% logical-CPU ceiling (minimum 1).
 fn runtime_limits(logical: usize) -> (usize, usize) {
     let (min, max) = thread_bounds(logical);
-    (min, max.max(8))
+    (min, max)
 }
 
 impl iced::Executor for DesktopExecutor {
     fn new() -> std::io::Result<Self> {
         let (workers, blocking) = runtime_limits(*LOGICAL);
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(workers)
-            .max_blocking_threads(blocking)
-            .thread_name("kibo-io")
-            .enable_all()
-            .build()
-            .map(Self)
+        kibo::core::resource_pool::build_managed_runtime("kibo-io", workers, blocking).map(Self)
     }
 
     fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
         // Iced owns the task's cancellation handle.
-        drop(self.0.spawn(future));
+        drop(self.0.spawn(kibo::core::resource_pool::track_async(future)));
     }
 
     fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -126,48 +124,64 @@ fn worker_limits(logical: usize, cap: Option<usize>) -> (usize, usize) {
 struct State {
     jobs: VecDeque<Job>,
     live: usize,
+    starting: usize,
     busy: usize,
     next_id: usize,
+    next_job: usize,
     closed: bool,
+}
+
+impl State {
+    // Count the reservation before releasing the queue lock to create the thread.
+    fn reserve_worker(&mut self) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.live += 1;
+        self.starting += 1;
+        id
+    }
 }
 
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
     min: usize,
     max: usize,
     idle: Duration,
 }
 
 impl Shared {
-    // The caller holds the state lock so simultaneous submissions cannot overshoot max.
-    fn grow(self: &Arc<Self>, state: &mut State) {
+    fn start_worker(self: &Arc<Self>, id: usize) {
         let worker = self.clone();
-        let id = state.next_id;
-        if thread::Builder::new()
-            .name(format!("kibo-cpu-{id}"))
-            .spawn(move || worker.serve())
-            .is_ok()
-        {
-            state.next_id += 1;
-            state.live += 1;
+        let spawned = kibo::core::resource_pool::spawn_managed(
+            kibo::core::resource_pool::ThreadClass::Cpu,
+            format!("kibo-cpu-{id}"),
+            move || worker.serve(),
+        );
+        let mut state = self.state.lock().unwrap();
+        state.starting -= 1;
+        if spawned.is_ok() {
+            drop(state);
             self.slots.add_permits(SLOTS);
-        } else if state.live == 0 {
-            // Let callers report failure instead of waiting forever without a consumer.
-            self.slots.close();
-            state.closed = true;
+        } else {
+            state.live -= 1;
+            if state.live == 0 {
+                state.closed = true;
+                drop(state);
+                self.slots.close();
+            }
         }
     }
 
     fn serve(&self) {
         let mut state = self.state.lock().unwrap();
         loop {
-            if let Some(job) = state.jobs.pop_front() {
+            if let Some(Job { slot, work, .. }) = state.jobs.pop_front() {
                 state.busy += 1;
-                self.slots.add_permits(1);
                 drop(state);
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                drop(slot);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
                 state = self.state.lock().unwrap();
                 state.busy -= 1;
             } else if state.closed {
@@ -185,14 +199,36 @@ impl Shared {
                 // have reserved one while waiting to publish the next job.
                 if timeout.timed_out()
                     && state.jobs.is_empty()
+                    && state.starting == 0
                     && state.live > self.min
                     && let Ok(slots) = self.slots.try_acquire_many(SLOTS as u32)
                 {
-                    slots.forget();
+                    slots.forget(); // Permanently remove this retiring worker's capacity.
                     state.live -= 1;
                     return;
                 }
             }
+        }
+    }
+}
+
+// A cancelled caller can remove a queued job immediately. Never wait for the
+// queue lock in Drop. If the worker wins the race, it checks the reply channel.
+struct PendingJob<'a> {
+    shared: &'a Shared,
+    id: Option<usize>,
+}
+
+impl Drop for PendingJob<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.id else { return };
+        let Ok(mut state) = self.shared.state.try_lock() else {
+            return;
+        };
+        if let Some(index) = state.jobs.iter().position(|job| job.id == id) {
+            let job = state.jobs.remove(index);
+            drop(state);
+            drop(job);
         }
     }
 }
@@ -208,19 +244,20 @@ impl Pool {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             wake: Condvar::new(),
-            slots: Semaphore::new(0),
+            slots: Arc::new(Semaphore::new(0)),
             min,
             max,
             idle,
         });
-        {
-            let mut state = shared.state.lock().unwrap();
-            for _ in 0..min {
-                shared.grow(&mut state);
+        for _ in 0..min {
+            let id = {
+                let mut state = shared.state.lock().unwrap();
                 if state.closed {
                     break;
                 }
-            }
+                state.reserve_worker()
+            };
+            shared.start_worker(id);
         }
         Self {
             shared,
@@ -234,37 +271,52 @@ impl Pool {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, &'static str> {
         let shared = &self.shared;
-        let slot = match shared.slots.try_acquire() {
+        let slot = match shared.slots.clone().try_acquire_owned() {
             Ok(slot) => slot,
             Err(tokio::sync::TryAcquireError::Closed) => return Err("CPU pool closed"),
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 self.waits.fetch_add(1, Relaxed);
                 shared
                     .slots
-                    .acquire()
+                    .clone()
+                    .acquire_owned()
                     .await
                     .map_err(|_| "CPU pool closed")?
             }
         };
         let (tx, rx) = oneshot::channel();
-        {
+        let (id, grow) = {
             let mut state = shared.state.lock().unwrap();
             // Shutdown may have raced with the slot reservation.
             if state.closed {
                 return Err("CPU pool closed");
             }
-            state.jobs.push_back(Box::new(move || {
-                if !tx.is_closed() {
-                    let _ = tx.send(work());
-                }
-            }));
-            slot.forget(); // Released as soon as a worker dequeues this job.
-            if state.busy + state.jobs.len() > state.live && state.live < shared.max {
-                shared.grow(&mut state);
-            }
-        }
+            let id = state.next_job;
+            state.next_job = id.wrapping_add(1);
+            state.jobs.push_back(Job {
+                id,
+                slot,
+                work: Box::new(move || {
+                    if !tx.is_closed() {
+                        let _ = tx.send(work());
+                    }
+                }),
+            });
+            let grow = (state.busy + state.jobs.len() > state.live && state.live < shared.max)
+                .then(|| state.reserve_worker());
+            (id, grow)
+        };
+        let mut pending = PendingJob {
+            shared,
+            id: Some(id),
+        };
         shared.wake.notify_one();
-        let result = rx.await.map_err(|_| "CPU worker failed")?;
+        if let Some(worker) = grow {
+            shared.start_worker(worker);
+        }
+        let result = rx.await;
+        pending.id = None;
+        let result = result.map_err(|_| "CPU worker failed")?;
         self.completed.fetch_add(1, Relaxed);
         Ok(result)
     }
@@ -391,8 +443,8 @@ pub fn details() -> String {
 #[test]
 fn desktop_runtime_bounds_workers_and_drives_iced_tasks() {
     use iced::Executor;
-    assert_eq!(runtime_limits(1), (1, 8));
-    assert_eq!(runtime_limits(8), (2, 8));
+    assert_eq!(runtime_limits(1), (1, 1));
+    assert_eq!(runtime_limits(8), (2, 6));
     assert_eq!(runtime_limits(24), (6, 18));
     assert_eq!(runtime_limits(128), (32, 96));
     let executor = DesktopExecutor::new().unwrap();
@@ -447,12 +499,66 @@ fn bounded_workers_apply_backpressure_and_skip_cancelled_work() {
         assert!(poll!(&mut waiting).is_pending());
         assert_eq!(pool.waits.load(Relaxed), 1);
         drop(cancelled);
+        // A cancelled queued job frees space while the only worker is still busy.
+        assert_eq!(pool.shared.state.lock().unwrap().jobs.len(), 1);
+        assert!(poll!(&mut waiting).is_pending());
+        assert_eq!(pool.shared.state.lock().unwrap().jobs.len(), SLOTS);
         release.send(()).unwrap();
         assert_eq!(first.await.unwrap(), "kibo-cpu-0");
         assert_eq!(queued.await, Ok(2));
         assert_eq!(waiting.await, Ok(3));
         assert_eq!(ran.load(Relaxed), 0);
+        assert_eq!(pool.shared.slots.available_permits(), SLOTS);
     });
+}
+
+#[tokio::test]
+async fn a_panicking_job_returns_its_slot_and_the_worker_stays_available() {
+    let pool = Pool::new(1, 1, IDLE);
+    let error = pool.submit(|| panic!("expected worker panic")).await;
+    assert_eq!(error, Err("CPU worker failed"));
+    assert_eq!(pool.shared.slots.available_permits(), SLOTS);
+    let next = tokio::time::timeout(Duration::from_secs(5), pool.submit(|| 42)).await;
+    assert_eq!(next.unwrap(), Ok(42));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_submissions_respect_capacity_and_return_every_slot() {
+    const JOBS: usize = 64;
+    let pool = Arc::new(Pool::new(1, 4, IDLE));
+    let start = Arc::new(tokio::sync::Barrier::new(JOBS));
+    let mut jobs = tokio::task::JoinSet::new();
+    for id in 0..JOBS {
+        let pool = pool.clone();
+        let start = start.clone();
+        jobs.spawn(async move {
+            start.wait().await;
+            let shared = pool.shared.clone();
+            pool.submit(move || {
+                let state = shared.state.lock().unwrap();
+                assert!(state.busy <= state.live && state.live <= shared.max);
+                assert!(state.jobs.len() <= state.live * SLOTS);
+                id
+            })
+            .await
+            .unwrap()
+        });
+    }
+    let mut seen = [false; JOBS];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(result) = jobs.join_next().await {
+            let id = result.unwrap();
+            assert!(!seen[id]);
+            seen[id] = true;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(seen.into_iter().all(|ran| ran));
+    let state = pool.shared.state.lock().unwrap();
+    assert!(state.jobs.is_empty());
+    assert_eq!(state.starting, 0);
+    assert_eq!(pool.shared.slots.available_permits(), state.live * SLOTS);
 }
 
 #[tokio::test]

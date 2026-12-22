@@ -410,9 +410,10 @@ impl RestApiServer {
         let stop_flag = Arc::clone(&stop);
         let handler = Arc::new(handler);
 
-        let handle = std::thread::Builder::new()
-            .name("kibo-rest-api".into())
-            .spawn(move || {
+        let handle = crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Service,
+            "kibo-rest-api",
+            move || {
                 while !stop_flag.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {

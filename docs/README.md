@@ -7,6 +7,7 @@ Welcome to the technical documentation for **Kibo** (`v0.1.1`, Rust 2024, `AGPL-
 | Document | Focus |
 |---|---|
 | [architecture.md](architecture.md) | Layered architecture, desktop tabs, chat sub-tabs, internal multi-process modes, and vendored crates |
+| [Extensions](extensions/README.md) | Folder selection, list controls, settings, and the scope of the desktop UI |
 | [proxy-and-testing.md](proxy-and-testing.md) | HTTP/HTTPS & WebSocket MITM listener, Repeater, single-packet group send, sandboxed Intruder, Scanner, and workbench tools |
 | [agents-and-orchestrator.md](agents-and-orchestrator.md) | Native AI agents, 7 providers, vault, 27 live tools, Orchestrator phases, `PhaseLoopGuard`, and the `Examples` tab |
 | [memory-and-js-graph.md](memory-and-js-graph.md) | Global `.kmem.lz4` Target Memory, project Web Memory, SQLite FTS5/BM25 index, static JS AST call graph, and loader strategies |

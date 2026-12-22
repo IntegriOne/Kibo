@@ -12,6 +12,7 @@ pub(crate) struct Home {
     pub root: PathBuf,
     pub id: String,
     pub temp_web_id: String,
+    pub is_temporary: bool,
     pub project: PathBuf,
     pub agents: PathBuf,
     pub sessions: PathBuf,
@@ -45,10 +46,22 @@ impl Home {
             root,
             id,
             temp_web_id,
+            is_temporary: path.is_none(),
             project,
             agents,
             sessions,
             legacy,
+        }
+    }
+
+    /// Resolves target memory directory scoped uniquely to this project or temporary instance.
+    pub fn target_memory_root(&self) -> PathBuf {
+        if !self.is_temporary {
+            self.project.join("target_memory")
+        } else {
+            self.root
+                .join("target_memory")
+                .join(format!("temp-{}-{}", std::process::id(), self.temp_web_id))
         }
     }
 
@@ -71,6 +84,7 @@ impl Home {
             directory(&self.root.join(folder))?;
         }
         directory(&self.project)?;
+        directory(&self.target_memory_root())?;
         for folder in ["skills", "memory", "sessions"] {
             directory(&self.agents.join(folder))?;
         }

@@ -3,10 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fmt,
+    future::Future,
+    io,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    thread::{self, JoinHandle},
 };
 
 pub const DEFAULT_NAME: &str = "Default resource pool";
@@ -597,9 +600,417 @@ impl ResourcePoolRegistry {
     }
 }
 
+/// Execution class used by the process-wide managed thread coordinator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadClass {
+    /// CPU-bound work (decompression, parsing, hashing, discovery, scanners).
+    /// Blocking jobs reserve CPU capacity. Dedicated threads only report their lifetime.
+    Cpu,
+    /// Blocking/network I/O work (repeater sends, WS dials, agent tool workers, file dialogs).
+    Io,
+    /// Long-lived dedicated background services (proxy listener, MCP, REST API, watchdogs).
+    Service,
+}
+
+/// Live snapshot of process-wide managed threads, async tasks, and CPU bounds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadBudgetSnapshot {
+    pub logical_cpus: usize,
+    pub cpu_min: usize,
+    pub cpu_max: usize,
+    pub active_cpu: usize,
+    pub active_io: usize,
+    pub active_service: usize,
+    pub active_total: usize,
+    pub peak_total: usize,
+    pub spawned_total: u64,
+    pub active_async_tasks: usize,
+    pub shared_runtime_ready: bool,
+}
+
+struct ManagedThreadState {
+    active_cpu: AtomicUsize,
+    active_io: AtomicUsize,
+    active_service: AtomicUsize,
+    active_async: AtomicUsize,
+    peak_total: AtomicUsize,
+    spawned_total: AtomicU64,
+}
+
+impl ManagedThreadState {
+    const fn new() -> Self {
+        Self {
+            active_cpu: AtomicUsize::new(0),
+            active_io: AtomicUsize::new(0),
+            active_service: AtomicUsize::new(0),
+            active_async: AtomicUsize::new(0),
+            peak_total: AtomicUsize::new(0),
+            spawned_total: AtomicU64::new(0),
+        }
+    }
+
+    fn counter(&self, class: ThreadClass) -> &AtomicUsize {
+        match class {
+            ThreadClass::Cpu => &self.active_cpu,
+            ThreadClass::Io => &self.active_io,
+            ThreadClass::Service => &self.active_service,
+        }
+    }
+
+    fn active_total(&self) -> usize {
+        self.active_cpu
+            .load(Ordering::Acquire)
+            .saturating_add(self.active_io.load(Ordering::Acquire))
+            .saturating_add(self.active_service.load(Ordering::Acquire))
+    }
+
+    fn record_enter(&self, class: ThreadClass) {
+        self.counter(class).fetch_add(1, Ordering::AcqRel);
+        self.spawned_total.fetch_add(1, Ordering::Relaxed);
+        let total = self.active_total();
+        if total > self.peak_total.load(Ordering::Relaxed) {
+            self.peak_total.fetch_max(total, Ordering::Relaxed);
+        }
+    }
+
+    fn record_exit(&self, class: ThreadClass) {
+        self.counter(class).fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+static THREAD_STATE: ManagedThreadState = ManagedThreadState::new();
+static CPU_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(max_worker_threads())));
+static SHARED_IO_RUNTIME: OnceLock<Arc<tokio::runtime::Runtime>> = OnceLock::new();
+
+#[must_use = "keep the guard alive for the duration of the work"]
+struct ThreadGuard(ThreadClass);
+
+impl ThreadGuard {
+    fn enter(class: ThreadClass) -> Self {
+        THREAD_STATE.record_enter(class);
+        Self(class)
+    }
+}
+
+impl Drop for ThreadGuard {
+    fn drop(&mut self) {
+        THREAD_STATE.record_exit(self.0);
+    }
+}
+
+#[must_use = "keep the guard alive until the future completes or is dropped"]
+struct AsyncTaskGuard;
+
+impl AsyncTaskGuard {
+    fn enter() -> Self {
+        THREAD_STATE.active_async.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for AsyncTaskGuard {
+    fn drop(&mut self) {
+        THREAD_STATE.active_async.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Returns live telemetry for all threads and tasks managed by `resource_pool`.
+pub fn thread_snapshot() -> ThreadBudgetSnapshot {
+    let active_cpu = THREAD_STATE.active_cpu.load(Ordering::Acquire);
+    let active_io = THREAD_STATE.active_io.load(Ordering::Acquire);
+    let active_service = THREAD_STATE.active_service.load(Ordering::Acquire);
+    ThreadBudgetSnapshot {
+        logical_cpus: logical_cpus(),
+        cpu_min: min_worker_threads(),
+        cpu_max: max_worker_threads(),
+        active_cpu,
+        active_io,
+        active_service,
+        active_total: active_cpu
+            .saturating_add(active_io)
+            .saturating_add(active_service),
+        peak_total: THREAD_STATE.peak_total.load(Ordering::Acquire),
+        spawned_total: THREAD_STATE.spawned_total.load(Ordering::Acquire),
+        active_async_tasks: THREAD_STATE.active_async.load(Ordering::Acquire),
+        shared_runtime_ready: SHARED_IO_RUNTIME.get().is_some(),
+    }
+}
+
+/// Builds a multi-thread Tokio runtime clamped to the machine's `resource_pool` CPU bounds.
+pub fn build_managed_runtime(
+    name: &str,
+    worker_threads: usize,
+    max_blocking_threads: usize,
+) -> io::Result<tokio::runtime::Runtime> {
+    let max_workers = max_worker_threads();
+    let workers = worker_threads.clamp(1, max_workers);
+    let blocking = max_blocking_threads.clamp(min_worker_threads(), max_workers);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(blocking)
+        .thread_name(name)
+        .enable_all()
+        .build()
+}
+
+/// Returns the shared process-wide managed I/O Tokio runtime, creating it once on demand.
+pub fn shared_io_runtime() -> io::Result<Arc<tokio::runtime::Runtime>> {
+    // Only cold starts contend. Losing a race to install a second runtime could
+    // otherwise drop that runtime inside an async context. Allow retries on error.
+    static INIT: Mutex<()> = Mutex::new(());
+    if let Some(rt) = SHARED_IO_RUNTIME.get() {
+        return Ok(Arc::clone(rt));
+    }
+    let _init = lock(&INIT);
+    if let Some(rt) = SHARED_IO_RUNTIME.get() {
+        return Ok(Arc::clone(rt));
+    }
+    let built = Arc::new(build_managed_runtime(
+        "kibo-pool-io",
+        min_worker_threads(),
+        max_worker_threads(),
+    )?);
+    Ok(Arc::clone(SHARED_IO_RUNTIME.get_or_init(|| built)))
+}
+
+/// Track a future from its first poll until completion, cancellation or unwind.
+/// The caller retains control of the executor and cancellation policy.
+pub async fn track_async<F: Future>(fut: F) -> F::Output {
+    let _guard = AsyncTaskGuard::enter();
+    fut.await
+}
+
+/// Spawns an async task on the current Tokio runtime (or `shared_io_runtime()` if outside one)
+/// and tracks its lifetime in `thread_snapshot()`.
+pub fn spawn_on_managed_runtime<F>(fut: F) -> io::Result<tokio::task::JoinHandle<F::Output>>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let wrapped = track_async(fut);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        Ok(handle.spawn(wrapped))
+    } else {
+        let rt = shared_io_runtime()?;
+        Ok(rt.spawn(wrapped))
+    }
+}
+
+/// Spawns an async task on the current Tokio runtime and tracks it in `thread_snapshot()`.
+pub fn spawn_async_managed<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(track_async(fut))
+}
+
+/// Spawns a named OS thread tracked by `resource_pool` across its full lifetime (including panics).
+pub fn spawn_managed<F, R>(
+    class: ThreadClass,
+    name: impl Into<String>,
+    f: F,
+) -> io::Result<JoinHandle<R>>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    thread::Builder::new().name(name.into()).spawn(move || {
+        let _guard = ThreadGuard::enter(class);
+        f()
+    })
+}
+
+/// Spawns a named scoped OS thread tracked by `resource_pool` across its full lifetime.
+pub fn spawn_managed_scoped<'scope, 'env, F, R>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    class: ThreadClass,
+    name: impl Into<String>,
+    f: F,
+) -> io::Result<thread::ScopedJoinHandle<'scope, R>>
+where
+    F: FnOnce() -> R + Send + 'scope,
+    R: Send + 'scope,
+{
+    thread::Builder::new()
+        .name(name.into())
+        .spawn_scoped(scope, move || {
+            let _guard = ThreadGuard::enter(class);
+            f()
+        })
+}
+
+// Dropping a bare Tokio handle detaches its work. Request cancellation instead
+// if the caller leaves while the closure is still queued. Never join in Drop.
+struct BlockingJob<R>(tokio::task::JoinHandle<R>);
+
+impl<R> Drop for BlockingJob<R> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Reserve CPU capacity asynchronously before submitting a blocking job.
+/// A started closure cannot be interrupted. It keeps its permit even if its
+/// caller is cancelled and releases it on return or panic.
+pub async fn spawn_blocking_managed<F, R>(
+    class: ThreadClass,
+    _label: &'static str,
+    f: F,
+) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    run_blocking(&CPU_PERMITS, class, f).await
+}
+
+async fn run_blocking<F, R>(
+    cpu: &Arc<tokio::sync::Semaphore>,
+    class: ThreadClass,
+    f: F,
+) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let permit = if class == ThreadClass::Cpu {
+        Some(
+            Arc::clone(cpu)
+                .acquire_owned()
+                .await
+                .expect("private CPU semaphore is never closed"),
+        )
+    } else {
+        None
+    };
+    let mut job = BlockingJob(tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _guard = ThreadGuard::enter(class);
+        f()
+    }));
+    (&mut job.0).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tokio::sync::{Semaphore, oneshot};
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn concurrent_callers_share_one_io_runtime() {
+        let start = std::sync::Barrier::new(4);
+        let runtimes = thread::scope(|scope| {
+            let callers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        shared_io_runtime().unwrap()
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(runtimes.iter().all(|rt| Arc::ptr_eq(&runtimes[0], rt)));
+    }
+
+    #[tokio::test]
+    async fn waiting_for_cpu_is_cancellable_and_does_not_block_io() {
+        let cpu = Arc::new(Semaphore::new(1));
+        let held = cpu.acquire().await.unwrap();
+        let mut waiting = Box::pin(run_blocking(&cpu, ThreadClass::Cpu, || unreachable!()));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("CPU job ran without a permit"),
+            io = tokio::time::timeout(TIMEOUT, run_blocking(&cpu, ThreadClass::Io, || 42)) => {
+                assert_eq!(io.unwrap().unwrap(), 42);
+            }
+        }
+        drop(waiting);
+        drop(held);
+        assert_eq!(cpu.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn running_job_keeps_its_permit_after_cancellation_and_releases_on_panic() {
+        let cpu = Arc::new(Semaphore::new(1));
+        let (ready, started) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut running = Box::pin(run_blocking(&cpu, ThreadClass::Cpu, move || {
+            ready.send(()).unwrap();
+            gate.recv_timeout(TIMEOUT).unwrap();
+        }));
+        tokio::select! {
+            result = &mut running => panic!("unexpected early return: {result:?}"),
+            ready = tokio::time::timeout(TIMEOUT, started) => ready.unwrap().unwrap(),
+        }
+        drop(running);
+        assert_eq!(cpu.available_permits(), 0);
+        release.send(()).unwrap();
+        let result = tokio::time::timeout(
+            TIMEOUT,
+            run_blocking(&cpu, ThreadClass::Cpu, || panic!("expected CPU job panic")),
+        )
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().is_panic());
+        assert_eq!(cpu.available_permits(), 1);
+    }
+
+    #[test]
+    fn cancelling_queued_blocking_work_does_not_run_it_later() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cpu = Arc::new(Semaphore::new(1));
+            let (ready, started) = oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let busy = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                gate.recv_timeout(TIMEOUT).unwrap();
+            });
+            tokio::time::timeout(TIMEOUT, started)
+                .await
+                .unwrap()
+                .unwrap();
+            let (called, observed) = oneshot::channel();
+            let mut queued = Box::pin(run_blocking(&cpu, ThreadClass::Cpu, move || {
+                let _ = called.send(());
+            }));
+            tokio::select! {
+                biased;
+                _ = &mut queued => panic!("the only blocking thread is busy"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(cpu.available_permits(), 0);
+            drop(queued);
+            release.send(()).unwrap();
+            busy.await.unwrap();
+            assert!(
+                tokio::time::timeout(TIMEOUT, observed)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, run_blocking(&cpu, ThreadClass::Cpu, || 7))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                7
+            );
+        });
+    }
 
     #[test]
     fn shared_pool_capacity_enforces_limit_across_multiple_tasks_and_releases_cleanly() {
@@ -699,5 +1110,36 @@ mod tests {
         assert_eq!(pool.effective_concurrent(), min);
         pool.limit_concurrent = false;
         assert_eq!(pool.effective_concurrent(), max);
+    }
+
+    #[test]
+    fn managed_thread_coordinator_tracks_lifecycle_and_reuses_shared_runtime() {
+        let before = thread_snapshot();
+        assert!(before.cpu_min >= 1 && before.cpu_max >= before.cpu_min);
+
+        let handle = spawn_managed(ThreadClass::Service, "rp-test-svc", || 7usize).unwrap();
+        assert_eq!(handle.join().unwrap(), 7);
+
+        let panic_handle = spawn_managed(ThreadClass::Io, "rp-test-panic", || {
+            panic!("expected test panic");
+        })
+        .unwrap();
+        assert!(panic_handle.join().is_err());
+
+        let rt = shared_io_runtime().unwrap();
+        let val = rt.block_on(async {
+            spawn_blocking_managed(ThreadClass::Cpu, "rp-test-cpu", || 42usize)
+                .await
+                .unwrap()
+        });
+        assert_eq!(val, 42);
+
+        let task_handle = spawn_on_managed_runtime(async { 99usize }).unwrap();
+        assert_eq!(rt.block_on(task_handle).unwrap(), 99);
+
+        let after = thread_snapshot();
+        assert!(after.shared_runtime_ready);
+        assert!(after.spawned_total >= before.spawned_total + 3);
+        assert!(after.peak_total >= 1);
     }
 }

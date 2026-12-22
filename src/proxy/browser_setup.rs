@@ -24,7 +24,6 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
-    thread,
 };
 
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -315,9 +314,10 @@ impl BrowserSetup {
         self.result_rx = Some(rx);
         self.downloading = true;
 
-        if thread::Builder::new()
-            .name("browser-download".to_string())
-            .spawn(move || {
+        if crate::core::resource_pool::spawn_managed(
+            crate::core::resource_pool::ThreadClass::Io,
+            "browser-download",
+            move || {
                 let mut cb = |what: &str, done: i64, total: i64| {
                     if let Ok(mut g) = step_cell.lock() {
                         *g = if total > 0 {
