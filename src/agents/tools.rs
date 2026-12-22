@@ -591,6 +591,35 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "additionalProperties":false
             }),
         ),
+        def(
+            "read_skill",
+            RiskTier::ReadOnly,
+            "Read the full procedure of an approved workspace skill by name (listed in the Skills section of the prompt). Use this before repeating a saved workflow.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "name":{"type":"string","minLength":1,"description":"Skill name (lowercase, no leading slash)."}
+                },
+                "required":["name"],
+                "additionalProperties":false
+            }),
+        ),
+        def(
+            "propose_skill",
+            RiskTier::MutateWorkspace,
+            "Propose a reusable, non-sensitive procedural skill for Memory & skills (Pending review) when a non-trivial workflow is verified during recon or testing (e.g. bootloader JS discovery, persisted GraphQL enumeration, or a verified replay/race pattern). Do NOT store target-specific facts (use save_memory), secrets, cookies, auth headers, or raw HTTP/JS bodies. The user must approve it in Memory & skills before it becomes active.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "name":{"type":"string","minLength":1,"description":"Unique lowercase skill name using letters, digits, hyphens, or underscores (no leading slash)."},
+                    "procedure":{"type":"string","minLength":1,"description":"Concise step-by-step reusable procedure referencing Kibo tool names. No secrets, cookies, tokens, or raw HTTP/JS bodies."},
+                    "reason":{"type":"string","description":"Short note explaining why this procedure is worth reusing."},
+                    "temporary":{"type":"boolean","default":true,"description":"Mark as temporary (30 days unless updated/approved)."}
+                },
+                "required":["name","procedure"],
+                "additionalProperties":false
+            }),
+        ),
     ]
 });
 
@@ -614,6 +643,7 @@ static SUBAGENT_READONLY_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                         | "await_engine_task"
                         | "get_intruder_results"
                         | "get_intruder_result_detail"
+                        | "read_skill"
                 )
         })
         .cloned()
@@ -764,8 +794,8 @@ mod tests {
         let specs = all_tool_specs();
         assert_eq!(
             specs.len(),
-            27,
-            "agent chat should expose memory + proxy + repeater + group + intruder tools"
+            29,
+            "agent chat should expose memory + proxy + repeater + group + intruder + skill tools"
         );
         let mut seen = HashSet::new();
         for spec in specs {
@@ -787,6 +817,7 @@ mod tests {
             "configure_intruder",
             "start_intruder",
             "control_intruder",
+            "propose_skill",
         ] {
             let found = find_tool_spec(name).unwrap_or_else(|| panic!("missing {name}"));
             assert!(found.risk.requires_confirmation(), "{name} should confirm");
@@ -805,6 +836,7 @@ mod tests {
             "await_engine_task",
             "get_intruder_results",
             "get_intruder_result_detail",
+            "read_skill",
         ] {
             let found = find_tool_spec(name).unwrap_or_else(|| panic!("missing {name}"));
             assert!(
@@ -812,7 +844,7 @@ mod tests {
                 "{name} should be read-only"
             );
         }
-        assert_eq!(readonly_subagent_tool_specs().len(), 13);
+        assert_eq!(readonly_subagent_tool_specs().len(), 14);
         for removed in [
             "create_project",
             "send_repeater",

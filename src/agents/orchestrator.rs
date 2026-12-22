@@ -1279,13 +1279,13 @@ pub enum OrchestratorPhase {
     /// Unconstrained access to all registered tools (default manual chat).
     #[default]
     Full,
-    /// Passive Recon (10 tools): zero outbound network requests, no Repeater/Intruder.
+    /// Passive Recon (12 tools): zero outbound network requests, no Repeater/Intruder.
     ReconPassive,
-    /// Recon + unauthenticated JS/CDN fetch (11 tools): adds `fetch_web_assets`, no Repeater/Intruder.
+    /// Recon + unauthenticated JS/CDN fetch (13 tools): adds `fetch_web_assets`, no Repeater/Intruder.
     ReconWithFetch,
-    /// Matrix-driven Testing phase (all 27 tools, with `record_test` settlement guard).
+    /// Matrix-driven Testing phase (all 29 tools, with `record_test` settlement guard).
     Testing,
-    /// Optional Discovery Expansion phase (Memory + Proxy + Intruder + `fetch_web_assets`).
+    /// Optional Discovery Expansion phase (22 tools: Memory + Proxy + Intruder + `fetch_web_assets` + Skills).
     DiscoveryExpansion,
 }
 
@@ -1333,25 +1333,26 @@ impl OrchestratorPhase {
             Self::Full => None,
             Self::ReconPassive => Some(
                 "## Active Orchestrator Phase: Recon (Passive)\n\
-                 - Only 10 passive Memory + Proxy + Web Memory tools are enabled (zero outbound requests; Repeater/Intruder disabled).\n\
+                 - Only 12 passive Memory + Proxy + Web Memory + Skill tools are enabled (zero outbound requests; Repeater/Intruder disabled).\n\
                  - Follow Stage 1-6: find_memory/read_memory -> Proxy inventory -> save_web_memory(sync_history -> extract_js -> sync_index) -> read_web_memory static JS analysis -> save_memory(URL:line:col refs only, never full JS/HTML) -> coverage verification.\n\
+                 - Only call `propose_skill` when you verify a genuinely reusable, non-trivial procedure not already saved (no target secrets or raw HTTP/JS bodies).\n\
                  - Do not repeat identical read-only calls without new state. Stop and ask the user only when all autonomous work is exhausted or click-crawling is required.",
             ),
             Self::ReconWithFetch => Some(
                 "## Active Orchestrator Phase: Recon (+ Fetch JS)\n\
-                 - 11 tools enabled: passive Recon tools + unauthenticated `fetch_web_assets` (no Cookie/Authorization; Repeater/Intruder disabled).\n\
+                 - 13 tools enabled: passive Recon tools + unauthenticated `fetch_web_assets` (no Cookie/Authorization; Repeater/Intruder disabled).\n\
                  - Run `fetch_web_assets` only while `remaining_pending` decreases (capped by `max_fetch_passes`), or pass explicit `urls: [...]` discovered from chunk maps/bootloaders (capped by `max_bootloader_passes`).\n\
-                 - Follow with `save_web_memory(sync_index)`, static JS analysis, `save_memory` with `URL:line:col` pointers, and `coverage` check.",
+                 - Follow with `save_web_memory(sync_index)`, static JS analysis, `save_memory` with `URL:line:col` pointers, and `coverage` check. Stage reusable discovery recipes via `propose_skill` only when warranted.",
             ),
             Self::Testing => Some(
                 "## Active Orchestrator Phase: Testing (Matrix)\n\
                  - Drive testing from `read_memory(action=\"coverage\")` (check `in_progress_testing_cells` first on resume, then `not_tested_cells`) one `(endpoint, bug_class)` cell at a time. Track GraphQL per operation as `POST /graphql#query:<op>` / `POST /graphql#mutation:<op>`.\n\
                  - Lock the cell with `save_memory(action=\"record_test\", status=\"testing\")`, execute targeted Repeater, synchronized group (`create_repeater_group` + `send_group_single_packet` for `race_condition`), or bounded Intruder (`baseline_request: true`, `max_requests`) checks vs baseline, and ALWAYS settle with `save_memory(action=\"record_test\", status=\"vuln|refuted|skipped\", evidence_ref=..., notes=...)` before moving to the next cell.\n\
-                 - Anti-hallucination: `vuln` MUST include real `evidence_ref` (`hist#..`, `attack#../req#..`, or `URL:line:col`); `refuted` and `skipped` MUST include concise `notes`. Use `skipped` (never `refuted`/`vuln`) when prerequisites (second account, OTP/CAPTCHA, click-crawl, or scope expansion) are missing. Finish with `read_memory(action=\"coverage\")`.",
+                 - Anti-hallucination: `vuln` MUST include real `evidence_ref` (`hist#..`, `attack#../req#..`, or `URL:line:col`); `refuted` and `skipped` MUST include concise `notes`. Use `skipped` (never `refuted`/`vuln`) when prerequisites (second account, OTP/CAPTCHA, click-crawl, or scope expansion) are missing. Finish with `read_memory(action=\"coverage\")`. Stage verified reusable procedures with `propose_skill` only if not already saved.",
             ),
             Self::DiscoveryExpansion => Some(
                 "## Active Orchestrator Phase: Expansion (Discovery)\n\
-                 - 20 tools enabled: Memory + Proxy + `fetch_web_assets` + Intruder (Repeater disabled).\n\
+                 - 22 tools enabled: Memory + Proxy + Skills + `fetch_web_assets` + Intruder (Repeater disabled).\n\
                  - Use contextual wordlists from Proxy/JS with `baseline_request: true` to filter SPA/soft-404 responses, respect `max_expansion_rounds`, and seed confirmed paths into `save_memory` as `not_tested`.",
             ),
         }
@@ -1375,6 +1376,8 @@ impl OrchestratorPhase {
                     | "save_web_memory"
                     | "read_web_memory"
                     | "save_memory"
+                    | "read_skill"
+                    | "propose_skill"
             ),
             Self::ReconWithFetch => {
                 Self::ReconPassive.allows_tool(name) || name == "fetch_web_assets"
@@ -2806,10 +2809,12 @@ mod tests {
         let with_fetch = filter_tools_for_phase(OrchestratorPhase::ReconWithFetch, all);
         let testing = filter_tools_for_phase(OrchestratorPhase::Testing, all);
         let expansion = filter_tools_for_phase(OrchestratorPhase::DiscoveryExpansion, all);
-        assert_eq!(passive.len(), 10);
-        assert_eq!(with_fetch.len(), 11);
+        assert_eq!(passive.len(), 12);
+        assert_eq!(with_fetch.len(), 13);
         assert_eq!(testing.len(), all.len());
-        assert_eq!(expansion.len(), 20);
+        assert_eq!(expansion.len(), 22);
+        assert!(OrchestratorPhase::ReconPassive.allows_tool("read_skill"));
+        assert!(OrchestratorPhase::ReconPassive.allows_tool("propose_skill"));
         assert!(!OrchestratorPhase::ReconPassive.allows_tool("fetch_web_assets"));
         assert!(!OrchestratorPhase::ReconWithFetch.allows_tool("send_repeater_http"));
         assert!(!OrchestratorPhase::ReconWithFetch.allows_tool("start_intruder"));

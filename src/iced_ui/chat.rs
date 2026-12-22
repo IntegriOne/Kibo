@@ -98,7 +98,7 @@ fn build_agent_system_prompt(session: &Session, home: Option<&home::Home>) -> St
     }
     let skills_index = session.record.library.prompt_index();
     if !skills_index.is_empty() {
-        prompt.push_str("\n\n## Skills & Workflows (Hermes procedural model)\nWhen working out a reusable procedure, propose updating or adding a skill with `skill_manage`. Use `delegate_pentest_task` to keep heavy read-only traffic/issue triage out of main context.\n");
+        prompt.push_str("\n\n## Skills (Reusable Procedures)\nSave target-specific facts with `save_memory`. Only when you verify a genuinely reusable, non-trivial multi-step procedure not already listed below (e.g. bootloader JS discovery, persisted GraphQL enumeration, or a verified replay/race pattern), call `propose_skill` to stage it in Memory & skills (Pending review) without secrets, cookies, or raw HTTP/JS bodies. Call `read_skill` to load an approved skill's full steps.\n");
         prompt.push_str(&skills_index);
     }
     if !session.resume_header.trim().is_empty() {
@@ -4091,7 +4091,7 @@ impl App {
         );
         self.chat.last_scorecard = Some(report);
         self.chat.last_trajectory = Some(traj);
-        self.chat.page = Page::Goals;
+        self.chat.page = Page::Chat;
         Task::none()
     }
 
@@ -4176,15 +4176,17 @@ impl App {
                 "Turn off Save locally before running a project workflow.".into();
             return Task::none();
         }
-        if self.chat.sessions[si]
+        if let Some(blocking) = self.chat.sessions[si]
             .record
             .plan
             .goals
             .last()
-            .is_some_and(|g| !g.ended())
+            .filter(|g| !g.ended())
         {
-            self.chat.sessions[si].status =
-                "Finish or cancel the active workflow before starting another.".into();
+            self.chat.sessions[si].status = format!(
+                "Finish or cancel '{}' first (run /goal cancel).",
+                blocking.title
+            );
             return Task::none();
         }
         let raw_target = self.chat.workflow_target.trim().to_owned();

@@ -903,14 +903,44 @@ impl State {
         }
         s.status.clear();
         let from_editor = s.editor.text().trim() == text.trim();
+        let (goal_verb, _) = args
+            .trim()
+            .split_once(char::is_whitespace)
+            .map(|(v, r)| (v.trim(), r.trim()))
+            .unwrap_or((args.trim(), ""));
+        let is_goal_control = matches!(
+            goal_verb,
+            "" | "status"
+                | "history"
+                | "add"
+                | "decision"
+                | "done"
+                | "undo"
+                | "pause"
+                | "resume"
+                | "cancel"
+                | "block"
+                | "complete"
+                | "fail"
+        );
+        let unsent_goal_draft = s.turns.is_empty()
+            && !s.workflow_active
+            && s.record.plan.goals.last().is_some_and(|g| !g.ended());
         if name == "goal"
             && !s.plain()
-            && !args.is_empty()
-            && !matches!(args, "status" | "history")
-            && s.record.plan.goals.last().is_none_or(|g| g.ended())
+            && !is_goal_control
+            && (s.record.plan.goals.last().is_none_or(|g| g.ended()) || unsent_goal_draft)
         {
             if from_editor {
+                let replaced = if unsent_goal_draft {
+                    s.record.plan.goals.pop()
+                } else {
+                    None
+                };
                 if let Err(error) = s.record.plan.command(args) {
+                    if let Some(prev) = replaced {
+                        s.record.plan.goals.push(prev);
+                    }
                     s.status = error.into();
                     return Task::none();
                 }
@@ -967,17 +997,37 @@ impl State {
             }
             "context" | "usage" | "status" => self.page = Page::Usage,
             "goal" => {
-                // An objective typed in Agent chat stays in that composer;
-                // the goal view remains available through /goal or its button.
-                if s.plain() || args.is_empty() || matches!(args, "status" | "history") {
+                // Keep Agent chat inline: only open the writing goal form when
+                // invoked in a plain text chat or with bare `/goal`.
+                if s.plain() || args.is_empty() {
                     self.page = Page::Goals;
                     if !s.plain() {
                         self.show_writing_goal = true;
                     }
+                } else if matches!(args, "status" | "history") {
+                    s.status = match s.record.plan.goals.last() {
+                        Some(g) => format!(
+                            "Goal: '{}' ({:?}, {}/{} tasks). Use /goal cancel to clear.",
+                            g.title,
+                            g.phase,
+                            g.done(),
+                            g.tasks.len()
+                        ),
+                        None => {
+                            "No active goal. Run /goal <objective> or /workflow run <preset> [url]."
+                                .into()
+                        }
+                    };
                 }
                 let prev_goal_count = s.record.plan.goals.len();
                 if let Err(error) = s.record.plan.command(args) {
-                    s.status = error.into();
+                    s.status = if error == "Finish or cancel the current goal first."
+                        && let Some(g) = s.record.plan.goals.last().filter(|g| !g.ended())
+                    {
+                        format!("Finish or cancel '{}' first (run /goal cancel).", g.title)
+                    } else {
+                        error.into()
+                    };
                     consume = false
                 } else {
                     if s.record.plan.goals.len() > prev_goal_count {
@@ -1064,11 +1114,9 @@ impl State {
                         }
                     }
                 } else if verb == "list" {
-                    self.page = Page::Goals;
                     let names: Vec<_> = super::pentest::presets().iter().map(|p| p.name).collect();
                     s.status = format!("Pentest workflows: {}", names.join(", "));
                 } else if verb == "policy" {
-                    self.page = Page::Goals;
                     if rest.is_empty() {
                         s.status = format!(
                             "Autonomy policy: {} ({}). Usage: /workflow policy <manual|in_scope_auto|auto_test>",
@@ -1167,7 +1215,6 @@ impl State {
                         .unwrap_or((rest, ""));
                     match t_verb {
                         "" | "list" => {
-                            self.page = Page::Goals;
                             let ids: Vec<String> =
                                 builtin_scenarios().into_iter().map(|sc| sc.id).collect();
                             s.status = format!(
@@ -1176,11 +1223,9 @@ impl State {
                             );
                         }
                         "selfcheck" => {
-                            self.page = Page::Goals;
                             follow_up = Some(Task::done(msg(A::RunAutomationSelfCheck)));
                         }
                         "status" => {
-                            self.page = Page::Goals;
                             if let Some(card) = &self.last_scorecard {
                                 s.status = format!(
                                     "Scorecard '{}': {} ({}% — {}/{} checks, {} rounds, {} proofs).",
@@ -1205,7 +1250,6 @@ impl State {
                             let scenario_id = parts.next().unwrap_or("");
                             let target_override = parts.next();
                             let Some(scenario) = find_scenario(scenario_id) else {
-                                self.page = Page::Goals;
                                 s.status = format!(
                                     "Unknown automation scenario '{scenario_id}'. Run /workflow test list."
                                 );
@@ -1221,7 +1265,6 @@ impl State {
                                         .into();
                                 consume = false;
                             } else if project.scope.rules().is_empty() {
-                                self.page = Page::Goals;
                                 s.status = "Project::scope is empty. Add an authorized target scope rule (Target > Scope) before running Auto-Test.".into();
                                 consume = false;
                             } else if let Some(target_url) = target_override
@@ -1229,7 +1272,6 @@ impl State {
                                     .ok()
                                     .is_none_or(|u| !project.scope.contains(&u))
                             {
-                                self.page = Page::Goals;
                                 s.status = format!(
                                     "Hardline safety floor: target '{target_url}' is outside Project::scope."
                                 );
@@ -1295,9 +1337,15 @@ impl State {
                         s.status =
                             "Turn off Save locally before running a project workflow.".into();
                         consume = false;
-                    } else if s.record.plan.goals.last().is_some_and(|g| !g.ended()) {
-                        self.page = Page::Goals;
-                        s.status = "Finish or cancel the current goal first.".into();
+                    } else if !unsent_goal_draft
+                        && let Some(blocking) =
+                            s.record.plan.goals.last().filter(|g| !g.ended())
+                    {
+                        self.page = Page::Chat;
+                        s.status = format!(
+                            "Finish or cancel '{}' first (run /goal cancel).",
+                            blocking.title
+                        );
                         consume = false;
                     } else {
                         let first = positional[0];
@@ -1313,17 +1361,20 @@ impl State {
                                 .is_none_or(|parsed| !project.scope.contains(&parsed))
                         });
                         if auto_flag && scope_empty {
-                            self.page = Page::Goals;
+                            self.page = Page::Chat;
                             s.status = "Hardline safety floor: add at least one Target > Scope rule before using /workflow run --auto.".into();
                             consume = false;
                         } else if target_out_of_scope {
-                            self.page = Page::Goals;
+                            self.page = Page::Chat;
                             s.status = format!(
                                 "Hardline safety floor: target '{}' is outside Project::scope.",
                                 target_url.unwrap_or_default()
                             );
                             consume = false;
                         } else {
+                            if unsent_goal_draft {
+                                s.record.plan.goals.pop();
+                            }
                             let full_objective = positional.join(" ");
                             let preset_proc = super::pentest::find_preset(first);
                             let goal =
@@ -1367,7 +1418,20 @@ impl State {
                         }
                     }
                 } else if matches!(verb, "" | "status" | "history") {
-                    self.page = Page::Goals;
+                    self.page = Page::Chat;
+                    s.status = match s.record.plan.goals.last() {
+                        Some(g) => format!(
+                            "Workflow: '{}' ({:?}, {}/{} tasks). Use /goal cancel to clear.",
+                            g.title,
+                            g.phase,
+                            g.done(),
+                            g.tasks.len()
+                        ),
+                        None => {
+                            "No active workflow. Run /workflow run <preset> [url] [--auto]."
+                                .into()
+                        }
+                    };
                 } else if matches!(
                     verb,
                     "add"
@@ -1380,7 +1444,7 @@ impl State {
                         | "complete"
                         | "fail"
                 ) {
-                    self.page = Page::Goals;
+                    self.page = Page::Chat;
                     if s.record.keep {
                         s.status =
                             "Turn off Save locally before updating a project workflow.".into();
@@ -1394,15 +1458,24 @@ impl State {
                         save = true;
                     }
                 } else {
-                    self.page = Page::Goals;
+                    self.page = Page::Chat;
                     if s.record.keep {
                         s.status =
                             "Turn off Save locally before starting a project workflow.".into();
                         consume = false;
-                    } else if s.record.plan.goals.last().is_some_and(|g| !g.ended()) {
-                        s.status = "Finish or cancel the current goal first.".into();
+                    } else if !unsent_goal_draft
+                        && let Some(blocking) =
+                            s.record.plan.goals.last().filter(|g| !g.ended())
+                    {
+                        s.status = format!(
+                            "Finish or cancel '{}' first (run /goal cancel).",
+                            blocking.title
+                        );
                         consume = false;
                     } else {
+                        if unsent_goal_draft {
+                            s.record.plan.goals.pop();
+                        }
                         let goal = super::pentest::build_workflow_goal(args);
                         let preset_proc = super::pentest::find_preset(args);
                         s.tools_enabled = true;

@@ -8,7 +8,7 @@ use iced::{
     widget::{checkbox, column, row, scrollable},
 };
 use kibo::agents::blueprint::{
-    BlueprintConfig, builtin_blueprints, format_blueprint_frontmatter, parse_blueprint_frontmatter,
+    BlueprintConfig, builtin_blueprints, parse_blueprint_frontmatter,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -46,6 +46,16 @@ fn expires(last: i64) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 impl Skill {
+    fn preview(&self) -> String {
+        self.versions
+            .last()
+            .and_then(|v| v.lines().next())
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect()
+    }
+
     fn expires(&self) -> bool {
         self.temporary && !self.locked && !self.pinned
     }
@@ -78,36 +88,28 @@ pub(super) struct Library {
     review_exchanges: Vec<usize>,
     reviews: usize,
     #[serde(skip)]
-    pub token: Option<Arc<()>>,
-    #[serde(skip)]
     pub(super) review_token: Option<Arc<()>>,
     #[serde(skip)]
     pub(super) session_tool_names: Vec<String>,
+    #[serde(skip)]
+    expanded_skill: Option<String>,
 }
 #[derive(Clone)]
 pub(crate) enum Action {
-    Import,
-    Imported(Arc<()>, Result<Option<String>, &'static str>),
     Reviewed(Arc<()>, Vec<(String, String)>),
-    Export(usize),
-    Exported(Arc<()>, &'static str),
     Stored(Arc<()>, Result<(), &'static str>),
     RetrySave,
     Expire,
-    Temporary(usize, bool),
     Toggle(bool),
     Review(bool),
     Approve(usize),
     Reject(usize),
-    Pin(usize),
-    Lock(usize),
+    ToggleDetails(usize),
     Archive(usize),
     Rollback(usize),
     Delete(usize),
     Forget(usize),
     Draft(String),
-    Use(usize),
-    ToggleBlueprint(usize, bool),
 }
 fn send(e: Action) -> M {
     msg(A::Library(e))
@@ -267,17 +269,9 @@ impl Library {
             .iter()
             .filter(|s| !s.archived && !s.expired(time))
             .map(|s| {
-                let first_line = s
-                    .versions
-                    .last()
-                    .and_then(|v| v.lines().next())
-                    .unwrap_or("")
-                    .chars()
-                    .take(120)
-                    .collect();
                 (
                     s.name.clone(),
-                    first_line,
+                    s.preview(),
                     s.global,
                     s.pinned,
                     s.locked,
@@ -443,13 +437,52 @@ impl Library {
         Ok(skill.versions.len())
     }
 
+    pub(super) fn read_approved_skill(
+        &mut self,
+        name: &str,
+    ) -> Option<(String, String, usize, String)> {
+        let clean = name.trim().trim_start_matches('/');
+        if self.disabled || clean.is_empty() {
+            return None;
+        }
+        let i = self
+            .skills
+            .iter()
+            .position(|s| !s.archived && !s.expired(now()) && s.name == clean)?;
+        let s = &mut self.skills[i];
+        let body = s.versions.last()?.clone();
+        s.uses = s.uses.saturating_add(1);
+        s.last = Local::now().timestamp();
+        let scope = if s.global { "global" } else { "project" }.to_owned();
+        Some((s.name.clone(), scope, s.versions.len(), body))
+    }
+
+    pub(super) fn propose_agent_skill(
+        &mut self,
+        name: &str,
+        procedure: &str,
+        temporary: bool,
+    ) -> Result<bool, &'static str> {
+        let clean = name.trim().trim_start_matches('/');
+        let body = procedure.trim();
+        let already_same = self
+            .skills
+            .iter()
+            .any(|s| s.name == clean && s.versions.last().is_some_and(|v| v == body))
+            || self.pending.iter().any(|p| p.name == clean && p.body == body)
+            || self.skills.iter().any(|s| s.versions.last().is_some_and(|v| v == body))
+            || self.pending.iter().any(|p| p.body == body);
+        self.propose(clean, body, temporary)?;
+        Ok(!already_same)
+    }
+
     pub(super) fn prompt_index(&self) -> String {
         use std::fmt::Write;
         let summaries = self.list_skill_summaries();
         let mut out = String::new();
         if !summaries.is_empty() {
             out.push_str(
-                "### Approved workspace skills & workflows (call skill_view or /<name>)\n",
+                "### Approved workspace skills (call read_skill or type /<name>)\n",
             );
             for (name, preview, global, _, _, _, _) in summaries.iter().take(24) {
                 let scope = if *global { "global" } else { "project" };
@@ -458,7 +491,7 @@ impl Library {
         }
         let _ = writeln!(
             out,
-            "### Built-in penetration workflows (call workflow_update(action=\"start\", target=\"<name>\") or skill_view)"
+            "### Built-in workflow presets (run via /workflow run <preset> [url])"
         );
         for preset in super::pentest::presets() {
             let _ = writeln!(out, "- `{}`: {}", preset.name, preset.summary);
@@ -868,15 +901,13 @@ impl State {
 
     pub fn library_action(&mut self, e: Action) -> Task<M> {
         let index = match &e {
-            Action::Imported(id, _) | Action::Reviewed(id, _) | Action::Exported(id, _) => {
+            Action::Reviewed(id, _) => {
                 let Some(index) = self.sessions.iter().position(|s| {
-                    let library = &s.record.library;
-                    let token = if matches!(&e, Action::Reviewed(..)) {
-                        &library.review_token
-                    } else {
-                        &library.token
-                    };
-                    token.as_ref().is_some_and(|k| Arc::ptr_eq(k, id))
+                    s.record
+                        .library
+                        .review_token
+                        .as_ref()
+                        .is_some_and(|k| Arc::ptr_eq(k, id))
                 }) else {
                     return Task::none();
                 };
@@ -913,90 +944,9 @@ impl State {
                         let _ = l.stage(&name, &body);
                     }
                     if !l.pending.is_empty() {
-                        s.status = "Writing suggestions ready in Skills.".into()
+                        s.status = "Skill suggestions ready in Memory & skills.".into()
                     }
                 }
-            }
-            Import if l.token.is_none() && !l.disabled => {
-                let id = Arc::new(());
-                l.token = Some(id.clone());
-                return Task::perform(
-                    async {
-                        let Some(file) = rfd::AsyncFileDialog::new()
-                            .add_filter("Skill", &["md"])
-                            .pick_file()
-                            .await
-                        else {
-                            return Ok(None);
-                        };
-                        let path = file.path().to_owned();
-                        crate::workers::run(move || {
-                            use std::io::Read;
-                            let file =
-                                std::fs::File::open(path).map_err(|_| "Could not open skill.")?;
-                            let mut data = String::new();
-                            file.take(32769)
-                                .read_to_string(&mut data)
-                                .map_err(|_| "Use a UTF-8 file.")?;
-                            if data.len() > 32768 {
-                                return Err("Skill file exceeds 32 KiB.");
-                            }
-                            Ok(Some(data))
-                        })
-                        .await?
-                    },
-                    move |r| send(Imported(id.clone(), r)),
-                );
-            }
-            Imported(_, result) => {
-                l.token = None;
-                match result {
-                    Ok(Some(text)) => {
-                        if let Err(e) = parse_with_blueprint(&text).and_then(|(name, body, bp)| {
-                            l.propose_with_blueprint(&name, &body, false, bp)
-                        }) {
-                            s.status = e.into()
-                        }
-                    }
-                    Err(e) => s.status = e.into(),
-                    _ => {}
-                }
-            }
-            Exported(_, status) => {
-                l.token = None;
-                s.status = status.into();
-                return Task::none();
-            }
-            Export(i) if i < l.skills.len() && l.token.is_none() => {
-                let token = Arc::new(());
-                l.token = Some(token.clone());
-                let skill = &l.skills[i];
-                let bp_yaml = skill
-                    .blueprint
-                    .as_ref()
-                    .map(format_blueprint_frontmatter)
-                    .unwrap_or_default();
-                let contents = format!(
-                    "---\nname: {}\n{bp_yaml}description: Reviewed writing template\n---\n{}\n",
-                    skill.name,
-                    skill.versions.last().map_or("", String::as_str)
-                );
-                return Task::perform(
-                    async move {
-                        if let Some(file) = rfd::AsyncFileDialog::new()
-                            .set_file_name("SKILL.md")
-                            .save_file()
-                            .await
-                        {
-                            return match file.write(contents.as_bytes()).await {
-                                Ok(()) => "Exported SKILL.md.",
-                                Err(_) => "Could not export SKILL.md.",
-                            };
-                        }
-                        "Skill export cancelled."
-                    },
-                    move |status| send(Exported(token.clone(), status)),
-                );
             }
             Approve(i) if i < l.pending.len() => {
                 if l.skills
@@ -1011,15 +961,11 @@ impl State {
             Reject(i) if i < l.pending.len() => {
                 l.pending.remove(i);
             }
-            Temporary(i, on) if i < l.skills.len() && !l.skills[i].locked => {
-                let skill = &mut l.skills[i];
-                skill.temporary = on;
-                if on {
-                    skill.last = now();
-                }
+            ToggleDetails(i) if i < l.skills.len() => {
+                let name = &l.skills[i].name;
+                l.expanded_skill = (l.expanded_skill.as_ref() != Some(name)).then(|| name.clone());
+                return Task::none();
             }
-            Pin(i) if i < l.skills.len() => l.skills[i].pinned = !l.skills[i].pinned,
-            Lock(i) if i < l.skills.len() => l.skills[i].locked = !l.skills[i].locked,
             Archive(i) if i < l.skills.len() && !l.skills[i].locked => {
                 l.skills[i].archived = !l.skills[i].archived;
                 if !l.skills[i].temporary {
@@ -1032,6 +978,9 @@ impl State {
                 l.skills[i].versions.pop();
             }
             Delete(i) if i < l.skills.len() && !l.skills[i].locked => {
+                if l.expanded_skill.as_ref() == Some(&l.skills[i].name) {
+                    l.expanded_skill = None;
+                }
                 l.skills.remove(i);
             }
             Forget(i) if i < l.notes.len() => {
@@ -1040,17 +989,6 @@ impl State {
             Draft(text) if !l.disabled => {
                 s.append(&text);
                 self.page = Page::Chat;
-            }
-            Use(i) if i < l.skills.len() && !l.disabled => {
-                if let Some(text) = l.insert_index(i, "") {
-                    s.append(&text);
-                    self.page = Page::Chat;
-                }
-            }
-            ToggleBlueprint(i, enabled) if i < l.skills.len() && !l.skills[i].locked => {
-                if let Some(bp) = l.skills[i].blueprint.as_mut() {
-                    bp.enabled = enabled;
-                }
             }
             _ => return Task::none(),
         }
@@ -1068,153 +1006,191 @@ impl Session {
         use Action::*;
         let l = &self.record.library;
         let preferences = column![
-            checkbox(!l.disabled).label("Enable library").on_toggle(|v|send(Toggle(v))),
-            checkbox(l.review).label("Auto-learn skills & tool workflows locally").on_toggle(|v|send(Review(v))),
-            label("Review writing preferences and internal tool workflows every 10 exchanges and after verified goals. Only approved skills can be used.")
-                .size(13).tone(super::view::MUTED),
-            hline(),
-            label(format!("{} pending suggestions  ·  {} local reviews  ·  0 provider tokens", l.pending.len(), l.reviews)).size(12),
-        ].spacing(8);
+            checkbox(!l.disabled)
+                .label("Enable memory & skills")
+                .on_toggle(|v| send(Toggle(v))),
+            checkbox(l.review)
+                .label("Auto-suggest skills locally")
+                .on_toggle(|v| send(Review(v))),
+            label("Checks every 10 exchanges. Suggestions need your approval.")
+                .size(12)
+                .tone(super::view::MUTED),
+            label(format!(
+                "{} pending  ·  {} reviews  ·  local only",
+                l.pending.len(),
+                l.reviews
+            ))
+            .size(12)
+            .tone(super::view::MUTED),
+        ]
+        .spacing(8);
         let mut view = column![
             btn("Back to chat", msg(A::Page(Page::Chat))),
             title("Memory and skills").size(20),
             super::notes::scope_tabs(None),
-            label("Skills and pending drafts are available in every chat on this device. Review drafts before using them.")
-                .size(13).tone(super::view::MUTED),
+            label("Notes and approved skills are saved on this device.")
+                .size(12)
+                .tone(super::view::MUTED),
             super::view::panel(preferences),
-            title("Notes"),
-            label("/memory <note>  ·  Keep private data out of notes.").size(13).tone(super::view::MUTED)
-        ].spacing(9);
-        for (i, note) in l.notes.iter().enumerate() {
-            view = view.push(label(note)).push(
-                row![
-                    btn("Use in draft", send(Draft(note.clone()))),
-                    btn("Delete", send(Forget(i)))
-                ]
-                .spacing(6),
-            );
+            bold("Notes").size(15),
+            label("/memory <note>  ·  Keep passwords, keys, and tokens out of notes.")
+                .size(12)
+                .tone(super::view::MUTED),
+        ]
+        .spacing(9);
+        if l.notes.is_empty() {
+            view = view.push(label("No notes yet.").size(12).tone(super::view::MUTED));
+        } else {
+            for (i, note) in l.notes.iter().enumerate() {
+                view = view.push(super::view::panel(
+                    column![
+                        label(note).size(13),
+                        row![
+                            btn("Use in draft", send(Draft(note.clone()))),
+                            btn("Delete", send(Forget(i))),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(6),
+                ));
+            }
         }
         view = view
             .push(hline())
-            .push(bold("Pending review"))
-            .push(label(
-                "/skills add <name> <template>  ·  /refine  ·  /workflow install",
-            ))
+            .push(bold("Pending review").size(15))
             .push(
-                row![
-                    btn("Import SKILL.md", send(Import)),
-                    btn(
-                        "Install pentest workflows",
-                        msg(A::Command(super::commands::Command::Run(
-                            "/workflow install".into()
-                        ))),
-                    )
-                ]
-                .spacing(6),
+                label("/skills add <name> <text>  ·  /refine")
+                    .size(12)
+                    .tone(super::view::MUTED),
             );
-        for (
-            i,
-            Candidate {
-                name,
-                body,
-                created,
-                temporary,
-                blueprint: _,
-            },
-        ) in l.pending.iter().enumerate()
-        {
-            view = view
-                .push(bold(format!("/{name}")))
-                .push(label(format!("Pending until {}", expires(*created))));
-            if *temporary && !l.skills.iter().any(|s| s.name == *name) {
-                view = view.push(label("Temporary after approval. Pin or lock to keep it."));
-            }
-            for entry in l.skills.iter().filter(|s| s.name == *name) {
-                if let Some(previous) = entry.versions.last() {
-                    let scope = if entry.global { "Global" } else { "Project" };
-                    view = view.push(label(format!("Current ({scope})\n{previous}")));
+        if l.pending.is_empty() {
+            view = view.push(
+                label("No pending suggestions.")
+                    .size(12)
+                    .tone(super::view::MUTED),
+            );
+        } else {
+            for (
+                i,
+                Candidate {
+                    name,
+                    body,
+                    created,
+                    temporary,
+                    blueprint: _,
+                },
+            ) in l.pending.iter().enumerate()
+            {
+                let exists = l.skills.iter().any(|s| s.name == *name);
+                let mut card = column![
+                    row![
+                        bold(format!("/{name}")).size(13),
+                        label(format!(
+                            "Expires {}{}",
+                            expires(*created),
+                            if *temporary && !exists {
+                                "  ·  Temporary"
+                            } else {
+                                ""
+                            }
+                        ))
+                        .size(11)
+                        .tone(super::view::MUTED),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center),
+                ]
+                .spacing(6);
+                for entry in l.skills.iter().filter(|s| s.name == *name) {
+                    if let Some(previous) = entry.versions.last() {
+                        card = card.push(
+                            label(format!("Current\n{previous}"))
+                                .size(12)
+                                .tone(super::view::MUTED),
+                        );
+                    }
                 }
-            }
-            let caption = if l.skills.iter().any(|s| s.name == *name) {
-                "Update global skill"
-            } else {
-                "Approve globally"
-            };
-            let actions = row![btn(caption, send(Approve(i)))];
-            view = view.push(label(format!("Proposed\n{body}"))).push(
-                actions
-                    .push(btn("Reject", send(Reject(i))))
+                let caption = if exists {
+                    "Update global skill"
+                } else {
+                    "Approve globally"
+                };
+                card = card.push(label(body).size(13)).push(
+                    row![
+                        primary(caption, send(Approve(i))),
+                        btn("Reject", send(Reject(i))),
+                    ]
                     .spacing(6)
                     .wrap(),
-            );
+                );
+                view = view.push(super::view::panel(card));
+            }
         }
-        view = view.push(hline()).push(bold("Templates"));
-        for (i, s) in l.skills.iter().enumerate() {
-            let age = now().saturating_sub(s.last) / 86400;
-            let status = if s.archived {
-                "Archived"
-            } else if age >= 14 && !s.pinned && !s.locked {
-                "Stale"
-            } else {
-                "Active"
-            };
-            view = view
-                .push(bold(format!(
-                    "/{}   {}   {status}   {} uses",
-                    s.name,
-                    if s.global { "Global" } else { "Project" },
-                    s.uses
-                )))
-                .push(label(s.versions.last().map_or("", String::as_str)))
-                .push(
-                    row![
-                        btn("Use", send(Use(i))),
-                        btn(if s.pinned { "Unpin" } else { "Pin" }, send(Pin(i))),
-                        btn(if s.locked { "Unlock" } else { "Lock" }, send(Lock(i))),
-                        btn("Export", send(Export(i)))
-                    ]
-                    .spacing(5),
-                );
-            if let Some(bp) = &s.blueprint {
-                view = view.push(
-                    checkbox(bp.enabled)
-                        .label(format!(
-                            "Auto-trigger blueprint [{}] ({}, max {} rounds)",
-                            bp.trigger.label(),
-                            bp.autonomy.label(),
-                            bp.max_rounds
-                        ))
-                        .on_toggle(move |v| send(ToggleBlueprint(i, v))),
-                );
-            }
-            if s.expires() {
-                view = view.push(label(format!(
-                    "Temporary - deletes {} unless used, pinned or locked",
-                    expires(s.last)
-                )));
-            }
-            if !s.locked {
-                view = view.push(
-                    checkbox(s.temporary)
-                        .label("Delete after 30 days without use")
-                        .on_toggle(move |v| send(Temporary(i, v))),
-                );
-                view = view.push(
-                    row![
-                        btn(
-                            if s.archived { "Restore" } else { "Archive" },
-                            send(Archive(i))
-                        ),
-                        btn("Rollback", send(Rollback(i))),
-                        btn("Delete", send(Delete(i)))
-                    ]
-                    .spacing(5),
-                );
-            }
-            if s.versions.len() > 1 {
-                for (index, old) in s.versions[..s.versions.len() - 1].iter().enumerate() {
-                    view = view.push(label(format!("Version {}\n{old}", index + 1)));
+        view = view.push(hline()).push(bold("Skills").size(15)).push(
+            label("Type /<name> in chat to insert a skill.")
+                .size(12)
+                .tone(super::view::MUTED),
+        );
+        if l.skills.is_empty() {
+            view = view.push(
+                label("No approved skills yet.")
+                    .size(12)
+                    .tone(super::view::MUTED),
+            );
+        } else {
+            for (i, s) in l.skills.iter().enumerate() {
+                let mut meta = vec![if s.global { "Global" } else { "Project" }.to_owned()];
+                if s.archived {
+                    meta.push("Archived".to_owned());
+                } else if s.locked {
+                    meta.push("Locked".to_owned());
                 }
+                if s.expires() {
+                    meta.push(format!("Expires {}", expires(s.last)));
+                }
+                if s.versions.len() > 1 {
+                    let prev = s.versions.len() - 1;
+                    meta.push(format!(
+                        "{prev} previous version{}",
+                        if prev == 1 { "" } else { "s" }
+                    ));
+                }
+                let body = s.versions.last().map_or("", String::as_str);
+                let preview = s.preview();
+                let has_details = preview != body;
+                let expanded = l.expanded_skill.as_ref() == Some(&s.name);
+                let mut header = row![
+                    bold(format!("/{}", s.name)).size(13),
+                    label(meta.join("  ·  ")).size(11).tone(super::view::MUTED),
+                ]
+                .spacing(8)
+                .align_y(iced::Center);
+                if has_details {
+                    header = header.push(btn(
+                        if expanded { "Hide details" } else { "Details" },
+                        send(ToggleDetails(i)),
+                    ));
+                }
+                let collapsed = has_details && !expanded;
+                let content = if collapsed {
+                    label(format!("{}…", preview.trim_end_matches([' ', '.'])))
+                        .tone(super::view::MUTED)
+                } else {
+                    label(body)
+                };
+                let mut card = column![header.wrap(), content.size(13)].spacing(6);
+                if !s.locked && !collapsed {
+                    let mut actions = row![].spacing(6);
+                    if s.archived {
+                        actions = actions.push(btn("Restore", send(Archive(i))));
+                    }
+                    if s.versions.len() > 1 {
+                        actions = actions.push(btn("Rollback", send(Rollback(i))));
+                    }
+                    actions = actions.push(btn("Delete", send(Delete(i))));
+                    card = card.push(actions.wrap());
+                }
+                view = view.push(super::view::panel(card));
             }
         }
         scrollable(view.width(Fill)).height(Fill).into()

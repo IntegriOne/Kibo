@@ -484,7 +484,14 @@ impl App {
             "send_group_single_packet" => self.tool_send_group_single_packet_async(call),
             "start_intruder" => self.tool_start_intruder(session_idx, call),
             "await_engine_task" => self.tool_await_engine_task(session_idx, call),
-            // ---- Synchronous memory, proxy, repeater & intruder tools ----
+            "propose_skill" => match self.tool_propose_skill(session_idx, &call.arguments) {
+                Ok((val, ui_task)) => ToolDispatch::Ready {
+                    item: ok_result(call, wrap_untrusted_http_output(&call.name, val)),
+                    ui_task: Some(ui_task),
+                },
+                Err(err) => err_result(call, err).into_ready(),
+            },
+            // ---- Synchronous memory, proxy, repeater, intruder & skill tools ----
             _ => match self.execute_sync_tool(&call.name, &call.arguments) {
                 Ok(val) => {
                     let wrapped = wrap_untrusted_http_output(&call.name, val);
@@ -694,6 +701,7 @@ impl App {
             "control_intruder" => self.tool_control_intruder(args),
             "get_intruder_results" => self.tool_get_intruder_results(args),
             "get_intruder_result_detail" => self.tool_get_intruder_result_detail(args),
+            "read_skill" => self.tool_read_skill(args),
             other => Err(format!("Unknown Kibo tool: {other}")),
         }
     }
@@ -5718,6 +5726,86 @@ impl App {
             "pending_review": lib.pending_names(),
             "pentest_workflows": presets,
         }))
+    }
+
+    fn tool_read_skill(&mut self, args: &Value) -> Result<Value, String> {
+        let name = arg_str(args, "name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing skill name.")?;
+        let si = self.chat.index;
+        let Some((resolved_name, scope, version_count, procedure)) =
+            self.chat.sessions[si].record.library.read_approved_skill(name)
+        else {
+            return Err(format!(
+                "Approved skill '{name}' not found (or disabled). Only approved skills in Memory & skills can be read."
+            ));
+        };
+        Ok(json!({
+            "name": resolved_name,
+            "scope": scope,
+            "version_count": version_count,
+            "procedure": procedure,
+        }))
+    }
+
+    fn tool_propose_skill(
+        &mut self,
+        session_idx: usize,
+        args: &Value,
+    ) -> Result<(Value, Task<M>), String> {
+        let raw_name = arg_str(args, "name")
+            .map(|s| s.trim().trim_start_matches('/'))
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing skill name.")?;
+        let procedure = arg_str(args, "procedure")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing skill procedure.")?;
+        let reason = arg_str(args, "reason").map(str::trim).unwrap_or("");
+        let temporary = arg_bool(args, "temporary", true);
+        let session = self
+            .chat
+            .sessions
+            .get(session_idx)
+            .ok_or("Chat session not found.")?;
+        if session.contains_key(procedure) || (!reason.is_empty() && session.contains_key(reason)) {
+            return Err("Refusing to store active provider API key inside a skill.".into());
+        }
+        if !reason.is_empty() && super::library::sensitive(reason) {
+            return Err("Skill reason contains sensitive data.".into());
+        }
+        let body = if reason.is_empty() {
+            procedure.to_owned()
+        } else {
+            format!("{procedure}\n\nWhy reuse: {reason}")
+        };
+        let newly_staged = self.chat.sessions[session_idx]
+            .record
+            .library
+            .propose_agent_skill(raw_name, &body, temporary)
+            .map_err(|e| e.to_owned())?;
+        let pending_count = self.chat.sessions[session_idx]
+            .record
+            .library
+            .pending_names()
+            .len();
+        if newly_staged {
+            self.chat.sessions[session_idx].status =
+                format!("Skill suggestion '/{raw_name}' ready in Memory & skills.");
+        }
+        let ui_task = self.chat.publish_library(session_idx);
+        Ok((
+            json!({
+                "staged": true,
+                "already_existed": !newly_staged,
+                "name": raw_name,
+                "status": "pending_review",
+                "pending_count": pending_count,
+                "note": "Review and approve in Memory & skills before this skill becomes active.",
+            }),
+            ui_task,
+        ))
     }
 
     fn tool_skill_view(&mut self, args: &Value) -> Result<Value, String> {

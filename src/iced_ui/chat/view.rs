@@ -70,7 +70,6 @@ pub(super) fn navigation_pages(compact: bool, sidebar: bool) -> (Vec<Page>, Vec<
     [
         Chat,
         History,
-        Goals,
         Orchestrator,
         Context,
         Settings,
@@ -84,7 +83,7 @@ pub(super) fn navigation_pages(compact: bool, sidebar: bool) -> (Vec<Page>, Vec<
     .filter(|&page| page != History || !sidebar)
     .partition(|page| match page {
         Chat | History | Provider => true,
-        Goals | Context | Settings => !compact,
+        Context | Settings => !compact,
         _ => false,
     })
 }
@@ -1383,10 +1382,9 @@ impl Session {
                     .label("Verify tool evidence before finishing a pentest workflow")
                     .on_toggle(|v| msg(A::ToggleStrictVerify(v))),
                 row![
-                    primary("Open Workflow", msg(A::Page(Page::Goals))),
+                    primary("Examples", msg(A::Page(Page::Examples))),
                     btn("Tools", msg(A::Page(Page::Context))),
                     btn("Provider & API Key", msg(A::Page(Page::Provider))),
-                    btn("Workflow Help", msg(A::Page(Page::WorkflowHelp))),
                 ]
                 .spacing(6),
             ]
@@ -1676,7 +1674,7 @@ impl Session {
         let bytes = self.context_bytes();
         let mut actions = row![
             quiet("Attach", msg(A::Page(Page::Context))),
-            quiet("🎯 Goals", msg(A::Page(Page::Goals))),
+            quiet("Examples", msg(A::Page(Page::Examples))),
             label(format!("{} / {} bytes", bytes, self.profile.context))
                 .size(12)
                 .tone(MUTED)
@@ -1916,12 +1914,7 @@ impl Session {
         );
 
         let col = column![
-            row![
-                btn("Chat commands", msg(A::Page(Page::Help))),
-                btn("Workflow help", msg(A::Page(Page::WorkflowHelp))),
-                btn("Open Workflow", msg(A::Page(Page::Goals))),
-            ]
-            .spacing(6),
+            row![btn("Chat commands", msg(A::Page(Page::Help)))].spacing(6),
             setup,
             title("1. Orchestrator loop (full & phased)").size(16),
             label("Each /workflow run preset automatically switches the active Orchestrator phase and tool allowlist.").size(12).tone(MUTED),
@@ -1931,22 +1924,22 @@ impl Session {
                 format!("/workflow run pentest-full-engagement {target} --auto"),
             ),
             command_card(
-                "Phase 1A — Passive recon (10 tools)",
-                "Zero outbound network requests: Memory, Proxy, and Web Memory only.",
+                "Phase 1A — Passive recon (12 tools)",
+                "Zero outbound network requests: Memory, Proxy, Web Memory, and Skills only.",
                 format!("/workflow run pentest-recon-scope {target} --auto"),
             ),
             command_card(
-                "Phase 1B — Recon + fetch JS/CDN (11 tools)",
+                "Phase 1B — Recon + fetch JS/CDN (13 tools)",
                 "Adds unauthenticated fetch_web_assets (no Cookie/Authorization) for bundles, chunk maps, and bootloaders.",
                 format!("/workflow run pentest-recon-fetch {target} --auto"),
             ),
             command_card(
-                "Phase 2 — Testing matrix loop (all 27 tools)",
+                "Phase 2 — Testing matrix loop (all 29 tools)",
                 "Tests coverage cells via Repeater, single-packet groups, and Intruder with record_test settlement guard.",
                 format!("/workflow run pentest-testing-loop {target} --auto"),
             ),
             command_card(
-                "Phase 3 — Discovery expansion (20 tools)",
+                "Phase 3 — Discovery expansion (22 tools)",
                 "Optional passive subdomain extraction and contextual hidden-path Intruder fuzzing with soft-404 baseline.",
                 format!("/workflow run pentest-discovery-expansion {target} --auto"),
             ),
@@ -2041,6 +2034,8 @@ fn tool_permission_note(name: &str) -> Option<&'static str> {
         "await_engine_task" => "Waits until an Intruder attack finishes or times out, returning a summary.",
         "get_intruder_results" => "Reads paginated Intruder rows with baseline #0, deltas, grep columns, and filters.",
         "get_intruder_result_detail" => "Reads full request/response and grep values for one Intruder row (0=baseline).",
+        "read_skill" => "Reads the full procedure of an approved skill saved in Memory & skills.",
+        "propose_skill" => "Stages a reusable, non-sensitive procedural skill in Pending review.",
         _ => return None,
     })
 }

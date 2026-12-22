@@ -64,6 +64,10 @@ impl TestLayout {
         self.labels.iter().any(|(s, _)| s.contains(needle))
     }
 
+    pub(crate) fn has_exact(&self, needle: &str) -> bool {
+        self.labels.iter().any(|(s, _)| s == needle)
+    }
+
     pub(crate) fn point(&self, label: &str, index: usize) -> iced::Point {
         self.labels
             .iter()

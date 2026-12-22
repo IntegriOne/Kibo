@@ -610,10 +610,7 @@ impl Session {
         .align_y(Center);
 
         if compact {
-            header = header.push(btn(
-                format!("{} / {}", snap.done, snap.total),
-                msg(A::Page(Page::Goals)),
-            ));
+            header = header.push(label(format!("{} / {}", snap.done, snap.total)).size(12));
         }
 
         let goal_tokens = |count| {
@@ -859,9 +856,7 @@ impl Session {
         if snap.goal_ended {
             controls = controls.push(quiet("Dismiss", msg(A::ActivityDismiss(snap.goal_index))));
         }
-        controls = controls
-            .push(quiet("Goals", msg(A::Page(Page::Goals))))
-            .push(quiet("Orchestrator", msg(A::Page(Page::Orchestrator))));
+        controls = controls.push(quiet("Orchestrator", msg(A::Page(Page::Orchestrator))));
         col = col.push(controls);
 
         Some(panel(col).padding(if compact { 8 } else { 10 }).into())

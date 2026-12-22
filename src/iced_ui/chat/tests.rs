@@ -14,8 +14,9 @@ fn chat_layout_navigation_keeps_each_main_destination_once() {
         assert!(tabs.contains(&Chat) && tabs.contains(&Provider));
         assert_eq!(tabs.contains(&History), !sidebar);
         assert!(more.contains(&Help) && more.contains(&Usage) && more.contains(&Library) && more.contains(&Examples));
+        assert!(!tabs.contains(&Goals) && !more.contains(&Goals));
         for page in [
-            Chat, History, Provider, Settings, Context, Goals, Examples, Usage, Library, Help,
+            Chat, History, Provider, Settings, Context, Examples, Usage, Library, Help,
         ] {
             let count = tabs.iter().chain(&more).filter(|&&p| p == page).count();
             assert_eq!(count + usize::from(sidebar && page == History), 1, "{page}");
@@ -143,6 +144,137 @@ fn chat_layout_permissions_guide_is_read_only_and_matches_registry() {
         assert_eq!(app.chat.sessions[0].tools_enabled, enabled);
         assert!(app.chat.sessions[0].pending.is_none());
         assert!(app.chat.sessions[0].turns.is_empty());
+    }
+}
+
+#[test]
+fn unsent_goal_draft_can_be_replaced_and_blocked_goal_mentions_cancel() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    let send_cmd = |app: &mut App, text: &str| {
+        let i = app.chat.index;
+        app.chat.sessions[i].editor = text_editor::Content::with_text(text);
+        finish(app, msg(A::Send));
+    };
+
+    // 1. First /goal stages the draft in Chat without sending; replacing it works without /goal cancel.
+    send_cmd(&mut app, "/goal First objective");
+    assert!(matches!(app.chat.page, Page::Chat));
+    assert_eq!(
+        app.chat.sessions[0].record.plan.active().unwrap().title,
+        "First objective"
+    );
+    send_cmd(&mut app, "/goal Second objective");
+    assert!(matches!(app.chat.page, Page::Chat));
+    assert_eq!(
+        app.chat.sessions[0].record.plan.active().unwrap().title,
+        "Second objective"
+    );
+    assert_eq!(app.chat.sessions[0].record.plan.goals.len(), 1);
+
+    // 2. Replacing an unsent /goal draft with /workflow run also succeeds in Chat.
+    send_cmd(&mut app, "/workflow run pentest-recon-scope");
+    assert!(matches!(app.chat.page, Page::Chat));
+    assert!(app.chat.sessions[0].workflow_active);
+
+    // 3. A genuinely active/paused workflow blocks a new /goal with title + /goal cancel, staying on Chat.
+    app.chat.sessions[0]
+        .record
+        .plan
+        .command("pause")
+        .expect("pause active workflow");
+    let blocking_title = app.chat.sessions[0]
+        .record
+        .plan
+        .goals
+        .last()
+        .unwrap()
+        .title
+        .clone();
+    send_cmd(&mut app, "/goal Blocked objective");
+    assert!(matches!(app.chat.page, Page::Chat));
+    assert!(app.chat.sessions[0].status.contains(&blocking_title));
+    assert!(app.chat.sessions[0].status.contains("/goal cancel"));
+
+    // 4. /goal cancel clears it while staying on Chat.
+    send_cmd(&mut app, "/goal cancel");
+    assert!(matches!(app.chat.page, Page::Chat));
+    assert!(app.chat.sessions[0].record.plan.goals.last().unwrap().ended());
+}
+
+#[test]
+fn memory_and_skills_view_is_simplified_without_legacy_controls() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    app.height = 1200. * app.zoom;
+    let i = app.chat.index;
+    app.chat.sessions[i]
+        .record
+        .library
+        .command("skills", "add concise-note Keep findings brief.", &[])
+        .expect("stage skill");
+    act(&mut app, A::Page(Page::Library));
+    let pending = TestLayout::window(&app, app.main_window);
+    assert!(pending.has_text("Memory and skills"));
+    assert!(pending.has_text("Enable memory & skills"));
+    assert!(pending.has_text("Auto-suggest skills locally"));
+    assert!(pending.has_text("Skills"));
+    assert!(pending.has_text("Approve globally"));
+    assert!(pending.has_text("Reject"));
+    assert!(!pending.has_text("Import SKILL.md"));
+    assert!(!pending.has_text("Install pentest workflows"));
+    assert!(!pending.has_text("/workflow install"));
+    assert!(!pending.has_text("Templates"));
+
+    finish(
+        &mut app,
+        msg(A::Library(super::library::Action::Approve(0))),
+    );
+    let approved = TestLayout::window(&app, app.main_window);
+    assert!(approved.has_text("/concise-note"));
+    assert!(approved.has_text("Keep findings brief."));
+    assert!(!approved.has_exact("Details"));
+    assert!(approved.has_exact("Delete"));
+    assert!(!approved.has_exact("Use"));
+    assert!(!approved.has_exact("Pin"));
+    assert!(!approved.has_exact("Lock"));
+    assert!(!approved.has_exact("Export"));
+    assert!(!approved.has_exact("Archive"));
+    assert!(!approved.has_text("Delete after 30 days without use"));
+}
+
+#[test]
+fn memory_and_skills_details_expand_one_skill_at_a_time() {
+    use library::Action as L;
+
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    app.height = 1200. * app.zoom;
+    act(&mut app, A::Page(Page::Library));
+    let brief = "Start with a summary.\nUse short paragraphs.";
+    let long = format!("{} End.", "é".repeat(120));
+    for (name, body) in [("brief", brief), ("long", long.as_str())] {
+        app.chat.sessions[app.chat.index]
+            .record
+            .library
+            .command("skills", &format!("add {name} {body}"), &[])
+            .unwrap();
+        assert!(TestLayout::window(&app, app.main_window).has_exact(body));
+        finish(&mut app, msg(A::Library(L::Approve(0))));
+    }
+    let closed = TestLayout::window(&app, app.main_window);
+    assert!(closed.has_exact("Start with a summary…"));
+    assert!(closed.has_exact(&format!("{}…", "é".repeat(120))));
+    assert!(closed.has_exact("Details"));
+    for (index, first, second) in [(0, true, false), (1, false, true), (1, false, false)] {
+        act(&mut app, A::Library(L::ToggleDetails(index)));
+        let layout = TestLayout::window(&app, app.main_window);
+        assert_eq!(layout.has_exact(brief), first);
+        assert_eq!(layout.has_exact(&long), second);
+        assert_eq!(layout.has_exact("Hide details"), first || second);
     }
 }
 
@@ -770,11 +902,11 @@ fn tool_enabled_chat_auto_learns_sanitized_pentest_workflow_after_ten_exchanges(
     let s = &mut app.chat.sessions[0];
     assert!(!s.plain());
     for tool in [
-        "get_scope",
-        "get_http_traffics",
-        "start_scan",
+        "save_web_memory",
+        "fetch_web_assets",
+        "read_web_memory",
         "create_repeater_group",
-        "send_batch_group",
+        "send_group_single_packet",
     ] {
         s.record.library.record_tool_name(tool);
     }
@@ -821,6 +953,125 @@ fn tool_enabled_chat_auto_learns_sanitized_pentest_workflow_after_ten_exchanges(
     let pending_disk = std::fs::read_to_string(home.pending()).unwrap();
     assert!(!pending_disk.contains("secret.internal"));
     assert!(!pending_disk.contains("token=abc"));
+}
+
+#[test]
+fn agent_propose_skill_and_read_skill_flow_with_secret_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = super::home::Home::new(tmp.path().join(".kibo"), None);
+
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    finish(
+        &mut app,
+        msg(A::Journal(super::journal::Event::TestHome(home.clone()))),
+    );
+    app.chat.sessions[0].profile.key = Zeroizing::new("sk-live-secret-key-9999".into());
+    app.chat.sessions[0]
+        .phase_guard
+        .set_phase(kibo::agents::orchestrator::OrchestratorPhase::ReconPassive);
+
+    let dispatch_raw = |app: &mut App, id: &str, name: &str, args: serde_json::Value| {
+        let call = ToolCallRequest {
+            id: id.into(),
+            name: name.into(),
+            arguments: args,
+        };
+        let agent_bridge::ToolDispatch::Ready { item, ui_task } = app.dispatch_agent_tool(0, &call)
+        else {
+            panic!("expected sync ready result for {name}");
+        };
+        (item, ui_task)
+    };
+
+    // 1. Secret / API key rejected via real dispatch.
+    let (err_key, _) = dispatch_raw(
+        &mut app,
+        "key-1",
+        "propose_skill",
+        serde_json::json!({
+            "name": "bad-key",
+            "procedure": "Use sk-live-secret-key-9999 when calling endpoint."
+        }),
+    );
+    assert!(!err_key.ok);
+
+    let (err_auth, _) = dispatch_raw(
+        &mut app,
+        "auth-1",
+        "propose_skill",
+        serde_json::json!({
+            "name": "bad-auth",
+            "procedure": "Send Authorization: Bearer abc123 to /api/me"
+        }),
+    );
+    assert!(!err_auth.ok);
+
+    // 2. Valid reusable procedure succeeds during ReconPassive, stages into Pending review, and returns ui_task.
+    let valid_args = serde_json::json!({
+        "name": "bootloader-js-recon",
+        "procedure": "1. Search proxy for bootloader endpoint.\n2. Fetch chunk URLs with fetch_web_assets.\n3. Run save_web_memory(sync_index).",
+        "reason": "Reusable across targets with backend JS bootloaders."
+    });
+    let (ok1, task1) = dispatch_raw(&mut app, "prop-1", "propose_skill", valid_args.clone());
+    assert!(ok1.ok, "propose_skill failed: {}", ok1.content);
+    assert!(task1.is_some(), "expected publish_library task");
+    let res1: serde_json::Value = serde_json::from_str(&ok1.content).unwrap();
+    assert_eq!(res1["staged"], true);
+    assert_eq!(res1["already_existed"], false);
+    assert_eq!(res1["status"], "pending_review");
+    assert!(app.chat.sessions[0].status.contains("bootloader-js-recon"));
+    assert!(
+        app.chat.sessions[0]
+            .record
+            .library
+            .pending_names()
+            .contains(&"bootloader-js-recon".to_owned())
+    );
+
+    // 3. Unapproved pending skill cannot be read yet.
+    let (unapproved, _) = dispatch_raw(
+        &mut app,
+        "read-0",
+        "read_skill",
+        serde_json::json!({"name": "bootloader-js-recon"}),
+    );
+    assert!(!unapproved.ok);
+
+    // 4. Duplicate identical proposal reports already_existed: true (reset guard for direct check).
+    app.chat.sessions[0]
+        .phase_guard
+        .set_phase(kibo::agents::orchestrator::OrchestratorPhase::Full);
+    let (ok2, _) = dispatch_raw(&mut app, "prop-2", "propose_skill", valid_args);
+    assert!(ok2.ok, "duplicate propose_skill failed: {}", ok2.content);
+    let res2: serde_json::Value = serde_json::from_str(&ok2.content).unwrap();
+    assert_eq!(res2["already_existed"], true);
+
+    // 5. After user approves in Memory & skills, read_skill and prompt_index return it.
+    finish(&mut app, msg(A::Library(super::library::Action::Approve(0))));
+    let (read_item, _) = dispatch_raw(
+        &mut app,
+        "read-1",
+        "read_skill",
+        serde_json::json!({"name": "bootloader-js-recon"}),
+    );
+    assert!(read_item.ok, "read_skill failed: {}", read_item.content);
+    let read: serde_json::Value = serde_json::from_str(&read_item.content).unwrap();
+    assert_eq!(read["name"], "bootloader-js-recon");
+    assert!(
+        read["procedure"]
+            .as_str()
+            .unwrap()
+            .contains("fetch_web_assets")
+    );
+    assert!(
+        app.chat.sessions[0]
+            .record
+            .library
+            .prompt_index()
+            .contains("bootloader-js-recon")
+    );
 }
 
 #[test]
@@ -1364,9 +1615,9 @@ fn kiss_provider_settings_quick_pentest_workflow_and_tool_browser() {
     app.chat.notice_remaining = 0;
     app.go(Tab::Chat, 0);
 
-    // 0. Top tab bar exposes Workflow & Settings directly, and shows live Mode badge.
+    // 0. Top tab bar exposes Settings directly (Workflow tab removed) and shows live Mode badge.
     let chat_ui = TestLayout::window(&app, app.main_window);
-    assert!(chat_ui.has_text("Workflow"));
+    assert!(!chat_ui.has_text("Workflow"));
     assert!(chat_ui.has_text("Settings"));
     assert!(chat_ui.has_text("Mode: Ask First"));
 

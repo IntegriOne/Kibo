@@ -304,10 +304,11 @@ fn goal_view_button_is_next_to_attach_and_keeps_the_composer_draft() {
     app.go(Tab::Chat, 0);
     let layout = TestLayout::window(&app, app.main_window);
     assert!(layout.has_text("Attach"));
-    assert!(layout.has_text("🎯 Goals"));
+    assert!(layout.has_text("Examples"));
+    assert!(!layout.has_text("🎯 Goals"));
     active(&mut app).editor = text_editor::Content::with_text("Unsent draft");
-    finish(&mut app, msg(Action::Page(Page::Goals)));
-    assert!(matches!(app.chat.page, Page::Goals));
+    finish(&mut app, msg(Action::Page(Page::Examples)));
+    assert!(matches!(app.chat.page, Page::Examples));
     assert_eq!(active(&mut app).editor.text(), "Unsent draft");
 }
 
