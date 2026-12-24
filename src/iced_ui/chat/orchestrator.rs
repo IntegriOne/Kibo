@@ -1017,21 +1017,9 @@ impl Session {
             )
         };
 
-        let mut col = column![
-            row![
-                label("Provider").size(13).width(120),
-                provider_picker,
-                space().width(Fill),
-                checkbox(cfg.enabled)
-                    .label("Orchestration enabled")
-                    .on_toggle(|on| msg(A::OrchestratorToggle(on))),
-            ]
+        let mut top_row = row![label("Provider").size(12).tone(MUTED), provider_picker]
             .spacing(8)
-            .align_y(Center),
-            phase_row,
-        ]
-        .spacing(10)
-        .width(Fill);
+            .align_y(Center);
 
         if selected_provider == Provider::Custom {
             let mut saved_keys = state.orchestrator.store.custom_keys();
@@ -1044,47 +1032,36 @@ impl Session {
             if !saved_keys.contains(&endpoint_key) {
                 saved_keys.insert(0, endpoint_key.clone());
             }
-            col = col.push(
-                row![
-                    label("Endpoint profile").size(12).width(120).tone(MUTED),
-                    pick_list(saved_keys, Some(endpoint_key.clone()), |k| {
-                        msg(A::OrchestratorCustomKey(k))
-                    })
-                    .text_size(11)
-                    .width(220),
-                    label(if endpoint_key == "custom" {
-                        "unscoped default (set URL in Provider to isolate)"
-                    } else {
-                        "isolated by normalized URL hash"
-                    })
-                    .size(11)
-                    .tone(MUTED),
-                ]
-                .spacing(8)
-                .align_y(Center),
+            top_row = top_row.push(
+                pick_list(saved_keys, Some(endpoint_key.clone()), |k| {
+                    msg(A::OrchestratorCustomKey(k))
+                })
+                .text_size(11)
+                .width(190),
             );
         }
 
-        col = col.push(
-            label(if !catalog_matches && selected_provider == Provider::Custom {
-                "No live catalog for this endpoint. Connect it in Provider to load its models.".to_owned()
-            } else if !catalog_matches {
-                format!(
-                    "No live catalog loaded for inactive provider {selected_provider}. Saved manual selections are preserved."
-                )
-            } else if dynamic_models.is_empty() {
-                "Load models on the Provider page to pick specific models, or leave rows on Auto to follow your active session model.".to_owned()
-            } else {
-                format!(
-                    "{} dynamic model(s) loaded for {selected_provider}. Manual selections are never silently overridden.",
-                    dynamic_models.len()
-                )
-            })
-            .size(12)
-            .tone(MUTED),
+        top_row = top_row.push(space().width(Fill)).push(
+            checkbox(cfg.enabled)
+                .label("Orchestration enabled")
+                .text_size(12)
+                .on_toggle(|on| msg(A::OrchestratorToggle(on))),
         );
 
-        // Next-task execution preview when auto_classify is disabled.
+        let mut col = column![top_row, phase_row].spacing(8).width(Fill);
+
+        if !catalog_matches {
+            col = col.push(
+                label(if selected_provider == Provider::Custom {
+                    "No live catalog for this endpoint — connect it in Provider.".to_owned()
+                } else {
+                    format!("Inactive provider ({selected_provider}) — saved selections preserved.")
+                })
+                .size(11)
+                .tone(MUTED),
+            );
+        }
+
         if !cfg.auto_classify {
             let next_target = orchestrator::resolve_for_task(
                 &cfg,
@@ -1102,7 +1079,7 @@ impl Session {
             );
             col = col.push(
                 label(format!(
-                    "Next task target (auto-classify off): {} → {}",
+                    "Fixed tier: {} → {}",
                     cfg.default_complexity,
                     if next_target.model.is_empty() {
                         "session model"
@@ -1110,13 +1087,24 @@ impl Session {
                         next_target.model.as_str()
                     }
                 ))
-                .size(12)
+                .size(11)
                 .tone(STATUS_AMBER),
             );
         }
 
-        // Model Assignment card (each role previews ITS OWN assignment independently).
-        let mut assignment_col = column![bold("Model Assignment").size(14)].spacing(10);
+        // Compact Model Assignment table: one clean row per role.
+        let mut assignment_col = column![
+            row![
+                bold("Model Assignment").size(13).width(Fill),
+                label("Model").size(11).tone(MUTED).width(210),
+                label("Reasoning").size(11).tone(MUTED).width(105),
+                space().width(44),
+            ]
+            .spacing(8)
+            .align_y(Center),
+        ]
+        .spacing(6);
+
         for role in ModelRole::ALL {
             let role_cfg = cfg.assignment(role);
             let mut options = Vec::with_capacity(dynamic_models.len() + 2);
@@ -1152,11 +1140,11 @@ impl Session {
                 msg(A::OrchestratorModel(role, choice.0))
             })
             .text_size(12)
-            .width(220);
+            .width(210);
 
             let reasoning_picker: View<'_> = match cap.support {
                 ReasoningSupport::Unsupported => {
-                    label("Provider default").size(12).tone(MUTED).width(120).into()
+                    label("Default").size(11).tone(MUTED).width(105).into()
                 }
                 ReasoningSupport::Supported | ReasoningSupport::Unknown => pick_list(
                     cap.dropdown_options(),
@@ -1164,61 +1152,41 @@ impl Session {
                     move |effort| msg(A::OrchestratorReasoning(role, effort)),
                 )
                 .text_size(12)
-                .width(120)
+                .width(105)
                 .into(),
             };
 
-            let mode_badge = label(role_cfg.mode_label()).size(11).tone(
-                if role_cfg.mode_label() == "Manual" {
+            let mode_badge = label(role_cfg.mode_label())
+                .size(11)
+                .tone(if role_cfg.mode_label() == "Manual" {
                     ACCENT
                 } else {
                     MUTED
-                },
-            );
+                })
+                .width(44);
+
+            let mut title_col = column![bold(role.title()).size(12)].spacing(2).width(Fill);
+            if !resolved.model.is_empty() {
+                let rate = resolved.cost_badge();
+                let preview = if rate == "Unknown rate" {
+                    format!("Role preview: {}", resolved.model)
+                } else {
+                    format!("Role preview: {} · {rate}", resolved.model)
+                };
+                title_col = title_col.push(label(preview).size(11).tone(MUTED));
+            }
 
             let mut row_details = column![
-                row![
-                    column![
-                        bold(role.title()).size(13),
-                        label(role.description()).size(11).tone(MUTED),
-                    ]
-                    .spacing(2)
-                    .width(Fill),
-                    mode_badge,
-                ]
-                .align_y(Center),
-                row![model_picker, reasoning_picker].spacing(8).align_y(Center),
+                row![title_col, model_picker, reasoning_picker, mode_badge]
+                    .spacing(8)
+                    .align_y(Center),
             ]
-            .spacing(4);
+            .spacing(3);
 
-            if !resolved.model.is_empty() {
-                row_details = row_details.push(
-                    row![
-                        label(format!("Role preview: {}", resolved.model))
-                            .size(11)
-                            .tone(MUTED)
-                            .width(Fill),
-                        label(format!("Rate: {}", resolved.cost_badge()))
-                            .size(11)
-                            .tone(MUTED),
-                    ]
-                    .spacing(6),
-                );
-                if role == ModelRole::Easy
-                    && cfg.enabled
-                    && cfg.auto_model_select
-                    && resolved.model_is_auto
-                    && resolved.pricing.is_some()
-                    && !dynamic_models.is_empty()
-                {
-                    row_details =
-                        row_details.push(label(resolved.reason.clone()).size(11).tone(MUTED));
-                }
-            }
             if resolved.manual_reasoning_omitted() {
                 row_details = row_details.push(
                     label(format!(
-                        "⚠ Requested {} is unavailable for this model. Effective reasoning uses the provider default.",
+                        "⚠ Requested {} is unavailable — using provider default.",
                         resolved.reasoning.label()
                     ))
                     .size(11)
@@ -1227,20 +1195,9 @@ impl Session {
             }
             if resolved.model_available == Some(false) {
                 row_details = row_details.push(
-                    label("⚠ Model unavailable in current provider catalog — requests will fail until changed or catalog refreshes.")
+                    label("⚠ Model unavailable in current provider catalog.")
                         .size(11)
                         .tone(STATUS_AMBER),
-                );
-            } else if !resolved.manual_reasoning_omitted() {
-                row_details = row_details.push(
-                    label(format!(
-                        "Reasoning {} · Requested {} · Effective {}",
-                        cap.support.label(),
-                        resolved.reasoning.label(),
-                        resolved.reasoning_badge()
-                    ))
-                    .size(11)
-                    .tone(MUTED),
                 );
             }
 
@@ -1251,12 +1208,91 @@ impl Session {
         }
         col = col.push(panel(assignment_col));
 
-        // Manual Model Pricing card (USD per 1M tokens — $0.00 marks a model as Free).
-        let pricing_card = column![
-            bold("Manual Model Rates (USD / 1M tokens)").size(14),
-            label("Set 0 / 0 to mark a model as Free. Unlisted models remain Unknown rate.")
-                .size(11)
-                .tone(MUTED),
+        // Compact 2-column Preferences card
+        let mut prefs = column![
+            row![
+                bold("Preferences").size(13).width(Fill),
+                label("Max escalations").size(11).tone(MUTED),
+                quiet(
+                    "-",
+                    msg(A::OrchestratorMaxEscalations(
+                        cfg.max_escalations.saturating_sub(1)
+                    ))
+                ),
+                bold(cfg.max_escalations.to_string()).size(12),
+                quiet(
+                    "+",
+                    msg(A::OrchestratorMaxEscalations(
+                        cfg.max_escalations.saturating_add(1).min(3)
+                    ))
+                ),
+            ]
+            .spacing(6)
+            .align_y(Center),
+            row![
+                iced::widget::container(
+                    checkbox(cfg.auto_classify)
+                        .label("Auto classify complexity")
+                        .text_size(12)
+                        .on_toggle(|v| msg(A::OrchestratorPref(PrefKind::AutoClassify, v)))
+                )
+                .width(Fill),
+                iced::widget::container(
+                    checkbox(cfg.auto_model_select)
+                        .label("Auto model selection")
+                        .text_size(12)
+                        .on_toggle(|v| msg(A::OrchestratorPref(PrefKind::AutoModelSelect, v)))
+                )
+                .width(Fill),
+            ]
+            .spacing(12)
+            .align_y(Center),
+            row![
+                iced::widget::container(
+                    checkbox(cfg.auto_reasoning)
+                        .label("Auto reasoning")
+                        .text_size(12)
+                        .on_toggle(|v| msg(A::OrchestratorPref(PrefKind::AutoReasoning, v)))
+                )
+                .width(Fill),
+                iced::widget::container(
+                    checkbox(cfg.allow_fallback)
+                        .label("Allow model fallback")
+                        .text_size(12)
+                        .on_toggle(|v| msg(A::OrchestratorPref(PrefKind::AllowFallback, v)))
+                )
+                .width(Fill),
+            ]
+            .spacing(12)
+            .align_y(Center),
+        ]
+        .spacing(6);
+
+        if !cfg.auto_classify {
+            prefs = prefs.push(
+                row![
+                    label("Default tier").size(12).tone(MUTED),
+                    pick_list(
+                        TaskComplexity::ALL.to_vec(),
+                        Some(cfg.default_complexity),
+                        |c| msg(A::OrchestratorDefaultComplexity(c)),
+                    )
+                    .text_size(12)
+                    .width(120),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            );
+        }
+        col = col.push(panel(prefs));
+
+        // Compact Manual Model Rates card
+        let mut pricing_card = column![
+            row![
+                bold("Manual Model Rates (USD / 1M tokens)").size(13).width(Fill),
+                label("0 / 0 = Free").size(11).tone(MUTED),
+            ]
+            .align_y(Center),
             row![
                 field("Model ID", &state.orchestrator.pricing_model_draft, |v| {
                     msg(A::OrchestratorPricingModel(v))
@@ -1265,18 +1301,17 @@ impl Session {
                 field("In $", &state.orchestrator.pricing_input_draft, |v| {
                     msg(A::OrchestratorPricingInput(v))
                 })
-                .width(72),
+                .width(68),
                 field("Out $", &state.orchestrator.pricing_output_draft, |v| {
                     msg(A::OrchestratorPricingOutput(v))
                 })
-                .width(72),
+                .width(68),
                 btn("Set rate", msg(A::OrchestratorPricingSet)),
             ]
             .spacing(6)
             .align_y(Center),
         ]
         .spacing(6);
-        let mut pricing_card = pricing_card;
         for (model_id, price) in &cfg.model_pricing {
             let rm_id = model_id.clone();
             pricing_card = pricing_card.push(
@@ -1290,85 +1325,6 @@ impl Session {
             );
         }
         col = col.push(panel(pricing_card));
-
-        // Preferences card
-        let mut prefs = column![
-            bold("Preferences").size(14),
-            checkbox(cfg.auto_classify)
-                .label("Automatically classify task complexity")
-                .on_toggle(|v| msg(A::OrchestratorPref(PrefKind::AutoClassify, v))),
-        ]
-        .spacing(8);
-
-        if !cfg.auto_classify {
-            prefs = prefs.push(
-                row![
-                    label("Default task category").size(12).width(150),
-                    pick_list(
-                        TaskComplexity::ALL.to_vec(),
-                        Some(cfg.default_complexity),
-                        |c| msg(A::OrchestratorDefaultComplexity(c)),
-                    )
-                    .text_size(12)
-                    .width(120),
-                ]
-                .spacing(8)
-                .align_y(Center),
-            );
-        }
-
-        prefs = prefs
-            .push(
-                checkbox(cfg.auto_model_select)
-                    .label("Allow automatic model selection")
-                    .on_toggle(|v| msg(A::OrchestratorPref(PrefKind::AutoModelSelect, v))),
-            )
-            .push(
-                checkbox(cfg.auto_reasoning)
-                    .label("Allow automatic reasoning adjustment")
-                    .on_toggle(|v| msg(A::OrchestratorPref(PrefKind::AutoReasoning, v))),
-            );
-        if cfg.auto_reasoning {
-            prefs = prefs.push(
-                label("Note: Auto reasoning may send an explicit effort value to confirmed reasoning models; disable to omit it.")
-                    .size(11)
-                    .tone(MUTED),
-            );
-        }
-        prefs = prefs
-            .push(
-                checkbox(cfg.allow_fallback)
-                    .label("Allow model fallback")
-                    .on_toggle(|v| msg(A::OrchestratorPref(PrefKind::AllowFallback, v))),
-            )
-            .push(
-                row![
-                    label("Max escalations").size(12).width(130),
-                    quiet(
-                        "-",
-                        msg(A::OrchestratorMaxEscalations(
-                            cfg.max_escalations.saturating_sub(1)
-                        ))
-                    ),
-                    bold(cfg.max_escalations.to_string()).size(12),
-                    quiet(
-                        "+",
-                        msg(A::OrchestratorMaxEscalations(
-                            cfg.max_escalations.saturating_add(1).min(3)
-                        ))
-                    ),
-                    label(if cfg.max_escalations == 0 {
-                        "(locked — initial complexity preserved on revision)"
-                    } else {
-                        "max tier jumps on retry"
-                    })
-                    .size(11)
-                    .tone(MUTED),
-                ]
-                .spacing(8)
-                .align_y(Center),
-            );
-        col = col.push(panel(prefs));
 
         if let Some(err) = &state.orchestrator.error {
             col = col.push(label(err.as_str()).size(12).tone(STATUS_AMBER));

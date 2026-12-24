@@ -13,8 +13,8 @@ pub(super) use kibo::target::site_map::SiteKey as Node;
 use kibo::target::site_map::SiteTree;
 use std::collections::HashSet;
 
-const ROW_H: f32 = 28.;
-const INDENT_PX: f32 = 14.;
+const ROW_H: f32 = 25.;
+const INDENT_PX: f32 = 15.;
 const EXPAND_ALL_CAP: usize = 2_000;
 
 #[derive(Debug, Clone)]
@@ -240,22 +240,9 @@ impl Tree {
                     .is_some_and(|url| !scope.contains(&url));
             let mut line = row![].height(ROW_H).align_y(Center);
 
-            // Subtle left accent bar for the selected row.
-            line = line.push(
-                container(space())
-                    .width(2.5)
-                    .height(ROW_H)
-                    .style(move |theme: &iced::Theme| container::Style {
-                        background: if selected {
-                            Some(theme.palette().primary.into())
-                        } else {
-                            None
-                        },
-                        ..Default::default()
-                    }),
-            );
+            line = line.push(space().width(4));
 
-            // Minimalist hairline hierarchy guides with clean elbow connectors for sub-nodes.
+            // Subtle hierarchy guides with clean elbow connectors for sub-nodes.
             for col in 0..row.depth {
                 let is_edge = col + 1 == row.depth;
                 if is_edge {
@@ -276,45 +263,52 @@ impl Tree {
             }
 
             // Minimalist vector fold chevron (right when collapsed, down when expanded).
+            let expanded = self.open.contains(row.node);
             if row.branch {
-                let expanded = self.open.contains(row.node);
                 line = line.push(
                     control(
                         container(
-                            canvas(FoldChevron { expanded })
-                                .width(11)
-                                .height(11),
+                            canvas(FoldChevron { expanded, selected })
+                                .width(10)
+                                .height(10),
                         )
-                        .center(18),
+                        .center(16),
                         send(Action::Fold(row.node.clone())),
                         CLEAR,
                     )
                     .padding(0),
                 );
             } else {
-                line = line.push(space().width(6));
+                line = line.push(space().width(16));
             }
 
-            // Clean Burp-style node content: host name only (no HTTPS/HTTP pill),
-            // subtle method tags for leaf requests, and right-aligned item count.
-            let mut content = row![]
-                .spacing(6)
-                .align_y(Center)
-                .padding(iced::Padding::ZERO.right(8));
+            // Burp-style crisp outline vector icon for host (padlock/globe), folder, or endpoint (gear/page).
+            let node_icon = classify_node_icon(row.node, row.branch, expanded);
+            let mut content = row![
+                canvas(SiteNodeIcon {
+                    kind: node_icon,
+                    selected,
+                    muted,
+                })
+                .width(14)
+                .height(14)
+            ]
+            .spacing(6)
+            .align_y(Center)
+            .padding(iced::Padding::ZERO.right(8));
+
             if row.node.is_host() {
                 let host = row.text(self.flat);
-                let caption = bold(host).size(13).wrapping(text::Wrapping::None);
-                let caption = if muted {
-                    caption.color(iced::Color::from_rgb8(130, 134, 142))
+                let caption = label(host).size(12.5).wrapping(text::Wrapping::None);
+                let caption = if selected {
+                    caption.style(selected_text_style)
+                } else if muted {
+                    caption.tone(iced::Color::from_rgb8(130, 134, 142))
                 } else {
                     caption
                 };
-                content = content
-                    .push(caption)
-                    .push(space().width(Fill))
-                    .push(count_pill(row.count, muted));
+                content = content.push(caption);
             } else if let Some((method, query)) = &row.node.variant {
-                content = content.push(method_pill(method, muted));
                 let suffix = query.as_ref().map_or_else(String::new, |q| format!("?{q}"));
                 let raw_detail = if self.flat {
                     format!("{}{suffix}", row.node.path)
@@ -329,8 +323,13 @@ impl Tree {
                 } else {
                     raw_detail
                 };
+                if method != "GET" || self.flat {
+                    content = content.push(method_pill(method, muted && !selected));
+                }
                 let caption = label(detail).size(12.5).wrapping(text::Wrapping::None);
-                let caption = if muted {
+                let caption = if selected {
+                    caption.style(selected_text_style)
+                } else if muted {
                     caption.tone(iced::Color::from_rgb8(130, 134, 142))
                 } else {
                     caption
@@ -338,19 +337,16 @@ impl Tree {
                 content = content.push(caption);
             } else {
                 let caption = label(row.text(self.flat))
-                    .size(13)
+                    .size(12.5)
                     .wrapping(text::Wrapping::None);
-                let caption = if muted {
+                let caption = if selected {
+                    caption.style(selected_text_style)
+                } else if muted {
                     caption.tone(iced::Color::from_rgb8(130, 134, 142))
                 } else {
                     caption
                 };
                 content = content.push(caption);
-                if row.branch {
-                    content = content
-                        .push(space().width(Fill))
-                        .push(count_pill(row.count, muted));
-                }
             }
 
             let item = container(content).width(Fill).center_y(ROW_H);
@@ -367,10 +363,11 @@ impl Tree {
                     .width(Fill)
                     .style(move |theme: &iced::Theme| container::Style {
                         background: if selected {
-                            Some(selected_bg(theme).into())
+                            Some(selected_tree_bg(theme).into())
                         } else {
                             None
                         },
+                        border: iced::Border::default().rounded(4),
                         ..Default::default()
                     }),
             );
@@ -480,6 +477,7 @@ impl canvas::Program<M> for TreeEdge {
 
 struct FoldChevron {
     expanded: bool,
+    selected: bool,
 }
 
 impl canvas::Program<M> for FoldChevron {
@@ -496,20 +494,25 @@ impl canvas::Program<M> for FoldChevron {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let path = canvas::Path::new(|b| {
             if self.expanded {
-                b.move_to(iced::Point::new(2.0, 3.8));
-                b.line_to(iced::Point::new(5.5, 7.3));
-                b.line_to(iced::Point::new(9.0, 3.8));
+                b.move_to(iced::Point::new(1.8, 3.4));
+                b.line_to(iced::Point::new(5.0, 6.7));
+                b.line_to(iced::Point::new(8.2, 3.4));
             } else {
-                b.move_to(iced::Point::new(3.8, 2.0));
-                b.line_to(iced::Point::new(7.3, 5.5));
-                b.line_to(iced::Point::new(3.8, 9.0));
+                b.move_to(iced::Point::new(3.4, 1.8));
+                b.line_to(iced::Point::new(6.7, 5.0));
+                b.line_to(iced::Point::new(3.4, 8.2));
             }
         });
+        let color = if self.selected {
+            selected_icon_color(theme)
+        } else {
+            chevron_color(theme)
+        };
         frame.stroke(
             &path,
             canvas::Stroke::default()
-                .with_color(chevron_color(theme))
-                .with_width(1.3)
+                .with_color(color)
+                .with_width(1.25)
                 .with_line_cap(canvas::LineCap::Round)
                 .with_line_join(canvas::LineJoin::Round),
         );
@@ -517,8 +520,375 @@ impl canvas::Program<M> for FoldChevron {
     }
 }
 
-fn selected_bg(theme: &iced::Theme) -> iced::Color {
-    surface(theme, SELECTED)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NodeIconKind {
+    HostHttps,
+    HostHttp,
+    Folder { expanded: bool },
+    EndpointGear,
+    EndpointPage,
+}
+
+pub(super) fn classify_node_icon(node: &Node, branch: bool, expanded: bool) -> NodeIconKind {
+    if node.is_host() {
+        if node.origin.starts_with("https://") || node.origin.starts_with("wss://") {
+            return NodeIconKind::HostHttps;
+        }
+        return NodeIconKind::HostHttp;
+    }
+    if branch {
+        return NodeIconKind::Folder { expanded };
+    }
+    if node.variant.is_some() || node.path == "/" || node.path.ends_with('/') {
+        return NodeIconKind::EndpointGear;
+    }
+    let last = node.path.rsplit('/').next().unwrap_or_default();
+    if let Some((_, ext)) = last.rsplit_once('.') {
+        let ext = ext.to_ascii_lowercase();
+        if matches!(
+            ext.as_str(),
+            "js" | "mjs" | "cjs" | "ts" | "php" | "asp" | "aspx" | "jsp" | "do" | "action" | "cgi"
+        ) {
+            return NodeIconKind::EndpointGear;
+        }
+        return NodeIconKind::EndpointPage;
+    }
+    NodeIconKind::EndpointGear
+}
+
+struct SiteNodeIcon {
+    kind: NodeIconKind,
+    selected: bool,
+    muted: bool,
+}
+
+fn node_icon_color(theme: &iced::Theme, selected: bool, muted: bool) -> iced::Color {
+    if selected {
+        return selected_icon_color(theme);
+    }
+    if muted {
+        return if theme.extended_palette().is_dark {
+            iced::Color::from_rgb8(118, 122, 130)
+        } else {
+            iced::Color::from_rgb8(152, 158, 168)
+        };
+    }
+    if theme.extended_palette().is_dark {
+        iced::Color::from_rgb8(186, 192, 202)
+    } else {
+        iced::Color::from_rgb8(96, 104, 118)
+    }
+}
+
+impl canvas::Program<M> for SiteNodeIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let color = node_icon_color(theme, self.selected, self.muted);
+        let stroke = canvas::Stroke::default()
+            .with_color(color)
+            .with_width(1.15)
+            .with_line_cap(canvas::LineCap::Round)
+            .with_line_join(canvas::LineJoin::Round);
+
+        match self.kind {
+            NodeIconKind::HostHttps => {
+                let body = canvas::Path::rounded_rectangle(
+                    iced::Point::new(2.5, 6.4),
+                    iced::Size::new(9.0, 6.2),
+                    1.2.into(),
+                );
+                frame.stroke(&body, stroke);
+                let shackle = canvas::Path::new(|b| {
+                    b.move_to(iced::Point::new(4.5, 6.4));
+                    b.line_to(iced::Point::new(4.5, 4.3));
+                    b.quadratic_curve_to(
+                        iced::Point::new(4.5, 1.8),
+                        iced::Point::new(7.0, 1.8),
+                    );
+                    b.quadratic_curve_to(
+                        iced::Point::new(9.5, 1.8),
+                        iced::Point::new(9.5, 4.3),
+                    );
+                    b.line_to(iced::Point::new(9.5, 6.4));
+                });
+                frame.stroke(&shackle, stroke);
+                frame.fill(
+                    &canvas::Path::circle(iced::Point::new(7.0, 9.5), 0.9),
+                    color,
+                );
+            }
+            NodeIconKind::HostHttp => {
+                let center = iced::Point::new(7.0, 7.0);
+                frame.stroke(&canvas::Path::circle(center, 5.1), stroke);
+                let meridians = canvas::Path::new(|b| {
+                    b.move_to(iced::Point::new(2.0, 7.0));
+                    b.line_to(iced::Point::new(12.0, 7.0));
+                    b.move_to(iced::Point::new(7.0, 1.9));
+                    b.quadratic_curve_to(
+                        iced::Point::new(4.2, 7.0),
+                        iced::Point::new(7.0, 12.1),
+                    );
+                    b.move_to(iced::Point::new(7.0, 1.9));
+                    b.quadratic_curve_to(
+                        iced::Point::new(9.8, 7.0),
+                        iced::Point::new(7.0, 12.1),
+                    );
+                });
+                frame.stroke(&meridians, stroke);
+            }
+            NodeIconKind::Folder { expanded } => {
+                let path = canvas::Path::new(|b| {
+                    b.move_to(iced::Point::new(1.5, 3.2));
+                    b.line_to(iced::Point::new(5.3, 3.2));
+                    b.line_to(iced::Point::new(6.6, 4.7));
+                    b.line_to(iced::Point::new(12.5, 4.7));
+                    b.line_to(iced::Point::new(12.5, 11.6));
+                    b.line_to(iced::Point::new(1.5, 11.6));
+                    b.close();
+                    if expanded {
+                        b.move_to(iced::Point::new(2.6, 6.6));
+                        b.line_to(iced::Point::new(11.4, 6.6));
+                    }
+                });
+                frame.stroke(&path, stroke);
+            }
+            NodeIconKind::EndpointGear => {
+                let center = iced::Point::new(7.0, 7.0);
+                frame.stroke(&canvas::Path::circle(center, 2.2), stroke);
+                frame.stroke(&canvas::Path::circle(center, 4.1), stroke);
+                let teeth = canvas::Path::new(|b| {
+                    for i in 0..8 {
+                        let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                        let (sin, cos) = angle.sin_cos();
+                        b.move_to(iced::Point::new(7.0 + cos * 4.1, 7.0 + sin * 4.1));
+                        b.line_to(iced::Point::new(7.0 + cos * 5.6, 7.0 + sin * 5.6));
+                    }
+                });
+                frame.stroke(&teeth, stroke);
+            }
+            NodeIconKind::EndpointPage => {
+                let page = canvas::Path::new(|b| {
+                    b.move_to(iced::Point::new(3.0, 1.8));
+                    b.line_to(iced::Point::new(8.4, 1.8));
+                    b.line_to(iced::Point::new(11.0, 4.4));
+                    b.line_to(iced::Point::new(11.0, 12.2));
+                    b.line_to(iced::Point::new(3.0, 12.2));
+                    b.close();
+                    b.move_to(iced::Point::new(8.4, 1.8));
+                    b.line_to(iced::Point::new(8.4, 4.4));
+                    b.line_to(iced::Point::new(11.0, 4.4));
+                });
+                frame.stroke(&page, stroke);
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+struct FilterFunnel;
+
+impl canvas::Program<M> for FilterFunnel {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let color = if theme.extended_palette().is_dark {
+            iced::Color::from_rgb8(176, 182, 192)
+        } else {
+            iced::Color::from_rgb8(96, 104, 118)
+        };
+        let funnel = canvas::Path::new(|b| {
+            b.move_to(iced::Point::new(1.5, 2.2));
+            b.line_to(iced::Point::new(11.5, 2.2));
+            b.line_to(iced::Point::new(7.6, 6.8));
+            b.line_to(iced::Point::new(7.6, 11.4));
+            b.line_to(iced::Point::new(5.4, 10.2));
+            b.line_to(iced::Point::new(5.4, 6.8));
+            b.close();
+        });
+        frame.stroke(
+            &funnel,
+            canvas::Stroke::default()
+                .with_color(color)
+                .with_width(1.2)
+                .with_line_cap(canvas::LineCap::Round)
+                .with_line_join(canvas::LineJoin::Round),
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+fn selected_tree_bg(theme: &iced::Theme) -> iced::Color {
+    if theme.extended_palette().is_dark {
+        iced::Color::from_rgb8(43, 77, 111)
+    } else {
+        iced::Color::from_rgb8(216, 232, 248)
+    }
+}
+
+fn selected_icon_color(theme: &iced::Theme) -> iced::Color {
+    if theme.extended_palette().is_dark {
+        iced::Color::from_rgb8(240, 244, 250)
+    } else {
+        iced::Color::from_rgb8(22, 58, 96)
+    }
+}
+
+fn selected_text_style(theme: &iced::Theme) -> text::Style {
+    text::Style {
+        color: Some(if theme.extended_palette().is_dark {
+            iced::Color::from_rgb8(244, 247, 252)
+        } else {
+            iced::Color::from_rgb8(18, 42, 68)
+        }),
+    }
+}
+
+fn join_natural(items: &[&str]) -> String {
+    match items.len() {
+        0 => String::new(),
+        1 => items[0].to_owned(),
+        2 => format!("{} and {}", items[0], items[1]),
+        _ => format!(
+            "{} and {}",
+            items[..items.len() - 1].join(", "),
+            items[items.len() - 1]
+        ),
+    }
+}
+
+fn mime_filter_label(mime: kibo::core::history_filter::Mime) -> &'static str {
+    use kibo::core::history_filter::Mime;
+    match mime {
+        Mime::Any => "all",
+        Mime::Html => "HTML",
+        Mime::Script => "script",
+        Mime::Xml => "XML",
+        Mime::Json => "JSON",
+        Mime::Css => "CSS",
+        Mime::Image => "image",
+        Mime::Media => "media",
+        Mime::Text => "plain text",
+        Mime::Binary => "general binary",
+        Mime::Unknown => "unknown",
+    }
+}
+
+fn status_code_label(status: kibo::core::history_filter::Status) -> Option<&'static str> {
+    use kibo::core::history_filter::Status;
+    match status {
+        Status::Informational => Some("1xx"),
+        Status::Success => Some("2xx"),
+        Status::Redirect => Some("3xx"),
+        Status::ClientError => Some("4xx"),
+        Status::ServerError => Some("5xx"),
+        Status::Any | Status::NoResponse => None,
+    }
+}
+
+/// Build a Burp Suite-style descriptive summary of the active Site map filter.
+pub(super) fn site_map_filter_summary(
+    filters: &kibo::core::history_filter::HistoryFilter,
+    scope_only: bool,
+) -> String {
+    use kibo::core::history_filter::{Mime, Status};
+    let mut parts: Vec<String> = Vec::new();
+    if scope_only {
+        parts.push("showing only in-scope items".into());
+    }
+    if filters.hide_not_found {
+        parts.push("hiding not found items".into());
+    }
+    if !filters.hidden_mime.is_empty() {
+        let labels: Vec<&str> = filters
+            .hidden_mime
+            .iter()
+            .copied()
+            .filter(|m| *m != Mime::Any)
+            .map(mime_filter_label)
+            .collect();
+        if !labels.is_empty() {
+            parts.push(format!("hiding {} content", join_natural(&labels)));
+        }
+    }
+    if filters.mime != Mime::Any {
+        parts.push(format!(
+            "showing only {} content",
+            mime_filter_label(filters.mime)
+        ));
+    }
+    if filters.hidden_status.contains(&Status::NoResponse) {
+        parts.push("hiding items without responses".into());
+    }
+    let hidden_codes: Vec<&str> = filters
+        .hidden_status
+        .iter()
+        .copied()
+        .filter_map(status_code_label)
+        .collect();
+    if !hidden_codes.is_empty() {
+        parts.push(format!("hiding {} responses", join_natural(&hidden_codes)));
+    }
+    if filters.status != Status::Any {
+        if filters.status == Status::NoResponse {
+            parts.push("showing only items without responses".into());
+        } else if let Some(code) = status_code_label(filters.status) {
+            parts.push(format!("showing only {code} responses"));
+        }
+    }
+    if filters.parameterised_only {
+        parts.push("showing only parameterized requests".into());
+    }
+    if filters.notes_only {
+        parts.push("showing only items with notes".into());
+    }
+    if filters.highlighted_only {
+        parts.push("showing only highlighted items".into());
+    }
+    let inc = filters.include_extensions.trim();
+    if !inc.is_empty() {
+        parts.push(format!("showing only {inc}"));
+    }
+    let exc = filters.exclude_extensions.trim();
+    if !exc.is_empty() {
+        parts.push(format!("hiding {exc}"));
+    }
+    if let Some(search) = &filters.content {
+        let (term, _, _, negative) = search.options();
+        if !term.is_empty() {
+            parts.push(format!(
+                "{} \"{term}\"",
+                if negative { "excluding" } else { "matching" }
+            ));
+        }
+    }
+    if parts.is_empty() {
+        return "Showing all items".into();
+    }
+    parts.push("hiding empty folders".into());
+    if let Some(first) = parts.first_mut() {
+        let mut chars = first.chars();
+        if let Some(ch) = chars.next() {
+            *first = format!("{}{}", ch.to_uppercase(), chars.as_str());
+        }
+    }
+    parts.join("; ")
 }
 
 fn pill<'a>(text_val: impl Into<String>, fg: iced::Color, bg: iced::Color) -> View<'a> {
@@ -580,6 +950,7 @@ struct TreeRow<'a> {
     node: &'a Node,
     depth: usize,
     branch: bool,
+    #[allow(dead_code)]
     count: usize,
     is_last: bool,
 }
@@ -748,32 +1119,63 @@ impl App {
                         .padding(5),
                 );
         }
-        let active = t.filters != Default::default() || t.scope_only;
-        let summary = if active {
-            format!("Filters applied ({total})")
-        } else {
-            "All sites".into()
-        };
+        let _ = total;
+        let summary = site_map_filter_summary(&t.filters, t.scope_only);
+        let filter_bar = button(
+            row![
+                canvas(FilterFunnel).width(13).height(13),
+                label(format!("Site map filter: {summary}"))
+                    .size(12)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(8)
+            .align_y(Center)
+            .width(Fill),
+        )
+        .on_press(M::Toggle(Popup::Filter))
+        .padding([4, 10])
+        .width(Fill)
+        .style(|theme: &iced::Theme, status| {
+            let dark = theme.extended_palette().is_dark;
+            let bg = match status {
+                button::Status::Hovered => {
+                    if dark {
+                        iced::Color::from_rgb8(46, 48, 52)
+                    } else {
+                        iced::Color::from_rgb8(236, 239, 244)
+                    }
+                }
+                _ => {
+                    if dark {
+                        iced::Color::from_rgb8(38, 40, 44)
+                    } else {
+                        iced::Color::from_rgb8(244, 246, 249)
+                    }
+                }
+            };
+            let border_color = if dark {
+                iced::Color::from_rgb8(70, 74, 82)
+            } else {
+                iced::Color::from_rgb8(204, 210, 220)
+            };
+            let text_color = if dark {
+                iced::Color::from_rgb8(216, 220, 226)
+            } else {
+                iced::Color::from_rgb8(48, 54, 64)
+            };
+            button::Style {
+                background: Some(bg.into()),
+                text_color,
+                border: iced::Border {
+                    color: border_color,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..Default::default()
+            }
+        });
         let toolbar = row![
-            control(
-                row![
-                    glyph("\u{e71c}", "▽", 13.),
-                    label(format!("Site map filter: {summary}"))
-                        .size(12)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(6)
-                .align_y(Center),
-                M::Toggle(Popup::Filter),
-                HEAD
-            )
-            .padding([2, 8]),
-            tooltip(
-                control(glyph("\u{e897}", "?", 14.), M::Toggle(Popup::Filter), CLEAR).padding(2),
-                paper(label("Filter the tree and contents together"), HEAD).padding(6),
-                tooltip::Position::Bottom
-            ),
-            space().width(Fill),
+            filter_bar,
             checkbox(t.scope_only)
                 .label("In scope")
                 .text_size(12)
@@ -782,8 +1184,13 @@ impl App {
                 .label("Issues")
                 .text_size(12)
                 .on_toggle(|v| send(Action::Issues(v))),
+            tooltip(
+                control(glyph("\u{e897}", "?", 14.), M::Toggle(Popup::Filter), CLEAR).padding(2),
+                paper(label("Filter the tree and contents together"), HEAD).padding(6),
+                tooltip::Position::Bottom
+            ),
         ]
-        .spacing(10)
+        .spacing(8)
         .align_y(Center);
         let mut panel = column![paper(toolbar, BG).padding([3, 8]), hline(), body];
         if tree.references {
@@ -1597,5 +2004,72 @@ mod tests {
         assert_eq!(app.continuous_history_id(), Some("target-contents-history"));
         assert_eq!(app.history_range(app.project.entries.len(), 0), 0..260);
         check_site_labels(&app, &["Contents"], &["Next ›", "‹ Previous"]);
+    }
+
+
+    #[test]
+    fn site_map_filter_summary_matches_burp_detail_wording() {
+        use kibo::core::history_filter::{HistoryFilter, Mime, Status};
+
+        assert_eq!(
+            site_map_filter_summary(&HistoryFilter::default(), false),
+            "Showing all items"
+        );
+
+        let burp_like = HistoryFilter {
+            hide_not_found: true,
+            hidden_mime: vec![Mime::Css, Mime::Image, Mime::Binary],
+            hidden_status: vec![Status::ClientError],
+            ..Default::default()
+        };
+        assert_eq!(
+            site_map_filter_summary(&burp_like, false),
+            "Hiding not found items; hiding CSS, image and general binary content; hiding 4xx responses; hiding empty folders"
+        );
+    }
+
+    #[test]
+    fn site_node_icon_classifies_hosts_folders_and_endpoints() {
+        let https_host = Node::host("https://business.facebook.com".into());
+        assert_eq!(
+            classify_node_icon(&https_host, true, false),
+            NodeIconKind::HostHttps
+        );
+
+        let http_host = Node::host("http://internal.local".into());
+        assert_eq!(
+            classify_node_icon(&http_host, true, false),
+            NodeIconKind::HostHttp
+        );
+
+        let folder = Node {
+            origin: "https://business.facebook.com".into(),
+            path: "/browser_reporting".into(),
+            variant: None,
+        };
+        assert_eq!(
+            classify_node_icon(&folder, true, true),
+            NodeIconKind::Folder { expanded: true }
+        );
+
+        let gear_endpoint = Node {
+            origin: "https://business.facebook.com".into(),
+            path: "/".into(),
+            variant: Some(("GET".into(), Some("x=1".into()))),
+        };
+        assert_eq!(
+            classify_node_icon(&gear_endpoint, false, false),
+            NodeIconKind::EndpointGear
+        );
+
+        let page_endpoint = Node {
+            origin: "https://business.facebook.com".into(),
+            path: "/docs/index.html".into(),
+            variant: None,
+        };
+        assert_eq!(
+            classify_node_icon(&page_endpoint, false, false),
+            NodeIconKind::EndpointPage
+        );
     }
 }

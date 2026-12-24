@@ -61,9 +61,42 @@ impl App {
         }
         center = center.push(container(body).width(Fill).height(Fill));
         let workspace = self.with_bottom_panel(center.height(Fill).into());
-        let workspace: View = if self.chat.dock && self.tab != Tab::Chat {
-            let chat_pane = container(self.chat_view(true)).width((width * 0.32).clamp(360., 520.));
-            row![container(workspace).width(Fill), vline(), chat_pane].into()
+        let workspace: View = if let Some(chat_w) = self.chat_dock_width_for(width) {
+            if self.chat_dock_anim.is_some() {
+                if chat_w <= 0.5 {
+                    workspace
+                } else if chat_w >= width - 1.5 {
+                    if self.tab == Tab::Chat {
+                        workspace
+                    } else {
+                        container(self.chat_view(true))
+                            .width(Fill)
+                            .height(Fill)
+                            .into()
+                    }
+                } else {
+                    let left_w = (width - chat_w - 1.0).max(0.0);
+                    let left_content: View = if self.tab == Tab::Chat {
+                        paper(space().width(Fill).height(Fill), BG).into()
+                    } else {
+                        workspace
+                    };
+                    let left_pane = container(left_content).width(left_w).height(Fill).clip(true);
+                    let chat_pane = container(self.chat_view(self.tab != Tab::Chat))
+                        .width(chat_w)
+                        .height(Fill)
+                        .clip(true);
+                    row![left_pane, vline(), chat_pane]
+                        .width(Fill)
+                        .height(Fill)
+                        .into()
+                }
+            } else if self.chat.dock && self.tab != Tab::Chat {
+                let chat_pane = container(self.chat_view(true)).width(chat_w);
+                row![container(workspace).width(Fill), vline(), chat_pane].into()
+            } else {
+                workspace
+            }
         } else {
             workspace
         };

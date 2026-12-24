@@ -358,7 +358,7 @@ pub(super) enum Progress {
 // Iced diagnostics must never format a key, conversation, login status or project context.
 impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Chat")
+        f.write_str("Agents")
     }
 }
 fn msg(a: Action) -> M {
@@ -451,7 +451,7 @@ impl Default for State {
             journal: Default::default(),
             storage: Default::default(),
             notes: Default::default(),
-            notice_remaining: 3,
+            notice_remaining: 0,
             sessions: vec![Session::new(Provider::OpenAI.profile())],
             index: 0,
             page: Page::Chat,
@@ -1630,6 +1630,38 @@ impl Session {
             self.editor = text_editor::Content::with_text(&sent.draft);
         }
     }
+    /// Ensures any trailing `Assistant { tool_calls }` without matching `ChatTurn::Tool`
+    /// results gets synthetic cancelled tool results so subsequent API calls never hit HTTP 400.
+    fn close_dangling_tool_calls(&mut self, reason: &str) {
+        if !self.tools_enabled {
+            return;
+        }
+        let mut answered = std::collections::HashSet::new();
+        let mut missing = Vec::new();
+        for turn in self.agent_turns.iter().rev() {
+            match turn {
+                ChatTurn::Tool { call_id, .. } => {
+                    answered.insert(call_id.clone());
+                }
+                ChatTurn::Assistant { tool_calls, .. } => {
+                    for call in tool_calls {
+                        if !answered.contains(&call.id) {
+                            missing.push((call.id.clone(), call.name.clone()));
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        for (call_id, name) in missing {
+            self.agent_turns.push(ChatTurn::Tool {
+                call_id,
+                name,
+                content: reason.to_owned(),
+            });
+        }
+    }
     /// Bounded transcript for the provider-handoff summarize request.
     fn handoff_summary_turns(&self) -> Vec<Turn<'_>> {
         const INSTRUCTION: &str = "You are taking over an existing conversation from another assistant. Summarize the transcript below into a concise handoff brief: the user's goals, key decisions, facts discovered, open questions, and the current state. Plain text, at most 300 words. Reply with the summary only.";
@@ -2434,14 +2466,57 @@ impl Session {
                     agent_core::KiboTerminalReason::ModelError,
                     Some(agent_core::KiboCancelCause::ProviderError(e.to_string())),
                 );
-                self.restore_draft();
-                if self.tools_enabled && matches!(self.agent_turns.last(), Some(ChatTurn::User(_)))
-                {
-                    self.agent_turns.pop();
+                self.run_deadline = None;
+                self.pending_tools = None;
+                let has_progress = !self.partial.raw.trim().is_empty()
+                    || !self.thinking_live.trim().is_empty()
+                    || !self.trace.is_empty();
+                if has_progress {
+                    let sent = self.outgoing.take();
+                    let time = sent
+                        .as_ref()
+                        .map_or_else(chat_timestamp, |o| o.time.clone());
+                    let input = self
+                        .active_user_input
+                        .take()
+                        .or_else(|| sent.map(|o| o.draft))
+                        .unwrap_or_default();
+                    let partial = self.partial.raw.trim_end().to_owned();
+                    let output = if partial.is_empty() {
+                        format!("*[Error: {e}]*")
+                    } else {
+                        format!("{partial}\n\n*[Error: {e}]*")
+                    };
+                    self.close_dangling_tool_calls("Aborted due to provider error.");
+                    if self.tools_enabled {
+                        self.agent_turns.push(ChatTurn::Assistant {
+                            text: output.clone(),
+                            tool_calls: Vec::new(),
+                        });
+                    }
+                    self.turns.push(Exchange {
+                        time,
+                        input,
+                        output,
+                        thinking: std::mem::take(&mut self.thinking_live),
+                        tools: std::mem::take(&mut self.trace),
+                        thinking_open: false,
+                        tools_open: false,
+                    });
+                    self.partial.clear();
+                    self.sync_rendered();
+                } else {
+                    self.restore_draft();
+                    if self.tools_enabled
+                        && matches!(self.agent_turns.last(), Some(ChatTurn::User(_)))
+                    {
+                        self.agent_turns.pop();
+                    }
+                    self.active_user_input = None;
+                    self.thinking_live.clear();
+                    self.trace.clear();
+                    self.partial.clear();
                 }
-                self.active_user_input = None;
-                self.thinking_live.clear();
-                self.trace.clear();
                 self.status = e.into();
                 false
             }
@@ -2785,27 +2860,27 @@ impl App {
                         if let Some(nudge) = stop_nudge {
                             let home = state.storage.home.clone();
                             let s = &mut state.sessions[i];
-                            s.pending = None;
-                            s.partial.clear();
-                            s.stop_gate_nudges = s.stop_gate_nudges.saturating_add(1);
-                            s.pending_fallback_response = Some(text.clone());
-                            s.tool_log.push(format!(
-                                "• [stop-gate {}/{}] Verification incomplete — continuing workflow",
-                                s.stop_gate_nudges,
-                                kibo::agents::runtime::MAX_STOP_GATE_NUDGES
-                            ));
-                            s.agent_turns.push(ChatTurn::Assistant {
-                                text: text.clone(),
-                                tool_calls: Vec::new(),
-                            });
-                            s.agent_turns.push(ChatTurn::User(nudge));
-                            let sys = build_agent_system_prompt(s, home.as_ref());
-                            if let Some(ChatTurn::System(slot)) = s.agent_turns.first_mut() {
-                                *slot = sys.clone();
-                            }
-                            s.compact_agent_context_with_prompt(&sys);
                             let now_ts = chrono::Local::now().timestamp();
                             if s.tool_budget.consume() && s.kibo_open_round(now_ts) {
+                                s.pending = None;
+                                s.partial.clear();
+                                s.stop_gate_nudges = s.stop_gate_nudges.saturating_add(1);
+                                s.pending_fallback_response = Some(text.clone());
+                                s.tool_log.push(format!(
+                                    "• [stop-gate {}/{}] Verification incomplete — continuing workflow",
+                                    s.stop_gate_nudges,
+                                    kibo::agents::runtime::MAX_STOP_GATE_NUDGES
+                                ));
+                                s.agent_turns.push(ChatTurn::Assistant {
+                                    text: text.clone(),
+                                    tool_calls: Vec::new(),
+                                });
+                                s.agent_turns.push(ChatTurn::User(nudge));
+                                let sys = build_agent_system_prompt(s, home.as_ref());
+                                if let Some(ChatTurn::System(slot)) = s.agent_turns.first_mut() {
+                                    *slot = sys.clone();
+                                }
+                                s.compact_agent_context_with_prompt(&sys);
                                 let active_specs = kibo::agents::orchestrator::filter_tools_for_phase(
                                     s.phase_guard.phase,
                                     all_tool_specs(),
@@ -2816,6 +2891,17 @@ impl App {
                                         return s.start(job);
                                     }
                                     Err(err) => {
+                                        // Roll back the nudged Assistant+User pair so the fallthrough
+                                        // `update(progress)` records the reply cleanly without duplicates.
+                                        if matches!(s.agent_turns.last(), Some(ChatTurn::User(_))) {
+                                            s.agent_turns.pop();
+                                        }
+                                        if matches!(
+                                            s.agent_turns.last(),
+                                            Some(ChatTurn::Assistant { .. })
+                                        ) {
+                                            s.agent_turns.pop();
+                                        }
                                         s.status = err.into();
                                     }
                                 }
@@ -2839,11 +2925,27 @@ impl App {
                 {
                     let (finished_traj, ledger_snap) = {
                         let s = &mut state.sessions[i];
-                        if s.kibo_worker.is_some() {
+                        let kibo_settled = if s.kibo_worker.is_some() {
                             let _ = s.kibo_settle_with(
                                 agent_core::KiboTerminalReason::Completed,
                                 None,
                             );
+                            true
+                        } else {
+                            false
+                        };
+                        let kibo_goals_met = s
+                            .kibo
+                            .as_ref()
+                            .is_none_or(|k| k.goals.unmet().is_empty());
+                        if let Some(goal) = s.record.plan.goals.last_mut()
+                            && goal.phase == plan::Phase::Running
+                        {
+                            let all_tasks_done =
+                                !goal.tasks.is_empty() && goal.done() == goal.tasks.len();
+                            if all_tasks_done || (kibo_settled && kibo_goals_met && goal.tasks.is_empty()) {
+                                goal.transition(plan::Phase::Completed, "Completed.");
+                            }
                         }
                         s.pending_fallback_response = None;
                         s.run_deadline = None;
@@ -2895,13 +2997,15 @@ impl App {
             }
             A::ToolDone(outcome) => {
                 let target_call = outcome.call_id.clone();
-                let (mut item, ui_task) = self.finalize_async_tool(outcome);
-                let session_idx = self.chat.sessions.iter().position(|s| {
+                let Some(si) = self.chat.sessions.iter().position(|s| {
                     s.pending_tools
                         .as_ref()
                         .is_some_and(|b| b.in_flight.iter().any(|c| c.id == target_call))
-                });
-                if let Some(si) = session_idx {
+                }) else {
+                    return Task::none();
+                };
+                let (mut item, ui_task) = self.finalize_async_tool(outcome);
+                {
                     let completed_call =
                         self.chat.sessions[si].pending_tools.as_mut().and_then(|b| {
                             b.in_flight
@@ -2977,7 +3081,6 @@ impl App {
                     }
                     return ui_task;
                 }
-                return ui_task;
             }
             A::Dock => {
                 if self.tab == Tab::Chat {
@@ -2986,6 +3089,9 @@ impl App {
                     self.go(previous, self.pages[previous as usize]);
                 } else {
                     state.dock = !state.dock;
+                }
+                if self.chat.dock {
+                    return self.chat.load_chats(self.project_file.as_deref());
                 }
                 return Task::none();
             }
@@ -3233,7 +3339,8 @@ impl App {
             }
             let has_progress = !s.partial.raw.trim().is_empty()
                 || !s.thinking_live.trim().is_empty()
-                || !s.trace.is_empty();
+                || !s.trace.is_empty()
+                || s.pending_tools.is_some();
             if has_progress {
                 let sent = s.outgoing.take();
                 let time = sent
@@ -3250,6 +3357,7 @@ impl App {
                 } else {
                     format!("{partial}\n\n*[Stopped]*")
                 };
+                s.close_dangling_tool_calls("Cancelled by operator.");
                 if s.tools_enabled {
                     s.agent_turns.push(ChatTurn::Assistant {
                         text: output.clone(),
@@ -3263,14 +3371,29 @@ impl App {
                     thinking: std::mem::take(&mut s.thinking_live),
                     tools: std::mem::take(&mut s.trace),
                     thinking_open: false,
-                        tools_open: false,
+                    tools_open: false,
                 });
                 s.sync_rendered();
             } else {
                 s.restore_draft();
+                if s.tools_enabled && matches!(s.agent_turns.last(), Some(ChatTurn::User(_))) {
+                    s.agent_turns.pop();
+                }
                 s.active_user_input = None;
                 s.thinking_live.clear();
                 s.trace.clear();
+            }
+            let mut goal_paused = false;
+            if let Some(goal) = s.record.plan.goals.last_mut()
+                && goal.phase == plan::Phase::Running
+            {
+                let reason = if matches!(event, A::Disconnect) {
+                    "Disconnected by operator."
+                } else {
+                    "Stopped by operator."
+                };
+                goal.transition(plan::Phase::Paused, reason);
+                goal_paused = true;
             }
             s.pending = None;
             s.prompt = None;
@@ -3287,7 +3410,12 @@ impl App {
             }
             self.chat.engine_waits.retain(|w| w.session_idx != idx);
             self.chat.persist_session_db(idx, Some("interrupted"));
-            return Task::none();
+            let mut tasks = Vec::new();
+            if goal_paused {
+                tasks.push(self.chat.save_workflow_goals(idx));
+            }
+            tasks.push(self.chat.persist());
+            return Task::batch(tasks);
         }
         if matches!(event, A::ReopenSignIn) {
             s.open_sign_in();
@@ -4124,21 +4252,37 @@ impl App {
                             && !goal.ended()
                         {
                             let step_idx = match res.name.as_str() {
-                                "find_memory" | "read_memory" | "find_web_memory" => Some(0),
+                                "find_memory"
+                                | "read_memory"
+                                | "find_web_memory"
+                                | "get_site_map"
+                                | "list_issues"
+                                | "recon_probe" => Some(0),
                                 "search_http_proxy"
                                 | "search_websocket_proxy"
                                 | "get_http_full"
                                 | "get_websocket_full"
                                 | "save_web_memory"
                                 | "fetch_web_assets"
-                                | "read_web_memory" => Some(1),
+                                | "read_web_memory"
+                                | "search_organizer"
+                                | "get_collaborator_interactions" => Some(1),
                                 "send_repeater_http"
                                 | "send_repeater_websocket"
                                 | "send_group_single_packet"
                                 | "start_intruder"
-                                | "delegate_pentest_task" => Some(2),
-                                "save_memory" if s.workflow_store.matrix_done > 0 => Some(3),
-                                "propose_skill" => Some(3),
+                                | "delegate_pentest_task"
+                                | "verify_finding_pair"
+                                | "decoder"
+                                | "comparer" => Some(2),
+                                "save_memory"
+                                    if s.workflow_store.matrix_done > 0
+                                        || (goal.tasks.len() >= 4
+                                            && goal.tasks.iter().take(3).all(|t| t.1)) =>
+                                {
+                                    Some(3)
+                                }
+                                "propose_skill" | "create_issue" | "update_issue" => Some(3),
                                 _ => None,
                             };
                             if let Some(idx) = step_idx
@@ -4220,6 +4364,18 @@ impl App {
                             s.evidence_ledger.prompt_summary()
                         )
                     });
+                    if s.tools_enabled {
+                        s.agent_turns.push(ChatTurn::Assistant {
+                            text: fallback.clone(),
+                            tool_calls: Vec::new(),
+                        });
+                    }
+                    if let Some(goal) = s.record.plan.goals.last_mut()
+                        && goal.phase == plan::Phase::Running
+                    {
+                        goal.transition(plan::Phase::Paused, "Reached workflow round budget.");
+                    }
+                    s.run_deadline = None;
                     s.turns.push(Exchange {
                         time: s
                             .outgoing
@@ -4249,9 +4405,45 @@ impl App {
                         return Task::batch(ui_tasks);
                     }
                     Err(e) => {
-                        s.restore_draft();
-                        s.active_user_input = None;
+                        s.run_deadline = None;
+                        s.tool_log.clear();
+                        let has_progress = !s.trace.is_empty()
+                            || !s.thinking_live.trim().is_empty()
+                            || !s.partial.raw.trim().is_empty();
+                        if has_progress {
+                            let sent = s.outgoing.take();
+                            let time = sent
+                                .as_ref()
+                                .map_or_else(chat_timestamp, |o| o.time.clone());
+                            let input = s
+                                .active_user_input
+                                .take()
+                                .or_else(|| sent.map(|o| o.draft))
+                                .unwrap_or_default();
+                            let output = format!("*[Error: {e}]*");
+                            s.close_dangling_tool_calls("Aborted due to tool job error.");
+                            if s.tools_enabled {
+                                s.agent_turns.push(ChatTurn::Assistant {
+                                    text: output.clone(),
+                                    tool_calls: Vec::new(),
+                                });
+                            }
+                            s.turns.push(Exchange {
+                                time,
+                                input,
+                                output,
+                                thinking: std::mem::take(&mut s.thinking_live),
+                                tools: std::mem::take(&mut s.trace),
+                                thinking_open: false,
+                                tools_open: false,
+                            });
+                            s.sync_rendered();
+                        } else {
+                            s.restore_draft();
+                            s.active_user_input = None;
+                        }
                         s.status = e.into();
+                        self.chat.persist_session_db(session_idx, Some("paused"));
                         ui_tasks.push(self.chat.save_workflow_goals(session_idx));
                         ui_tasks.push(self.chat.publish_library(session_idx));
                         return Task::batch(ui_tasks);

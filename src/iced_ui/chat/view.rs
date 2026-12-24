@@ -614,34 +614,9 @@ fn input<'a>(hint: &str, value: &str, f: Field) -> iced::widget::TextInput<'a, M
     field(hint, value, move |v| msg(A::Set(f, Zeroizing::new(v))))
 }
 
-fn responsible_use_notice() -> View<'static> {
-    let notice = card(
-        column![
-            bold("KIBO  /  CHAT").size(12),
-            title("Welcome, white hat testers!").size(20),
-            label("Test ethically. Get explicit permission and stay within the agreed scope."),
-            label("You are responsible for your actions. To the extent permitted by law, Kibo's developers accept no liability for misuse."),
-        ]
-        .spacing(12),
-    )
-    .max_width(520);
-    let body = paper(notice, WHITE).padding(12).center_x(Fill);
-    paper(scrollable(body).width(Fill), WHITE)
-        .center_y(Fill)
-        .into()
-}
-
 impl App {
     pub(crate) fn chat_view(&self, dock: bool) -> View<'_> {
         let state = &self.chat;
-        if state.notice_remaining > 0 {
-            return responsible_use_notice();
-        }
-        if state.loading() {
-            return paper(label("Opening local chats and skills..."), WHITE)
-                .center(Fill)
-                .into();
-        }
         let s = &state.sessions[state.index];
         let theme = self.settings.store.current.theme();
         let busy = s.pending.is_some();

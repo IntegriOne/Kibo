@@ -772,27 +772,15 @@ fn chat_markdown_stream_and_history_share_inline_styles() {
 }
 
 #[test]
-fn notice_hides_timer_and_opens_chat_after_three_visible_seconds() {
+fn chat_opens_directly_without_initial_notice_transition() {
     let mut app = App::default();
-    act(&mut app, A::NoticeTick);
+    assert_eq!(State::default().notice_remaining, 0);
     app.go(Tab::Chat, 0);
-    for remaining in (1..=3).rev() {
-        let layout = TestLayout::window(&app, app.main_window);
-        assert!(layout.has_text("Welcome, white hat testers!"));
-        assert!(!layout.has_text("Opening chat in"));
-        assert_eq!(app.chat.notice_remaining, remaining);
-        assert!(!layout.has_text("I understand and agree"));
-        assert!(!layout.has_text("Ask about your project"));
-        if remaining == 2 {
-            act(&mut app, A::Dock);
-        }
-        act(&mut app, A::NoticeTick);
-    }
-    assert_eq!(app.chat.notice_remaining, 0);
-    assert!(TestLayout::window(&app, app.main_window).has_text("Send"));
-    app.go(Tab::Chat, 0);
-    assert!(!TestLayout::window(&app, app.main_window).has_text("Welcome, white hat testers!"));
-    assert_eq!(State::default().notice_remaining, 3);
+    let layout = TestLayout::window(&app, app.main_window);
+    assert!(!layout.has_text("Welcome, white hat testers!"));
+    assert!(!layout.has_text("KIBO  /  CHAT"));
+    assert!(!layout.has_text("Opening local chats and skills..."));
+    assert!(layout.has_text("Send"));
 }
 
 #[test]
@@ -5175,4 +5163,176 @@ fn picking_a_model_dynamically_applies_context_and_output_token_limits() {
     app.chat.sessions[app.chat.index].update(Progress::Models(Ok(vec![refreshed])));
     assert_eq!(app.chat.sessions[app.chat.index].profile.output, "8192");
     assert_eq!(app.chat.sessions[app.chat.index].profile.context, "72000");
+}
+
+#[test]
+fn top_level_chat_tab_is_labeled_agents() {
+    assert_eq!(Tab::Chat.label(), "Agents");
+}
+
+#[test]
+fn stopping_before_output_pops_orphaned_user_turn_and_pauses_running_goal() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    act(&mut app, A::Choose(Provider::DeepSeek));
+    act(
+        &mut app,
+        A::Set(Field::Key, Zeroizing::new("mock-secret".into())),
+    );
+    act(
+        &mut app,
+        A::Set(Field::Model, Zeroizing::new("model".into())),
+    );
+    let s = &mut app.chat.sessions[app.chat.index];
+    s.tools_enabled = true;
+    s.record.plan.goals.push(plan::Goal::new_running(
+        "Audit endpoints".into(),
+        vec![("Recon".into(), false)],
+        vec![],
+        vec![],
+        "",
+    ));
+    s.editor = text_editor::Content::with_text("Check target");
+    let _ = app.update(msg(A::Send));
+    assert!(matches!(
+        app.chat.sessions[app.chat.index].agent_turns.last(),
+        Some(ChatTurn::User(_))
+    ));
+
+    act(&mut app, A::Stop);
+    let s = &app.chat.sessions[app.chat.index];
+    assert!(
+        !matches!(s.agent_turns.last(), Some(ChatTurn::User(_))),
+        "orphaned User turn should be popped on Stop before any output"
+    );
+    assert_eq!(s.record.plan.goals[0].phase, plan::Phase::Paused);
+    assert_eq!(s.editor.text().trim(), "Check target");
+}
+
+#[test]
+fn stopping_with_pending_tool_calls_closes_dangling_tool_results() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    let s = &mut app.chat.sessions[app.chat.index];
+    s.tools_enabled = true;
+    s.active_user_input = Some("Test IDOR".into());
+    s.agent_turns.push(ChatTurn::User("Test IDOR".into()));
+    let call = ToolCallRequest {
+        id: "call_1".into(),
+        name: "send_repeater_http".into(),
+        arguments: "{}".into(),
+    };
+    s.agent_turns.push(ChatTurn::Assistant {
+        text: String::new(),
+        tool_calls: vec![call.clone()],
+    });
+    s.pending_tools = Some(PendingToolBatch {
+        calls: vec![call],
+        in_flight: Vec::new(),
+        completed: Vec::new(),
+        call_order: vec!["call_1".into()],
+        warn_suffixes: HashMap::new(),
+        batch_approved: false,
+        approval_scope_hash: None,
+        approval_policy: None,
+    });
+
+    act(&mut app, A::Stop);
+    let s = &app.chat.sessions[app.chat.index];
+    assert!(s.pending_tools.is_none());
+    assert_eq!(s.turns.len(), 1);
+    assert!(s.turns[0].output.contains("[Stopped]"));
+    let len = s.agent_turns.len();
+    assert!(len >= 3);
+    assert!(matches!(
+        &s.agent_turns[len - 2],
+        ChatTurn::Tool { call_id, .. } if call_id == "call_1"
+    ));
+    assert!(matches!(
+        &s.agent_turns[len - 1],
+        ChatTurn::Assistant { tool_calls, .. } if tool_calls.is_empty()
+    ));
+}
+
+#[test]
+fn provider_error_mid_tool_loop_preserves_completed_tool_trace() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    let s = &mut app.chat.sessions[app.chat.index];
+    s.tools_enabled = true;
+    s.active_user_input = Some("Check auth".into());
+    s.agent_turns.push(ChatTurn::User("Check auth".into()));
+    s.agent_turns.push(ChatTurn::Assistant {
+        text: String::new(),
+        tool_calls: vec![ToolCallRequest {
+            id: "call_ok".into(),
+            name: "search_http_proxy".into(),
+            arguments: "{}".into(),
+        }],
+    });
+    s.agent_turns.push(ChatTurn::Tool {
+        call_id: "call_ok".into(),
+        name: "search_http_proxy".into(),
+        content: "found 2 requests".into(),
+    });
+    s.trace.push(TraceCall {
+        call_id: "call_ok".into(),
+        name: "search_http_proxy".into(),
+        args: "{}".into(),
+        result: Some("found 2 requests".into()),
+        ok: true,
+        open: false,
+    });
+
+    s.update(Progress::Reply(Err("upstream 502")));
+    assert_eq!(s.turns.len(), 1);
+    assert_eq!(s.turns[0].tools.len(), 1);
+    assert!(s.turns[0].output.contains("upstream 502"));
+    assert!(matches!(
+        s.agent_turns.last(),
+        Some(ChatTurn::Assistant { tool_calls, .. }) if tool_calls.is_empty()
+    ));
+}
+
+#[test]
+fn goal_auto_completes_when_all_tasks_checked_and_reply_finishes() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    act(&mut app, A::Choose(Provider::DeepSeek));
+    act(
+        &mut app,
+        A::Set(Field::Key, Zeroizing::new("mock-secret".into())),
+    );
+    act(
+        &mut app,
+        A::Set(Field::Model, Zeroizing::new("model".into())),
+    );
+    let s = &mut app.chat.sessions[app.chat.index];
+    s.record.plan.goals.push(plan::Goal::new_running(
+        "Verify login".into(),
+        vec![("Check proxy".into(), true), ("Test replay".into(), true)],
+        vec![],
+        vec![],
+        "",
+    ));
+    s.editor = text_editor::Content::with_text("Summarize findings");
+    let _ = app.update(msg(A::Send));
+    let token = app.chat.sessions[app.chat.index]
+        .pending
+        .as_ref()
+        .unwrap()
+        .0
+        .clone();
+    act(
+        &mut app,
+        A::Update(token, Progress::Reply(Ok(Reply::Text("All done.".into())))),
+    );
+    assert_eq!(
+        app.chat.sessions[app.chat.index].record.plan.goals[0].phase,
+        plan::Phase::Completed
+    );
 }

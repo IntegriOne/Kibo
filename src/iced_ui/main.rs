@@ -422,7 +422,7 @@ impl Tab {
             Self::Extensions => "Extensions",
             Self::Mcp => "MCP",
             Self::Discover => "Discover",
-            Self::Chat => "Chat",
+            Self::Chat => "Agents",
         }
     }
     fn pages(self) -> &'static [&'static str] {
@@ -612,6 +612,7 @@ enum Message {
     Archive(tools::archive::Event),
     Sequence(tools::sequence::Action),
     Chat(chat::Action),
+    ChatDockAnimTick,
     Copy(String),
     ClearEvents,
     Dock(dock::Event),
@@ -948,6 +949,48 @@ enum BrowserInstallUpdate {
     Finished(Result<(), String>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatDockMode {
+    Full,
+    Docked,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChatDockAnim {
+    from_frac: f32,
+    to_frac: f32,
+    started: std::time::Instant,
+    duration: std::time::Duration,
+}
+
+impl ChatDockAnim {
+    const DURATION_MS: u64 = 280;
+
+    fn progress_at(&self, now: std::time::Instant) -> f32 {
+        let dur = self.duration.as_secs_f32();
+        if dur <= 0.0 {
+            return 1.0;
+        }
+        (now.saturating_duration_since(self.started).as_secs_f32() / dur).clamp(0.0, 1.0)
+    }
+
+    fn eased_at(&self, now: std::time::Instant) -> f32 {
+        let t = self.progress_at(now);
+        // Smooth cubic ease-out: fast start, gentle deceleration into the slot.
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    fn frac_at(&self, now: std::time::Instant) -> f32 {
+        let e = self.eased_at(now);
+        (self.from_frac + (self.to_frac - self.from_frac) * e).clamp(0.0, 1.0)
+    }
+
+    fn is_done(&self, now: std::time::Instant) -> bool {
+        self.progress_at(now) >= 1.0
+    }
+}
+
 struct App {
     frame_audit: Option<frame_audit::Audit>,
     settings: settings::Settings,
@@ -978,6 +1021,7 @@ struct App {
     status: String,
     events: EventLog,
     dock: dock::State,
+    chat_dock_anim: Option<ChatDockAnim>,
     errors_only: bool,
     popup: Option<Popup>,
     show_in_browser_url: String,
@@ -1071,6 +1115,7 @@ impl Default for App {
             status: String::new(),
             events: EventLog::default(),
             dock: dock::State::default(),
+            chat_dock_anim: None,
             errors_only: false,
             popup: None,
             show_in_browser_url: String::new(),
@@ -1227,6 +1272,83 @@ impl App {
         operation::snap_to("tool-tabs", operation::RelativeOffset { x, y: 0. })
     }
 
+    fn chat_dock_mode(tab: Tab, dock: bool) -> ChatDockMode {
+        if tab == Tab::Chat {
+            ChatDockMode::Full
+        } else if dock {
+            ChatDockMode::Docked
+        } else {
+            ChatDockMode::Hidden
+        }
+    }
+
+    fn chat_dock_target_width(width: f32) -> f32 {
+        (width * 0.32).clamp(360., 520.).min(width.max(1.))
+    }
+
+    fn chat_dock_target_frac(width: f32) -> f32 {
+        let w = width.max(1.0);
+        (Self::chat_dock_target_width(w) / w).clamp(0.15, 0.85)
+    }
+
+    fn chat_dock_width_for(&self, width: f32) -> Option<f32> {
+        if let Some(anim) = self.chat_dock_anim {
+            let frac = anim.frac_at(std::time::Instant::now());
+            return Some((width * frac).clamp(0.0, width));
+        }
+        if self.chat.dock && self.tab != Tab::Chat {
+            Some(Self::chat_dock_target_width(width))
+        } else {
+            None
+        }
+    }
+
+    fn tick_chat_dock_anim(&mut self) {
+        if let Some(anim) = self.chat_dock_anim
+            && anim.is_done(std::time::Instant::now())
+        {
+            self.chat_dock_anim = None;
+        }
+    }
+
+    fn sync_chat_dock_anim(&mut self, prev_tab: Tab, prev_dock: bool) {
+        let prev_mode = Self::chat_dock_mode(prev_tab, prev_dock);
+        let next_mode = Self::chat_dock_mode(self.tab, self.chat.dock);
+        if prev_mode == next_mode {
+            return;
+        }
+        // Only animate split-view transitions involving the docked chat pane
+        // (Full <-> Docked and Hidden <-> Docked); keep plain Full <-> Hidden tab clicks instant.
+        let should_animate = matches!(
+            (prev_mode, next_mode),
+            (ChatDockMode::Full, ChatDockMode::Docked)
+                | (ChatDockMode::Docked, ChatDockMode::Full)
+                | (ChatDockMode::Hidden, ChatDockMode::Docked)
+                | (ChatDockMode::Docked, ChatDockMode::Hidden)
+        );
+        if !should_animate {
+            self.chat_dock_anim = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        let dock_frac = Self::chat_dock_target_frac(self.width);
+        let mode_frac = |mode: ChatDockMode| match mode {
+            ChatDockMode::Full => 1.0,
+            ChatDockMode::Docked => dock_frac,
+            ChatDockMode::Hidden => 0.0,
+        };
+        let from_frac = self
+            .chat_dock_anim
+            .map_or_else(|| mode_frac(prev_mode), |a| a.frac_at(now));
+        let to_frac = mode_frac(next_mode);
+        self.chat_dock_anim = Some(ChatDockAnim {
+            from_frac,
+            to_frac,
+            started: now,
+            duration: std::time::Duration::from_millis(ChatDockAnim::DURATION_MS),
+        });
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         if self.frame_audit.is_some() {
             return Subscription::batch([
@@ -1245,6 +1367,11 @@ impl App {
         };
         Subscription::batch([
             self.chat_notice_timer(),
+            if self.chat_dock_anim.is_some() {
+                window::frames().map(|_| Message::ChatDockAnimTick)
+            } else {
+                Subscription::none()
+            },
             self.search_subscription(),
             self.listener_subscription(),
             self.repeater_subscription(),
@@ -1276,6 +1403,8 @@ impl App {
         let _beat = self.freeze_watch.as_ref().and_then(|fw| fw.heartbeat());
         let selection = self.selected_task;
         let configuring = self.popup == Some(Popup::Configuration);
+        let prev_tab = self.tab;
+        let prev_dock = self.chat.dock;
         let task = match message {
             Message::Decoder(
                 event @ (decoder::Event::Ready(..)
@@ -1283,6 +1412,10 @@ impl App {
                 | decoder::Event::Converted(..)),
             ) => self.decoder_event(event),
             Message::AuditFrame => self.advance_frame_audit(),
+            Message::ChatDockAnimTick => {
+                self.tick_chat_dock_anim();
+                Task::none()
+            }
             Message::DiagnosticBeat => Task::none(),
             Message::DocumentReady(side, token, columns, result) => {
                 let outcome = match side {
@@ -1310,6 +1443,7 @@ impl App {
             Message::HistoryBatch(id, result) => self.accept_history_batch(id, result),
             other => self.update_inner(other),
         };
+        self.sync_chat_dock_anim(prev_tab, prev_dock);
         let open = self.popup == Some(Popup::Configuration);
         if selection != self.selected_task || configuring != open {
             // The fixture and secret input are private to this editing session.
@@ -1601,9 +1735,19 @@ impl App {
                     iced::widget::operation::AbsoluteOffset { x, y: 0. },
                 );
             }
-            M::Select(tab) => self.go(tab, self.pages[tab as usize]),
+            M::Select(tab) => {
+                self.go(tab, self.pages[tab as usize]);
+                if tab == Tab::Chat {
+                    return self.chat.load_chats(self.project_file.as_deref());
+                }
+            }
             M::Page(page) => self.go(self.tab, page),
-            M::Go(tab, page) => self.go(tab, page),
+            M::Go(tab, page) => {
+                self.go(tab, page);
+                if tab == Tab::Chat {
+                    return self.chat.load_chats(self.project_file.as_deref());
+                }
+            }
             M::Project(event) => return self.project_event(event),
             M::Help(event) => return self.help_event(event),
             M::Scale(percent) => {
@@ -2328,7 +2472,7 @@ impl App {
             | M::DocumentReady(..)
             | M::InspectorReady(..)
             | M::ProjectSettingsSaved(_)
-            | M::ProjectSettingsLoaded(_) => {}
+            | M::ProjectSettingsLoaded(_) | M::ChatDockAnimTick => {}
         }
         Task::none()
     }
@@ -5114,4 +5258,71 @@ fn decode_and_scale_page_shot(
         rgba: color_image_to_rgba8(&scaled),
         raw_image: raw,
     })
+}
+
+#[cfg(test)]
+mod dock_transition_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn full_to_docked_animates_chat_shrinking_from_left_to_right() {
+        let mut app = App::default();
+        app.width = 1280.0;
+        app.go(Tab::Chat, 0);
+        assert!(app.chat_dock_anim.is_none());
+
+        // Simulate agent calling set_http_to_repeater (Tab::Chat -> Tab::Repeater + dock = true)
+        let prev_tab = app.tab;
+        let prev_dock = app.chat.dock;
+        app.go(Tab::Repeater, 0);
+        app.chat.dock = true;
+        app.sync_chat_dock_anim(prev_tab, prev_dock);
+
+        let anim = app.chat_dock_anim.expect("should start smooth dock transition");
+        assert!((anim.from_frac - 1.0).abs() < 1e-4);
+        let expected_to = App::chat_dock_target_frac(1280.0);
+        assert!((anim.to_frac - expected_to).abs() < 1e-4);
+
+        // Ease-out cubic curve at midpoint should be > 0.5 of the way to target.
+        let mid = anim.frac_at(anim.started + Duration::from_millis(ChatDockAnim::DURATION_MS / 2));
+        assert!(mid < 1.0 && mid > expected_to);
+        let end = anim.frac_at(anim.started + Duration::from_millis(ChatDockAnim::DURATION_MS));
+        assert!((end - expected_to).abs() < 1e-4);
+    }
+
+    #[test]
+    fn toggle_dock_and_midflight_reversal_preserve_continuity() {
+        let mut app = App::default();
+        app.width = 1280.0;
+        app.go(Tab::Repeater, 0);
+        app.chat.dock = false;
+
+        // Open dock (Hidden -> Docked) via update(Message::Chat(Action::Dock))
+        let _ = app.update(Message::Chat(chat::Action::Dock));
+        assert!(app.chat.dock);
+        let anim_in = app.chat_dock_anim.expect("opening dock should animate");
+        assert!((anim_in.from_frac - 0.0).abs() < 1e-4);
+        assert!(anim_in.to_frac > 0.25);
+
+        // Simulate halfway through open, then immediately close dock (Docked -> Hidden)
+        if let Some(a) = app.chat_dock_anim.as_mut() {
+            a.started = Instant::now() - Duration::from_millis(ChatDockAnim::DURATION_MS / 2);
+        }
+        let mid_frac = app.chat_dock_anim.unwrap().frac_at(Instant::now());
+        let _ = app.update(Message::Chat(chat::Action::Dock));
+        assert!(!app.chat.dock);
+        let anim_out = app.chat_dock_anim.expect("closing dock should animate");
+        assert!((anim_out.from_frac - mid_frac).abs() < 0.05);
+        assert!((anim_out.to_frac - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn plain_tab_switch_from_chat_without_dock_stays_instant() {
+        let mut app = App::default();
+        app.go(Tab::Chat, 0);
+        app.chat.dock = false;
+        let _ = app.update(Message::Select(Tab::Target));
+        assert!(app.chat_dock_anim.is_none());
+    }
 }

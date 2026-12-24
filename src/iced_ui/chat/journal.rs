@@ -278,7 +278,7 @@ impl Session {
 }
 
 impl State {
-    pub(super) fn load_chats(&mut self, project: Option<&Path>) -> Task<M> {
+    pub(crate) fn load_chats(&mut self, project: Option<&Path>) -> Task<M> {
         if cfg!(test) || self.journal.loading.is_some() || self.journal.path.is_some() {
             return Task::none();
         }
