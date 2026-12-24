@@ -1293,15 +1293,23 @@ impl Settings {
         }
         Some(text)
     }
+    #[cfg(test)]
     pub(crate) fn listener_metrics(&self) -> String {
         let runtime = &self.proxy.runtime;
         let (http, frames, _) = runtime.history_depth();
-        let (used_bytes, compressed, budget_bytes) = runtime.history_ram_stats();
+        let (queued_bytes, compressed, fallback_budget) = runtime.history_ram_stats();
+        let (kibo_ram, budget_bytes) = crate::resources::memory()
+            .map(|(used, total)| {
+                let budget = total.saturating_mul(kibo::proxy::memory_guard::RAM_BUDGET_PERCENT) / 100;
+                (used, budget)
+            })
+            .unwrap_or((queued_bytes as u64, fallback_budget as u64));
         let fmt = kibo::proxy::memory_guard::format_bytes;
         format!(
-            "HTTP queued: {http}   WebSocket queued: {frames}\nQueue RAM: {}/{} (80% RAM budget)   Compressed items: {compressed}   Buffer skips: {}",
-            fmt(used_bytes as u64),
-            fmt(budget_bytes as u64),
+            "HTTP queued: {http}   WebSocket queued: {frames}\nQueue RAM: {}/{} (80% RAM budget)   Queued data: {}   Compressed items: {compressed}   Buffer skips: {}",
+            fmt(kibo_ram),
+            fmt(budget_bytes),
+            fmt(queued_bytes as u64),
             runtime.history_skips().buffer
         )
     }

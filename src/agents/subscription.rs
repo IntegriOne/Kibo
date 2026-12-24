@@ -60,8 +60,10 @@ fn signed_in(provider: Provider, output: &[u8]) -> bool {
         Provider::Codex => String::from_utf8_lossy(output)
             .lines()
             .any(|l| l.trim().eq_ignore_ascii_case("Logged in using ChatGPT")),
-        Provider::Claude => serde_json::from_slice::<serde_json::Value>(output)
-            .is_ok_and(|d| d["loggedIn"] == true && d["authMethod"] == "claude.ai"),
+        Provider::Claude => serde_json::from_slice::<serde_json::Value>(output).is_ok_and(|d| {
+            d["loggedIn"] == true
+                && matches!(d["authMethod"].as_str(), Some("claude.ai" | "oauth_token"))
+        }),
         _ => false,
     }
 }
@@ -547,6 +549,10 @@ fn subscriptions_exclude_key_based_logins() {
     assert!(signed_in(
         Provider::Claude,
         br#"{"loggedIn":true,"authMethod":"claude.ai"}"#
+    ));
+    assert!(signed_in(
+        Provider::Claude,
+        br#"{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}"#
     ));
     assert!(!signed_in(
         Provider::Claude,

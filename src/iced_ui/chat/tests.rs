@@ -380,7 +380,8 @@ fn chat_layout_responsive_pages() {
         time: "2026-12-17 08:15:21 +07:00".into(),
         input: "Can you help me with **Markdown**?".into(),
         output: "**Of course.** Use `backticks` to format code.\n\n- Add a heading\n- Use *italic* for emphasis".into(),
-    });
+        ..Default::default()
+        });
     session.sync_rendered();
     for (width, height, dock) in [
         (360, 460, true),
@@ -403,7 +404,7 @@ fn chat_layout_responsive_pages() {
             (Page::Orchestrator, "Model Assignment"),
             (Page::Permissions, "What the labels mean"),
             (Page::Context, "Tool permissions"),
-            (Page::Examples, "Example commands"),
+            (Page::Examples, "Prompts"),
             (Page::Help, "Chat commands"),
             (Page::Usage, "Session usage"),
             (Page::History, "Rename"),
@@ -540,6 +541,181 @@ fn chat_composer_enter_sends_and_shift_enter_inserts_a_line() {
 }
 
 #[test]
+fn sending_while_busy_queues_and_the_queue_flushes_after_the_reply() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    let i = app.chat.index;
+    let profile = &mut app.chat.sessions[i].profile;
+    profile.model = "gpt-test".into();
+    profile.key = Zeroizing::new("k-test".into());
+    // Start a busy turn without scheduling the provider task.
+    app.chat.sessions[i].editor = text_editor::Content::with_text("first question");
+    let _ = app.update(msg(A::Send));
+    assert!(app.chat.sessions[i].pending.is_some());
+    // While busy, sending a new draft must queue it instead of being swallowed.
+    app.chat.sessions[i].editor = text_editor::Content::with_text("follow-up");
+    let _ = app.update(msg(A::Send));
+    {
+        let s = &app.chat.sessions[i];
+        assert_eq!(s.queue.len(), 1, "busy send enqueues");
+        assert_eq!(s.queue[0].text, "follow-up");
+        assert!(s.editor.text().is_empty(), "editor clears after queueing");
+    }
+    // Completion flushes the queued message as a new turn (oldest first).
+    let token = app.chat.sessions[i].pending.as_ref().unwrap().0.clone();
+    let _ = app.update(msg(A::Update(
+        token,
+        Progress::Reply(Ok(Reply::Text("answer".into()))),
+    )));
+    let s = &app.chat.sessions[i];
+    assert!(s.queue.is_empty(), "queue flushed after completion");
+    assert!(s.pending.is_some(), "queued message started a new turn");
+    assert_eq!(s.outgoing.as_ref().map(|o| o.draft.as_str()), Some("follow-up"));
+}
+
+#[test]
+fn new_chat_stays_available_while_an_agent_run_is_busy() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    let i = app.chat.index;
+    let profile = &mut app.chat.sessions[i].profile;
+    profile.model = "gpt-test".into();
+    profile.key = Zeroizing::new("k-test".into());
+    app.chat.sessions[i].editor = text_editor::Content::with_text("long running question");
+    let _ = app.update(msg(A::Send));
+    assert!(app.chat.sessions[i].pending.is_some());
+    // The escape hatch must stay reachable: start a new chat mid-run...
+    let _ = app.update(msg(A::New));
+    assert_eq!(app.chat.sessions.len(), 2, "new chat opens during a busy run");
+    assert_eq!(app.chat.index, 1);
+    assert!(app.chat.sessions[1].turns.is_empty());
+    // ...and the fresh chat can switch providers immediately.
+    let _ = app.update(msg(A::Choose(Provider::Anthropic)));
+    assert_eq!(app.chat.sessions[1].profile.provider, Provider::Anthropic);
+    // The original run keeps going in the background.
+    assert!(app.chat.sessions[0].pending.is_some());
+}
+
+#[test]
+fn switching_provider_mid_chat_summarizes_history_into_the_next_send() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    let i = app.chat.index;
+    {
+        let s = &mut app.chat.sessions[i];
+        s.tools_enabled = true;
+        s.profile.model = "gpt-test".into();
+        s.profile.key = Zeroizing::new("k-test".into());
+        s.profile.provider = Provider::OpenAI;
+        s.editor = text_editor::Content::with_text("history question");
+        s.agent_turns.push(ChatTurn::System("sys".into()));
+        s.turns.push(Exchange {
+            time: "12:00".into(),
+            input: "history question".into(),
+            output: "history answer".into(),
+            ..Default::default()
+        });
+    }
+    // Switch provider on a chat that already has history.
+    let _ = app.update(msg(A::Choose(Provider::Anthropic)));
+    assert_eq!(app.chat.sessions[i].profile.provider, Provider::Anthropic);
+    assert_eq!(
+        app.chat.sessions[i].handoff_from.as_deref(),
+        Some("OpenAI"),
+        "history chat marks a handoff on provider switch"
+    );
+    // In production the saved profile for the new provider loads here.
+    {
+        let s = &mut app.chat.sessions[i];
+        s.profile.model = "claude-test".into();
+        s.profile.key = Zeroizing::new("k-test".into());
+    }
+    // Send triggers the one-time summarize round against the new provider.
+    app.chat.sessions[i].editor = text_editor::Content::with_text("follow-up after switch");
+    let _ = app.update(msg(A::Send));
+    assert!(
+        app.chat.sessions[i].pending.is_some(),
+        "summarize round starts (status: {:?}, handoff: {:?})",
+        app.chat.sessions[i].status,
+        app.chat.sessions[i].handoff_from
+    );
+    let token = app.chat.sessions[i].pending.as_ref().unwrap().0.clone();
+    let _ = app.update(msg(A::Update(
+        token,
+        Progress::Handoff(Ok(
+            "User probed scope rules; assistant answered with a plan.".into()
+        )),
+    )));
+    let s = &app.chat.sessions[i];
+    assert!(s.handoff_from.is_none(), "handoff consumed");
+    assert!(
+        s.pending.is_some(),
+        "the real request starts after the summary"
+    );
+    let last = s.agent_turns.last().unwrap();
+    let ChatTurn::User(text) = last else {
+        panic!("expected user turn");
+    };
+    assert!(text.contains("Context handoff"), "summary injected: {text}");
+    assert!(text.contains("User probed scope rules"));
+    assert!(text.contains("follow-up after switch"), "message kept: {text}");
+}
+
+#[test]
+fn thinking_streams_live_then_persists_into_the_exchange() {
+    let mut s = Session::new(Provider::OpenAI.profile());
+    s.tools_enabled = false;
+    s.editor = text_editor::Content::with_text("Explain the plan.");
+    s.update(Progress::Thinking("considering options".into()));
+    assert_eq!(s.thinking_live, "considering options");
+    s.update(Progress::Reply(Ok(Reply::Text("Here is the plan.".into()))));
+    assert!(s.thinking_live.is_empty());
+    let turn = s.turns.last().unwrap();
+    assert_eq!(turn.thinking, "considering options");
+    // Completed reasoning collapses by default; clicking re-opens it.
+    assert!(!turn.thinking_open);
+    assert!(turn.tools.is_empty());
+}
+
+#[test]
+fn tool_trace_collects_arguments_then_the_return_payload() {
+    let mut app = App::default();
+    let call = ToolCallRequest {
+        id: "trace-1".into(),
+        name: "get_scope".into(),
+        arguments: serde_json::json!({}),
+    };
+    app.chat.sessions[0].trace.push(super::TraceCall {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        args: "{}".into(),
+        result: None,
+        ok: false,
+        open: false,
+    });
+    let item = app.finish_tool_result(
+        0,
+        &call,
+        None,
+        None,
+        ToolResultItem {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            ok: true,
+            content: r#"{"include":[]}"#.into(),
+        },
+    );
+    assert!(item.ok);
+    let entry = &app.chat.sessions[0].trace[0];
+    assert_eq!(entry.name, "get_scope");
+    assert!(entry.ok);
+    assert_eq!(entry.result.as_deref(), Some(r#"{"include":[]}"#));
+}
+
+#[test]
 fn chat_markdown_stream_and_history_share_inline_styles() {
     use iced::widget::markdown::Item;
 
@@ -659,7 +835,8 @@ fn chat_layout_markdown_uses_dark_theme_text_color() {
         input: "Hello".into(),
         output: "**Welcome back**".into(),
         time: "12:00".into(),
-    });
+        ..Default::default()
+        });
     session.sync_rendered();
 
     let mut renderer = crate::tests::renderer(crate::FACE, iced::Pixels(16.));
@@ -986,6 +1163,7 @@ fn tool_enabled_chat_auto_learns_sanitized_pentest_workflow_after_ten_exchanges(
             time: String::new(),
             input: format!("Audit https://secret.internal/api?token=abc_{n} pass {n}"),
             output: "Checked.".into(),
+            ..Default::default()
         });
         s.sync_rendered();
         if n < 9 {
@@ -1994,14 +2172,8 @@ fn web_memory_tools_capture_search_read_and_isolate_projects() {
     let home = super::home::Home::new(dir.path().to_path_buf(), Some(&project_path));
     home.prepare().unwrap();
     app.project_file = Some(project_path.clone());
-    let web_dir = super::home::web_memory_dir(Some(&project_path));
-    assert!(web_dir.starts_with(dir.path()));
-    assert!(
-        web_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("shop-") && n.ends_with(".web-memory"))
-    );
+    let web_dir = home.web_memory_root(Some(&project_path));
+    assert_eq!(web_dir, dir.path().join("web_memory"));
     app.chat.storage.home = Some(home);
 
     let html_resp = concat!(
@@ -2126,10 +2298,18 @@ fn web_memory_tools_capture_search_read_and_isolate_projects() {
     let (srch, _) = call_sync_tool(
         &mut app,
         "read_web_memory",
-        json!({"target": "shop.webtest.local", "action": "search", "query": "/api/internal/export"}),
+        json!({"target": "shop.webtest.local", "action": "search", "query": "/api/internal/export", "in": ["js"]}),
     );
     assert_eq!(srch["count"], 1);
     assert!(srch["hits"][0]["ref"].as_str().unwrap().starts_with("web:shop.webtest.local/asset/1#L"));
+
+    let (srch_all, _) = call_sync_tool(
+        &mut app,
+        "read_web_memory",
+        json!({"target": "shop.webtest.local", "action": "search", "query": "/api/internal/export"}),
+    );
+    assert_eq!(srch_all["count"], 2);
+    assert_eq!(srch_all["complete_scan"], true);
 
     let (ext, _) = call_sync_tool(
         &mut app,
@@ -2148,8 +2328,8 @@ fn web_memory_tools_capture_search_read_and_isolate_projects() {
     assert_eq!(found["count"], 1);
     assert_eq!(found["hits"][0]["kind"], "ref");
 
-    // 5. SQLite metadata sidecar (index.db): coverage, freshness, outline, trace, search_index, and background sync_index.
-    assert!(web_dir.join("index.db").is_file());
+    // 5. SQLite metadata sidecar per target: coverage, freshness, outline, trace, search_index, and background sync_index.
+    assert!(web_dir.join("index").join("shop.webtest.local.db").is_file());
     let (cov, _) = call_sync_tool(
         &mut app,
         "read_web_memory",
@@ -2173,7 +2353,7 @@ fn web_memory_tools_capture_search_read_and_isolate_projects() {
     assert_eq!(idx_search["count"], 1);
     assert_eq!(idx_search["complete_scan"], true);
 
-    assert_eq!(srch["complete_scan"], true);
+    assert_eq!(srch["scope_complete_scan"], true);
 
     let (outline, _) = call_sync_tool(
         &mut app,
@@ -2219,35 +2399,28 @@ fn web_memory_tools_capture_search_read_and_isolate_projects() {
     assert_eq!(cov_after["status"], "partial", "status must not stay stuck on indexing: {cov_after}");
     assert_eq!(cov_after["freshness"], "fresh");
 
-    // 6. Project isolation: distinct project paths (including colliding sanitized stems) produce distinct folders.
-    let col_a = super::home::web_memory_dir(Some(&dir.path().join("Toko Jakarta.osrust")));
-    let col_b = super::home::web_memory_dir(Some(&dir.path().join("Toko_Jakarta.osrust")));
-    assert_ne!(col_a, col_b, "sanitized stem collisions must produce distinct dirs");
-
+    // 6. Global web_memory (~/.kibo/web_memory): shared across projects & temp sessions, while never writing to .kmem.lz4.
     let mut app2 = App::default();
     let project_path2 = dir.path().join("other.osrust");
     let home2 = super::home::Home::new(dir.path().to_path_buf(), Some(&project_path2));
     home2.prepare().unwrap();
     app2.project_file = Some(project_path2.clone());
-    assert_ne!(
-        super::home::web_memory_dir(Some(&project_path2)),
-        web_dir
-    );
+    assert_eq!(home2.web_memory_root(Some(&project_path2)), web_dir);
     app2.chat.storage.home = Some(home2);
     let (other_found, _) = call_sync_tool(&mut app2, "find_web_memory", json!({}));
-    assert_eq!(other_found["total_targets"], 0);
+    assert_eq!(other_found["total_targets"], 1);
     assert!(
         !dir.path().join("memory").join("targets").join("shop.webtest.local.kmem.lz4").exists(),
         "web memory tools must never write into .kmem.lz4"
     );
 
-    // 7. Temporary projects get unique directories under OS temp dir (/tmp/ on Unix, %TEMP% on Windows).
+    // 7. Temporary projects also share the global web_memory directory under Kibo home.
     let temp_home_a = super::home::Home::new(dir.path().to_path_buf(), None);
     let temp_home_b = super::home::Home::new(dir.path().to_path_buf(), None);
     let temp_web_a = temp_home_a.web_memory_root(None);
     let temp_web_b = temp_home_b.web_memory_root(None);
-    assert!(temp_web_a.starts_with(std::env::temp_dir()));
-    assert_ne!(temp_web_a, temp_web_b, "two temp projects in same process must not share storage");
+    assert_eq!(temp_web_a, dir.path().join("web_memory"));
+    assert_eq!(temp_web_a, temp_web_b);
 }
 
 #[test]
@@ -2780,23 +2953,24 @@ fn set_http_and_websocket_to_repeater_dock_agent_chat_on_left() {
     assert_eq!(http_res["from_history_id"], 1);
     assert!(app.project.drafts[app.draft].contains("/profile"));
 
-    // Verify docked chat renders inside the left column (max width 520px).
+    // Verify docked chat renders consistently inside the right column across tabs
+    // (Repeater's own "Send" button sits at index 0 on the left; docked chat's "Send" is index 1).
     app.width = 1400. * app.zoom;
     app.height = 900. * app.zoom;
     let layout = TestLayout::window(&app, app.main_window);
     assert!(
-        layout.point("Send", 0).x < 520.0,
-        "docked chat Send button should sit on the left, got x={}",
-        layout.point("Send", 0).x
+        layout.point("Send", 1).x > 520.0,
+        "docked chat Send button should sit on the right, got x={}",
+        layout.point("Send", 1).x
     );
     assert!(layout.has_text("Provider"));
 
-    // Verify Intruder also docks chat on the left, while Dashboard keeps chat on the right.
+    // Verify Intruder and Dashboard also keep docked chat on the right.
     app.go(Tab::Intruder, 0);
     let intr_layout = TestLayout::window(&app, app.main_window);
     assert!(
-        intr_layout.point("Send", 0).x < 520.0,
-        "docked chat on Intruder should sit on the left, got x={}",
+        intr_layout.point("Send", 0).x > 520.0,
+        "docked chat on Intruder should stay on the right, got x={}",
         intr_layout.point("Send", 0).x
     );
     app.go(Tab::Dashboard, 0);
@@ -3789,7 +3963,7 @@ fn testing_loop_coverage_lists_cells_enforces_evidence_supports_graphql_and_caps
     finish(
         &mut app,
         msg(A::Command(commands::Command::Run(
-            "/workflow run pentest-testing-loop https://shop.example.test/ --auto".into(),
+            "/workflow run pentest-full-engagement https://shop.example.test/ --auto".into(),
         ))),
     );
     assert_eq!(
@@ -3998,7 +4172,8 @@ fn memory_only_chats_never_persist_to_sqlite_and_ui_label_is_honest() {
         time: "10:00".into(),
         input: "ephemeral secret thought".into(),
         output: "should stay in ram".into(),
-    });
+        ..Default::default()
+        });
     app.chat.persist_session_db(0, Some("idle"));
     assert!(app.chat.sessions[0].db_id.is_none());
     let conn = super::sessions_db::open(&home).unwrap();
@@ -4047,7 +4222,8 @@ fn save_as_wipes_old_turns_db_id_saved_sessions_and_resume_header() {
         time: "10:00".into(),
         input: "Project A secret note".into(),
         output: "Project A answer".into(),
-    });
+        ..Default::default()
+        });
     s.resume_header = "[Resumed Session]\nTarget: alpha.example".into();
     app.chat.persist_session_db(0, Some("idle"));
     assert!(app.chat.sessions[0].db_id.is_some());
@@ -4167,7 +4343,8 @@ fn clear_boundary_persists_in_sqlite_and_keeps_cleared_turns_out_of_resume_heade
         time: "10:00".into(),
         input: "Old turn before clear".into(),
         output: "Old answer".into(),
-    });
+        ..Default::default()
+        });
     app.chat.persist_session_db(0, Some("idle"));
     let saved_id = app.chat.sessions[0].db_id.unwrap();
 
@@ -4198,12 +4375,13 @@ fn examples_tab_renders_english_commands_substitutes_target_and_inserts_into_com
     let mut app = App::default();
     app.chat.notice_remaining = 0;
     app.go(Tab::Chat, 0);
-    app.height = 2400. * app.zoom;
+    app.height = 3600. * app.zoom;
     act(&mut app, A::WorkflowTarget("https://shop.example".into()));
     act(&mut app, A::Page(Page::Examples));
 
     let layout = TestLayout::window(&app, app.main_window);
-    assert!(layout.has_text("Example commands"));
+    assert!(layout.has_text("Prompts"));
+    assert!(layout.has_text("My Prompts"));
     assert!(layout.has_text("1. Orchestrator loop (full & phased)"));
     assert!(layout.has_text("2. Manual /goal template (all-in-one)"));
     assert!(layout.has_text("3. Execution mode & workflow helpers"));
@@ -4211,7 +4389,7 @@ fn examples_tab_renders_english_commands_substitutes_target_and_inserts_into_com
     assert!(layout.has_text("/workflow run pentest-full-engagement https://shop.example --auto"));
     assert!(layout.has_text("/workflow run pentest-recon-scope https://shop.example --auto"));
     assert!(layout.has_text("/workflow run pentest-recon-fetch https://shop.example --auto"));
-    assert!(layout.has_text("/workflow run pentest-testing-loop https://shop.example --auto"));
+    assert!(layout.has_text("/workflow run pentest-full-engagement https://shop.example --auto"));
     assert!(layout.has_text("/workflow run pentest-discovery-expansion https://shop.example --auto"));
     assert!(layout.has_text("/workflow policy in_scope_auto"));
 
@@ -4239,10 +4417,10 @@ fn web_memory_auto_sync_watches_proxy_only_extracts_js_indexes_and_resets_on_rep
     let project_path = dir.path().join("shop.osrust");
     let mut app = App::default();
     let home = super::home::Home::new(dir.path().to_path_buf(), Some(&project_path));
+    let web_dir = home.web_memory_root(Some(&project_path));
     home.prepare().unwrap();
     app.project_file = Some(project_path.clone());
     app.chat.storage.home = Some(home);
-    let web_dir = super::home::web_memory_dir(Some(&project_path));
 
     let make_entry = |url: &str, body: &str| {
         let har = serde_json::json!({
@@ -4739,7 +4917,7 @@ fn target_memory_and_web_memory_isolate_by_project_and_canonical_host() {
     let home_b = home::Home::new(dir.path().join("root"), Some(&proj_b));
 
     assert_ne!(home_a.target_memory_root(), home_b.target_memory_root());
-    assert_ne!(
+    assert_eq!(
         home_a.web_memory_root(Some(&proj_a)),
         home_b.web_memory_root(Some(&proj_b))
     );
@@ -4747,7 +4925,7 @@ fn target_memory_and_web_memory_isolate_by_project_and_canonical_host() {
     let temp_a = home::Home::new(dir.path().join("root"), None);
     let temp_b = home::Home::new(dir.path().join("root"), None);
     assert_ne!(temp_a.target_memory_root(), temp_b.target_memory_root());
-    assert_ne!(temp_a.web_memory_root(None), temp_b.web_memory_root(None));
+    assert_eq!(temp_a.web_memory_root(None), temp_b.web_memory_root(None));
 
     // Within one project, canonical hostnames share one store while distinct subdomains stay separate.
     let tm_dir_a = home_a.target_memory_root();
@@ -4761,7 +4939,7 @@ fn target_memory_and_web_memory_isolate_by_project_and_canonical_host() {
 
     let wm_dir_a = home_a.web_memory_root(Some(&proj_a));
     let wm_dir_b = home_b.web_memory_root(Some(&proj_b));
-    assert_ne!(wm_dir_a, wm_dir_b);
+    assert_eq!(wm_dir_a, wm_dir_b);
     let wm_1 = web_memory::WebManifest::new("https://App.Example.com.:8443/", 0).unwrap();
     let wm_2 = web_memory::WebManifest::new("app.example.com", 0).unwrap();
     let wm_api = web_memory::WebManifest::new("https://api.example.com/", 0).unwrap();
@@ -4835,4 +5013,117 @@ fn subagent_test_endpoint_blocks_destructive_urls_host_override_and_invalid_mark
     );
     assert!(!ok_marker);
     assert!(out_marker.contains("engagement marker"), "{out_marker}");
+}
+
+#[test]
+fn custom_prompt_templates_add_edit_use_and_delete() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    act(&mut app, A::Page(Page::Examples));
+
+    act(&mut app, A::NewPromptTemplate);
+    act(&mut app, A::SetPromptTitle("GraphQL Introspect".into()));
+    act(
+        &mut app,
+        A::SetPromptBody("/goal Inspect GraphQL schema on target".into()),
+    );
+    act(&mut app, A::SavePromptTemplate);
+    assert_eq!(app.chat.custom_prompts.len(), 1);
+    let id = app.chat.custom_prompts[0].id.clone();
+    assert_eq!(app.chat.custom_prompts[0].title, "GraphQL Introspect");
+
+    // Edit existing prompt template.
+    act(&mut app, A::EditPromptTemplate(id.clone()));
+    act(&mut app, A::SetPromptTitle("GraphQL Audit".into()));
+    act(&mut app, A::SavePromptTemplate);
+    assert_eq!(app.chat.custom_prompts[0].title, "GraphQL Audit");
+
+    // Use in chat inserts into composer without sending.
+    let body = app.chat.custom_prompts[0].body.clone();
+    act(&mut app, A::UseExampleCommand(body.clone()));
+    assert!(matches!(app.chat.page, Page::Chat));
+    assert_eq!(app.chat.sessions[app.chat.index].editor.text(), body);
+
+    // Delete removes it cleanly.
+    act(&mut app, A::Page(Page::Examples));
+    act(&mut app, A::DeletePromptTemplate(id));
+    assert!(app.chat.custom_prompts.is_empty());
+}
+
+#[test]
+fn stopping_mid_stream_preserves_thinking_tools_and_partial_reply() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    act(&mut app, A::Choose(Provider::DeepSeek));
+    act(
+        &mut app,
+        A::Set(Field::Key, Zeroizing::new("mock-secret".into())),
+    );
+    act(
+        &mut app,
+        A::Set(Field::Model, Zeroizing::new("model".into())),
+    );
+    let s = &mut app.chat.sessions[app.chat.index];
+    s.editor = text_editor::Content::with_text("Scan target");
+    let _ = app.update(msg(A::Send));
+    let token = app.chat.sessions[app.chat.index]
+        .pending
+        .as_ref()
+        .unwrap()
+        .0
+        .clone();
+    act(
+        &mut app,
+        A::Update(token.clone(), Progress::Thinking("checking scope".into())),
+    );
+    act(
+        &mut app,
+        A::Update(token, Progress::Delta("Partial findings".into())),
+    );
+    act(&mut app, A::Stop);
+    let s = &app.chat.sessions[app.chat.index];
+    assert_eq!(s.turns.len(), 1);
+    assert_eq!(s.turns[0].input, "Scan target");
+    assert!(s.turns[0].output.contains("Partial findings"));
+    assert!(s.turns[0].output.contains("[Stopped]"));
+    assert_eq!(s.turns[0].thinking, "checking scope");
+}
+
+#[test]
+fn picking_a_model_dynamically_applies_context_and_output_token_limits() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+    let large = Model {
+        id: "big-reasoner".into(),
+        context_tokens: Some(1_000_000),
+        max_output_tokens: Some(256_000),
+    };
+    let unknown = Model {
+        id: "custom-no-caps".into(),
+        context_tokens: None,
+        max_output_tokens: None,
+    };
+    let s = &mut app.chat.sessions[app.chat.index];
+    s.update(Progress::Models(Ok(vec![large.clone(), unknown.clone()])));
+    act(&mut app, A::PickModel(large));
+    assert_eq!(app.chat.sessions[app.chat.index].profile.output, "256000");
+    assert_eq!(app.chat.sessions[app.chat.index].profile.context, "2250000");
+
+    // A model without reported limits preserves the existing profile values.
+    act(&mut app, A::PickModel(unknown));
+    assert_eq!(app.chat.sessions[app.chat.index].profile.output, "256000");
+    assert_eq!(app.chat.sessions[app.chat.index].profile.context, "2250000");
+
+    // Receiving a refreshed catalog applies limits for the already-selected model.
+    let refreshed = Model {
+        id: "custom-no-caps".into(),
+        context_tokens: Some(32_000),
+        max_output_tokens: Some(8_192),
+    };
+    app.chat.sessions[app.chat.index].update(Progress::Models(Ok(vec![refreshed])));
+    assert_eq!(app.chat.sessions[app.chat.index].profile.output, "8192");
+    assert_eq!(app.chat.sessions[app.chat.index].profile.context, "72000");
 }

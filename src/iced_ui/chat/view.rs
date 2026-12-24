@@ -30,7 +30,7 @@ impl std::fmt::Display for Page {
             Page::WorkflowHelp => "Workflow help",
             Page::Goals => "Workflow",
             Page::Orchestrator => "Orchestrator",
-            Page::Examples => "Examples",
+            Page::Examples => "Prompts",
             Page::Usage => "Usage",
             Page::Library => "Memory & skills",
             Page::Notes => "Notes",
@@ -342,7 +342,114 @@ fn muted_color(theme: &Theme) -> Color {
     }
 }
 
+/// Collapsible agent-reasoning block: collapsed to `> Thinking` by default,
+/// auto-expanded (live) while the reasoning is still streaming.
+fn thinking_block<'a>(
+    blocks: &selection::Blocks<'a>,
+    turn: usize,
+    thinking: &'a str,
+    open: bool,
+    live: bool,
+) -> View<'a> {
+    let header = if live {
+        "Thinking (streaming…)"
+    } else {
+        "Thinking"
+    };
+    let marker = if open || live { "▾" } else { "▸" };
+    let mut col =
+        column![quiet_dyn(format!("{marker} {header}"), msg(A::ToggleThinking(turn)))].spacing(4);
+    if open || live {
+        let body = paper(blocks.plain(thinking, 12.into(), Default::default()), BG)
+            .width(Fill)
+            .padding(8);
+        if live {
+            col = col.push(
+                container(scrollable(body).anchor_bottom().width(Fill))
+                    .max_height(160)
+                    .width(Fill),
+            );
+        } else {
+            col = col.push(body);
+        }
+    }
+    col.into()
+}
+
+/// Collapsible tool-call trace: `> {tool_name}` collapsed, arguments and the
+/// returned payload revealed on click.
+fn tools_block<'a>(
+    blocks: &selection::Blocks<'a>,
+    turn: usize,
+    calls: &'a [super::TraceCall],
+    notes: &'a [String],
+) -> View<'a> {
+    let mut col = column![bold("Tools")].spacing(4);
+    for (i, call) in calls.iter().enumerate() {
+        let state = if call.result.is_none() {
+            "running…"
+        } else if call.ok {
+            "ok"
+        } else {
+            "failed"
+        };
+        let marker = if call.open { "▾" } else { "▸" };
+        col = col.push(quiet_dyn(
+            format!("{marker} {} ({state})", call.name),
+            msg(A::ToggleTrace(turn, i)),
+        ));
+        if call.open {
+            let mut detail =
+                column![label("Arguments").size(12).tone(MUTED)].spacing(2).width(Fill);
+            detail = detail.push(blocks.plain(&call.args, 12.into(), Default::default()));
+            if let Some(result) = &call.result {
+                detail = detail.push(label("Return").size(12).tone(MUTED));
+                detail = detail.push(blocks.plain(result, 12.into(), Default::default()));
+            }
+            col = col.push(paper(detail, BG).width(Fill).padding(6));
+        }
+    }
+    for line in notes {
+        col = col.push(blocks.plain(line, 12.into(), Default::default()));
+    }
+    paper(col, BG).width(Fill).padding(8).into()
+}
+
+/// Wraps the active session entry inside a `SELECTED` box with compact vertical
+/// icon-only actions (`Edit`, `Archive`/`Restore`, `Delete`) and hover tooltips.
+fn session_box_with_actions<'a>(entry: View<'a>, archived: bool) -> View<'a> {
+    let icon_btn = |glyph: &'static str, tip: &'static str, action: M| -> View<'a> {
+        iced::widget::tooltip(
+            control(label(glyph).size(12).tone(MUTED), action, CLEAR).padding([1, 4]),
+            paper(label(tip).size(12), HEAD).padding([4, 8]),
+            iced::widget::tooltip::Position::Right,
+        )
+        .into()
+    };
+    let (arc_icon, arc_tip) = if archived {
+        ("↺", "Restore")
+    } else {
+        ("◫", "Archive")
+    };
+    let actions = column![
+        icon_btn("✎", "Edit", book(J::Rename)),
+        icon_btn(arc_icon, arc_tip, book(J::Archive)),
+        icon_btn("×", "Delete", msg(A::Delete)),
+    ]
+    .spacing(1)
+    .align_x(Center);
+    paper(row![entry, actions].spacing(4).align_y(Center), SELECTED)
+        .padding([4, 6])
+        .width(Fill)
+        .into()
+}
+
 pub(super) fn quiet<'a>(name: &'static str, action: M) -> iced::widget::Button<'a, M> {
+    control(label(name).size(13), action, CLEAR).padding([4, 7])
+}
+
+/// Same styling as [`quiet`] but for dynamically composed captions.
+pub(super) fn quiet_dyn<'a>(name: String, action: M) -> iced::widget::Button<'a, M> {
     control(label(name).size(13), action, CLEAR).padding([4, 7])
 }
 
@@ -492,27 +599,56 @@ impl App {
         .spacing(6)
         .align_y(Center);
         let tabs = navigation(state.page, compact, sidebar, s.plain());
+        let title_widget: View<'_> = if state.page == Page::Chat
+            && let Some(text) = &state.journal.renaming
+        {
+            row![
+                field("Chat title", text, |v| book(J::Title(v)))
+                    .width(if compact { Fill } else { 220.into() })
+                    .on_submit(book(J::CommitTitle)),
+                btn("Save", book(J::CommitTitle)),
+            ]
+            .spacing(4)
+            .align_y(Center)
+            .into()
+        } else {
+            let name = s.name();
+            let caption = if name.chars().count() > 36 {
+                let short: String = name.chars().take(35).collect();
+                format!("{short}…")
+            } else {
+                name
+            };
+            control(
+                row![bold(caption).size(14), label("✎").size(12).tone(MUTED)]
+                    .spacing(4)
+                    .align_y(Center),
+                book(J::Rename),
+                CLEAR,
+            )
+                .padding([3, 6])
+                .into()
+        };
         let header: View<'_> = if compact {
             column![
-                row![
-                    title(format!("Chat #{}", state.index + 1)),
-                    space().width(Fill),
-                    top
-                ]
-                .align_y(Center),
+                row![title_widget, space().width(Fill), top].align_y(Center),
                 tabs
             ]
             .spacing(6)
             .into()
         } else {
-            let mut header = row![tabs, space().width(Fill)].align_y(Center).spacing(6);
+            let mut header = row![tabs, title_widget, space().width(Fill)]
+                .align_y(Center)
+                .spacing(6);
             if wide && !sidebar {
                 header = header.push(quiet("Show sessions", msg(A::ToggleSessions)));
             }
             header.push(top).into()
         };
         let body = match state.page {
-            Page::Provider => s.provider_view(state.response_options_open),
+            Page::Provider => {
+                s.provider_view(state.response_options_open, &state.custom_endpoints)
+            }
             Page::Settings => s.settings_view(state, &self.project, compact),
             Page::Chat => s.conversation(state, compact, &theme),
             Page::Context => s.context_view(state),
@@ -600,12 +736,16 @@ impl App {
             content = content.push(status);
         }
         let workspace: View<'_> = if sidebar {
+            let max_side = (width * 0.45).max(260.);
+            let side = state.sidebar_width.unwrap_or(252.).clamp(180., max_side);
             row![
                 paper(state.history(true, &theme), BG)
-                    .width(252)
+                    .width(side)
                     .height(Fill)
                     .padding(14),
-                vline(),
+                crate::traffic::split::resize_handle(side, false, false, |v| {
+                    msg(A::ResizeSidebar(v))
+                }),
                 paper(content, WHITE)
             ]
             .into()
@@ -708,11 +848,13 @@ impl State {
                 .filter(|host| !host.trim().is_empty())
                 .unwrap_or(&saved.provider);
             let age = sessions_db::format_relative_time(saved.updated_at, now);
-            let title = if selected {
+            let title = container(if selected {
                 bold(saved.title.as_str()).tone(ACCENT)
             } else {
                 label(saved.title.as_str())
-            };
+            })
+            .clip(true)
+            .width(Fill);
             let entry = control(
                 column![
                     title,
@@ -728,15 +870,40 @@ impl State {
                 ]
                 .spacing(3),
                 msg(A::OpenSavedSession(saved.id)),
-                if selected { SELECTED } else { CLEAR },
+                CLEAR,
             )
-            .padding([8, 10])
+            .padding(if selected { [4, 4] } else { [8, 10] })
             .width(Fill);
-            let mut item = row![entry].spacing(2).align_y(Center);
-            if !self.sessions.iter().any(|s| s.db_id == Some(saved.id)) {
-                item = item.push(quiet("×", msg(A::DeleteSavedSession(saved.id))));
+            if selected {
+                if let Some(text) = &j.renaming {
+                    sessions = sessions.push(
+                        paper(
+                            row![
+                                field("Chat title", text, |v| book(J::Title(v)))
+                                    .width(Fill)
+                                    .on_submit(book(J::CommitTitle)),
+                                quiet("Save", book(J::CommitTitle)),
+                            ]
+                            .spacing(4)
+                            .align_y(Center),
+                            SELECTED,
+                        )
+                        .padding([6, 8])
+                        .width(Fill),
+                    );
+                } else {
+                    sessions = sessions.push(session_box_with_actions(
+                        entry.into(),
+                        current.record.archived,
+                    ));
+                }
+            } else {
+                let mut item = row![entry].spacing(2).align_y(Center);
+                if !self.sessions.iter().any(|s| s.db_id == Some(saved.id)) {
+                    item = item.push(quiet("×", msg(A::DeleteSavedSession(saved.id))));
+                }
+                sessions = sessions.push(item);
             }
-            sessions = sessions.push(item);
         }
         // Only drafts and local-only chats need a separate in-memory row.
         for (i, s) in self.sessions.iter().enumerate() {
@@ -759,25 +926,51 @@ impl State {
             }
             has_sessions = true;
             let kind = if s.tools_enabled { "Agent" } else { "Text" };
-            sessions = sessions.push(
-                control(
-                    column![
-                        if i == self.index {
-                            bold(name).tone(ACCENT)
-                        } else {
-                            label(name)
-                        },
-                        label(format!("{kind} · {}", s.profile.provider))
-                            .size(12)
-                            .tone(MUTED),
-                    ]
-                    .spacing(3),
-                    msg(A::Open(i)),
-                    if i == self.index { SELECTED } else { CLEAR },
-                )
-                .padding([8, 10])
-                .width(Fill),
-            );
+            let entry = control(
+                column![
+                    container(if i == self.index {
+                        bold(name).tone(ACCENT)
+                    } else {
+                        label(name)
+                    })
+                    .clip(true)
+                    .width(Fill),
+                    label(format!("{kind} · {}", s.profile.provider))
+                        .size(12)
+                        .tone(MUTED),
+                ]
+                .spacing(3),
+                msg(A::Open(i)),
+                CLEAR,
+            )
+            .padding(if i == self.index { [4, 4] } else { [8, 10] })
+            .width(Fill);
+            if i == self.index {
+                if let Some(text) = &j.renaming {
+                    sessions = sessions.push(
+                        paper(
+                            row![
+                                field("Chat title", text, |v| book(J::Title(v)))
+                                    .width(Fill)
+                                    .on_submit(book(J::CommitTitle)),
+                                quiet("Save", book(J::CommitTitle)),
+                            ]
+                            .spacing(4)
+                            .align_y(Center),
+                            SELECTED,
+                        )
+                        .padding([6, 8])
+                        .width(Fill),
+                    );
+                } else {
+                    sessions = sessions.push(session_box_with_actions(
+                        entry.into(),
+                        s.record.archived,
+                    ));
+                }
+            } else {
+                sessions = sessions.push(entry);
+            }
         }
         if !has_sessions {
             let hint = if !filter.is_empty() {
@@ -1076,20 +1269,133 @@ impl Session {
         form.into()
     }
 
-    fn provider_view(&self, response_options_open: bool) -> View<'_> {
+    /// Slim provider/model/reasoning bar anchored directly above the composer.
+    fn composer_model_bar<'a>(
+        &'a self,
+        compact: bool,
+        custom_endpoints: &'a [super::provider_store::SavedCustomEndpoint],
+    ) -> View<'a> {
+        let p = &self.profile;
+        let provider: View<'_> = pick_list(Provider::ALL, Some(p.provider), |p| msg(A::Choose(p)))
+            .text_size(12)
+            .padding([4, 8])
+            .style(|theme: &Theme, status| {
+                let mut style = pick_list::default(theme, status);
+                style.background = surface(theme, BG).into();
+                style.border.radius = 5.into();
+                style
+            })
+            .width(if compact { Fill } else { 130.into() })
+            .into();
+        let saved_custom: Option<View<'_>> = (p.provider == Provider::Custom
+            && !custom_endpoints.is_empty())
+        .then(|| {
+            let selected = custom_endpoints.iter().find(|ep| ep.url == p.url).cloned();
+            pick_list(custom_endpoints, selected, |ep| msg(A::PickCustomEndpoint(ep)))
+                .placeholder("Saved endpoint")
+                .text_size(12)
+                .padding([4, 8])
+                .style(|theme: &Theme, status| {
+                    let mut style = pick_list::default(theme, status);
+                    style.background = surface(theme, BG).into();
+                    style.border.radius = 5.into();
+                    style
+                })
+                .width(if compact { Fill } else { 150.into() })
+                .into()
+        });
+        let selected = self
+            .models
+            .options()
+            .iter()
+            .find(|m| m.id == self.profile.model);
+        let hint = if self.profile.provider.cli().is_some() {
+            "CLI default"
+        } else if !self.profile.model.trim().is_empty() && selected.is_none() {
+            self.profile.model.as_str()
+        } else if self.models.options().is_empty() {
+            "Model"
+        } else {
+            "Model"
+        };
+        let model_box = iced::widget::combo_box(&self.models, hint, selected, |model| {
+            msg(A::PickModel(model))
+        })
+        .size(12)
+        .padding([4, 8])
+        .input_style(|theme: &Theme, status| {
+            let mut style = text_input::default(theme, status);
+            style.background = surface(theme, WHITE).into();
+            style.placeholder = muted_color(theme);
+            style.border.radius = 5.into();
+            style
+        })
+        .width(Fill);
+        let refresh = quiet("Refresh", msg(A::RefreshModels));
+        let effort = self.profile.reasoning_effort.unwrap_or_default();
+        let options = if self.profile.provider.cli().is_some() {
+            kibo::agents::orchestrator::ReasoningEffort::ALL.to_vec()
+        } else {
+            kibo::agents::orchestrator::model_reasoning_capability(
+                self.profile.provider,
+                self.profile.format,
+                &self.profile.model,
+                &Default::default(),
+            )
+            .dropdown_options()
+        };
+        let reasoning: Option<View<'_>> = (options.len() > 1).then(|| {
+            pick_list(options, Some(effort), |value| msg(A::PickReasoning(value)))
+                .text_size(12)
+                .padding([4, 8])
+                .into()
+        });
+        if compact {
+            let mut first = row![provider].spacing(6).align_y(Center).width(Fill);
+            if let Some(ep) = saved_custom {
+                first = first.push(ep);
+            }
+            let mut second = row![label("Model").size(12).tone(MUTED), model_box, refresh]
+                .spacing(6)
+                .align_y(Center);
+            if let Some(r) = reasoning {
+                second = second.push(r);
+            }
+            column![first, second].spacing(4).width(Fill).into()
+        } else {
+            let mut bar = row![provider].spacing(6).align_y(Center).width(Fill);
+            if let Some(ep) = saved_custom {
+                bar = bar.push(ep);
+            }
+            bar = bar
+                .push(label("Model").size(12).tone(MUTED))
+                .push(model_box)
+                .push(refresh);
+            if let Some(r) = reasoning {
+                bar = bar.push(r);
+            }
+            bar.into()
+        }
+    }
+
+    fn provider_view<'a>(
+        &'a self,
+        response_options_open: bool,
+        custom_endpoints: &'a [super::provider_store::SavedCustomEndpoint],
+    ) -> View<'a> {
         let p = &self.profile;
         let mut form = column![bold("Provider")]
             .spacing(8)
             .max_width(READING_WIDTH);
-        if self.turns.is_empty() {
+        form = form.push(
+            pick_list(Provider::ALL, Some(p.provider), |v| msg(A::Choose(v))).width(Fill),
+        );
+        if !self.turns.is_empty() {
             form = form.push(
-                pick_list(Provider::ALL, Some(p.provider), |v| msg(A::Choose(v))).width(Fill),
+                label("Switching here continues this chat: the next send summarizes the earlier conversation into the new provider.")
+                    .size(12)
+                    .tone(MUTED),
             );
-        } else {
-            form = form.push(label(format!(
-                "{}  /  New chat to change provider",
-                p.provider
-            )));
         }
         if let Some(cli) = p.provider.cli() {
             let codex = p.provider == Provider::Codex;
@@ -1124,26 +1430,52 @@ impl Session {
                 }
             }
         } else {
-            if self.turns.is_empty() || self.reconnecting {
+            if p.provider == Provider::Custom {
+                let selected_ep = custom_endpoints.iter().find(|ep| ep.url == p.url).cloned();
+                let mut saved_row = row![
+                    pick_list(custom_endpoints, selected_ep.clone(), |ep| {
+                        msg(A::PickCustomEndpoint(ep))
+                    })
+                    .placeholder(if custom_endpoints.is_empty() {
+                        "No saved endpoints yet"
+                    } else {
+                        "Switch saved endpoint"
+                    })
+                    .width(Fill),
+                    btn("+ New", msg(A::NewCustomEndpoint)),
+                ]
+                .spacing(6)
+                .align_y(Center);
+                if let Some(ep) = selected_ep {
+                    saved_row = saved_row.push(btn("Remove", msg(A::DeleteCustomEndpoint(ep.url))));
+                }
                 form = form
-                    .push(bold("Protocol"))
+                    .push(bold("Saved custom endpoints"))
+                    .push(saved_row)
+                    .push(bold("Name (optional)"))
                     .push(
-                        pick_list(
-                            [Format::Chat, Format::Messages, Format::Responses],
-                            Some(p.format),
-                            |v| msg(A::Format(v)),
-                        )
-                        .width(Fill),
-                    )
-                    .push(bold("Endpoint"))
-                    .push(input(
-                        "Full URL including the API route",
-                        &p.url,
-                        Field::Url,
-                    ));
-            } else {
-                form = form.push(label(&p.url));
+                        text_input("Example", &self.custom_label)
+                            .on_input(|s| msg(A::SetCustomLabel(s)))
+                            .padding([7, 9])
+                            .size(14),
+                    );
             }
+            form = form
+                .push(bold("Protocol"))
+                .push(
+                    pick_list(
+                        [Format::Chat, Format::Messages, Format::Responses],
+                        Some(p.format),
+                        |v| msg(A::Format(v)),
+                    )
+                    .width(Fill),
+                )
+                .push(bold("Endpoint"))
+                .push(input(
+                    "Full URL including the API route",
+                    &p.url,
+                    Field::Url,
+                ));
             let key_status = if p.key.is_empty() {
                 "Missing key — enter API key or set provider env var"
             } else {
@@ -1449,7 +1781,7 @@ impl Session {
                     .label("Verify tool evidence before finishing a pentest workflow")
                     .on_toggle(|v| msg(A::ToggleStrictVerify(v))),
                 row![
-                    primary("Examples", msg(A::Page(Page::Examples))),
+                    primary("Prompts", msg(A::Page(Page::Examples))),
                     btn("Tools", msg(A::Page(Page::Context))),
                     btn("Provider & API Key", msg(A::Page(Page::Provider))),
                 ]
@@ -1479,7 +1811,8 @@ impl Session {
         if self.turns.is_empty()
             && self.pending.is_none()
             && self.partial.raw.is_empty()
-            && self.tool_log.is_empty()
+            && self.thinking_live.is_empty()
+            && self.trace.is_empty()
             && self.pending_tools.is_none()
             && self.suggestion.is_none()
         {
@@ -1515,6 +1848,18 @@ impl Session {
                 rendered.map_or(&[], |r| &r.output),
                 markdown,
             ));
+            if !turn.thinking.is_empty() {
+                reply = reply.push(thinking_block(
+                    &blocks,
+                    index,
+                    &turn.thinking,
+                    turn.thinking_open,
+                    false,
+                ));
+            }
+            if !turn.tools.is_empty() {
+                reply = reply.push(tools_block(&blocks, index, &turn.tools, &[]));
+            }
             if self.plain() && self.pending.is_none() && index + 1 == self.turns.len() {
                 reply = reply.push(link("Regenerate in new chat", book(J::Regenerate(index))));
             }
@@ -1539,7 +1884,7 @@ impl Session {
             );
             feed = feed.push(column![bold("Assistant").tone(ACCENT), body].spacing(8));
         } else if let Some(sent) = &self.outgoing
-            && self.pending.is_some()
+            && (self.pending.is_some() || self.pending_tools.is_some())
         {
             feed = feed.push(
                 column![
@@ -1549,12 +1894,17 @@ impl Session {
                 .spacing(8),
             );
         }
-        if !self.tool_log.is_empty() {
-            let mut trace = column![bold("Tool execution")].spacing(3);
-            for line in &self.tool_log {
-                trace = trace.push(blocks.plain(line, 12.into(), Default::default()));
-            }
-            feed = feed.push(paper(trace, BG).width(Fill).padding(8));
+        if !self.thinking_live.trim().is_empty() {
+            feed = feed.push(thinking_block(
+                &blocks,
+                self.turns.len(),
+                &self.thinking_live,
+                true,
+                true,
+            ));
+        }
+        if !self.trace.is_empty() {
+            feed = feed.push(tools_block(&blocks, self.turns.len(), &self.trace, &[]));
         }
         if let Some(batch) = &self.pending_tools
             && batch.in_flight.is_empty()
@@ -1625,22 +1975,6 @@ impl Session {
     }
 
     fn conversation<'a>(&'a self, state: &'a State, compact: bool, theme: &Theme) -> View<'a> {
-        let p = &self.profile;
-        let provider: View<'_> = if self.turns.is_empty() {
-            pick_list(Provider::ALL, Some(p.provider), |p| msg(A::Choose(p)))
-                .text_size(13)
-                .padding([6, 9])
-                .style(|theme: &Theme, status| {
-                    let mut style = pick_list::default(theme, status);
-                    style.background = surface(theme, BG).into();
-                    style.border.radius = 5.into();
-                    style
-                })
-                .width(Fill)
-                .into()
-        } else {
-            bold(p.provider.to_string()).width(Fill).into()
-        };
         let mode_badge = match self.autonomy_policy {
             AutonomyPolicy::Manual => "Mode: Ask First",
             AutonomyPolicy::InScopeAuto => "Mode: Auto in Scope",
@@ -1662,21 +1996,11 @@ impl Session {
             .spacing(if compact { 6 } else { 10 })
             .width(Fill)
             .height(Fill);
-        if compact {
-            let mut top_row = row![provider, mode].align_y(Center).spacing(6);
-            if let Some(pp) = phase_picker {
-                top_row = top_row.push(pp);
-            }
-            col = col.push(top_row).push(self.model_picker());
-        } else {
-            let mut top_row = row![container(provider).width(164), self.model_picker(), mode]
-                .spacing(8)
-                .align_y(Center);
-            if let Some(pp) = phase_picker {
-                top_row = top_row.push(pp);
-            }
-            col = col.push(top_row);
+        let mut top_row = row![mode].align_y(Center).spacing(6);
+        if let Some(pp) = phase_picker {
+            top_row = top_row.push(pp);
         }
+        col = col.push(top_row);
         if let Some(pending) = &state.pending_blueprint {
             col = col.push(
                 paper(
@@ -1709,14 +2033,52 @@ impl Session {
         if let Some(menu) = self.suggestions() {
             messages = messages.push(menu);
         }
-        col = col.push(messages).push(self.composer(compact));
+        col = col.push(messages);
+        if !self.queue.is_empty() {
+            col = col.push(self.queue_strip());
+        }
+        col = col.push(self.composer_model_bar(compact, &state.custom_endpoints));
+        col = col.push(self.composer(compact));
         container(col.max_width(READING_WIDTH))
             .center_x(Fill)
             .height(Fill)
             .into()
     }
 
+    /// Drafts held while the agent is busy; the oldest sends on completion.
+    fn queue_strip(&self) -> View<'_> {
+        let mut col = column![
+            bold("Queued messages"),
+            label("Sent automatically when the agent finishes.")
+                .size(12)
+                .tone(MUTED),
+        ]
+        .spacing(4);
+        for (i, queued) in self.queue.iter().enumerate() {
+            let preview: String = queued
+                .text
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(64)
+                .collect();
+            col = col.push(
+                row![
+                    label(format!("{}. {preview} ({})", i + 1, queued.time))
+                        .size(12)
+                        .width(Fill),
+                    quiet("Remove", msg(A::RemoveQueued(i))),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            );
+        }
+        paper(col, BG).width(Fill).padding(8).into()
+    }
+
     fn composer(&self, compact: bool) -> View<'_> {
+        let idle = self.pending.is_none() && self.pending_tools.is_none();
         let mut form = column![].spacing(6);
         if let Some(snapshot) = &self.snapshot {
             form = form.push(
@@ -1744,23 +2106,15 @@ impl Session {
                 style.placeholder = muted_color(theme);
                 style
             });
-        let editable = self.pending.is_none() && self.pending_tools.is_none();
-        if editable {
-            editor = editor.on_action(|a| msg(A::Edit(a)));
-        }
-        let editor = selection::composer(editor.into(), self, editable);
+        // The composer stays typeable while the agent works; sends queue up.
+        editor = editor.on_action(|a| msg(A::Edit(a)));
+        let editor = selection::composer(editor.into(), self, true);
         let bytes = self.context_bytes();
-        let mut actions = row![
-            quiet("Attach", msg(A::Page(Page::Context))),
-            quiet("Examples", msg(A::Page(Page::Examples))),
-        ]
-        .spacing(12)
-        .align_y(Center);
-        if editable && (!self.turns.is_empty() || !self.agent_turns.is_empty()) {
-            actions = actions.push(quiet(
-                "Compact",
-                msg(A::Command(commands::Command::Run("/compact".into()))),
-            ));
+        let mut actions = row![quiet("Attach", msg(A::Page(Page::Context)))]
+            .spacing(8)
+            .align_y(Center);
+        if self.turns.is_empty() && self.agent_turns.is_empty() {
+            actions = actions.push(quiet("Prompts", msg(A::Page(Page::Examples))));
         }
         let limit = self.profile.context.parse::<usize>().unwrap_or(524_288);
         let presets = [
@@ -1795,10 +2149,13 @@ impl Session {
             .text_size(12)
             .width(92),
         );
-        if editable {
+        if idle {
             actions = actions.push(primary("Send", msg(A::Send)));
-        } else if self.pending.is_some() && self.outgoing.is_some() {
-            actions = actions.push(primary("Stop", msg(A::Stop)));
+        } else {
+            actions = actions.push(primary("Queue", msg(A::Send)));
+            if self.pending.is_some() && self.outgoing.is_some() {
+                actions = actions.push(btn("Stop", msg(A::Stop)));
+            }
         }
         container(form.push(editor).push(hline()).push(actions))
             .width(Fill)
@@ -1977,7 +2334,7 @@ impl Session {
                     row![
                         bold(heading).size(13).width(Fill),
                         quiet("Copy", M::Copy(copy_cmd)),
-                        primary("Use in chat", msg(A::UseExampleCommand(use_cmd))),
+                        primary("Use", msg(A::UseExampleCommand(use_cmd))),
                     ]
                     .spacing(6)
                     .align_y(Center),
@@ -1993,11 +2350,12 @@ impl Session {
         let add_scope_msg = msg(A::AddWorkflowScopeTarget);
         let setup = panel(
             column![
-                bold("Before running automated loops").size(14),
-                label("1. Turn off Save locally (chats.json) for agent workflows; redacted SQLite history stays available separately.").size(12),
-                label("2. Add your target URL to Target > Scope so --auto and autonomous modes are allowed.").size(12),
-                label("3. Clicking Use in chat inserts the command into the composer for review without sending automatically.").size(12),
-                hline(),
+                row![
+                    bold("Target Scope").size(13),
+                    label(scope_note).size(12).tone(MUTED).width(Fill),
+                ]
+                .spacing(8)
+                .align_y(Center),
                 row![
                     field(
                         "https://target.example",
@@ -2009,25 +2367,102 @@ impl Session {
                 ]
                 .spacing(6)
                 .align_y(Center),
-                label(scope_note).size(12).tone(MUTED),
             ]
             .spacing(6),
         );
 
+        let mut custom_section = column![
+            row![
+                title("My Prompts").size(16).width(Fill),
+                primary("+ New Prompt", msg(A::NewPromptTemplate)),
+            ]
+            .spacing(6)
+            .align_y(Center),
+        ]
+        .spacing(8)
+        .width(Fill);
+
+        if state.prompt_form_open {
+            let heading = if state.prompt_editing_id.is_some() {
+                "Edit prompt template"
+            } else {
+                "New prompt template"
+            };
+            custom_section = custom_section.push(
+                card(
+                    column![
+                        bold(heading).size(13),
+                        text_input("Template title", &state.prompt_draft_title)
+                            .on_input(|v| msg(A::SetPromptTitle(v)))
+                            .padding([7, 9])
+                            .size(14),
+                        text_input("Prompt text (or /goal /workflow command)", &state.prompt_draft_body)
+                            .on_input(|v| msg(A::SetPromptBody(v)))
+                            .on_submit(msg(A::SavePromptTemplate))
+                            .padding([7, 9])
+                            .size(14),
+                        row![
+                            primary("Save template", msg(A::SavePromptTemplate)),
+                            quiet("Cancel", msg(A::CancelPromptTemplate)),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(6),
+                )
+                .width(Fill),
+            );
+        }
+
+        if state.custom_prompts.is_empty() && !state.prompt_form_open {
+            custom_section = custom_section.push(
+                label("No custom prompts saved yet. Click + New Prompt to save your own reusable prompt or /goal template.")
+                    .size(12)
+                    .tone(MUTED),
+            );
+        } else {
+            for item in &state.custom_prompts {
+                let copy_body = item.body.clone();
+                let use_body = item.body.clone();
+                let edit_id = item.id.clone();
+                let del_id = item.id.clone();
+                custom_section = custom_section.push(
+                    card(
+                        column![
+                            row![
+                                bold(&item.title).size(13).width(Fill),
+                                quiet("Edit", msg(A::EditPromptTemplate(edit_id))),
+                                quiet("Delete", msg(A::DeletePromptTemplate(del_id))),
+                                quiet("Copy", M::Copy(copy_body)),
+                                primary("Use", msg(A::UseExampleCommand(use_body))),
+                            ]
+                            .spacing(6)
+                            .align_y(Center),
+                            paper(mono(&item.body).size(12), BG).padding(8).width(Fill),
+                        ]
+                        .spacing(6),
+                    )
+                    .width(Fill),
+                );
+            }
+        }
+
         let full_goal_prompt = format!(
-            "/goal Run the full autonomous testing loop for {target}:\n\
-1. Check find_memory, read_memory(action=\"coverage\"), and find_web_memory.\n\
-2. Map traffic with search_http_proxy, search_websocket_proxy, get_http_full, and get_websocket_full.\n\
-3. Sync web memory (sync_history -> extract_js), call fetch_web_assets while remaining_pending decreases (and explicit urls for chunk maps or bootloaders), then run save_web_memory(action=\"sync_index\").\n\
-4. Inspect JS via read_web_memory (stats, coverage, outline, extract, search_index, js_symbols, callers/callees/js_trace) and save compact facts/nodes/edges in save_memory using URL:line:col pointers only.\n\
-5. For each not_tested cell in read_memory(action=\"coverage\"): lock with save_memory(action=\"record_test\", status=\"testing\"), test via Repeater/Group/Intruder against baseline, and settle with status=\"vuln|refuted|skipped\", evidence_ref, and notes.\n\
-6. Once all cells finish and budget remains, run passive discovery and hidden-path Intruder checks with baseline_request: true.\n\
-7. Keep looping until complete or genuinely blocked (click-crawl, second account, or scope expansion needed)."
+            "/goal Run the full autonomous pentest engagement for {target}:\n\
+Phase 0 (Bootstrap): Call find_memory, read_memory(action=\"coverage\"), and find_web_memory first. If the target picture is thin, build it from captured traffic via search_http_proxy / search_websocket_proxy and get_http_full / get_websocket_full, persisting accounts, privileges, user/tenant/object IDs, and session patterns with save_memory(action=\"add_fact\").\n\
+Phase 1 (Characterize): Determine the REST / GraphQL / WebSocket mix and the tech stack, and answer HOW the front-end communicates with the backend (base URLs, auth headers, body shapes, WS channels). Save it and give me a one-screen summary, then continue without waiting.\n\
+Phase 2 (Enrich): Issue save_web_memory (sync_history -> extract_js -> sync_index) and fetch_web_assets (complete CDN asset URLs) in the same round; then inspect JS via read_web_memory (stats, coverage, outline, extract, search_index, js_symbols, callers/callees/js_trace) and save compact facts using URL:line:col pointers only.\n\
+Phase 3 (Matrix): Seed endpoints with save_memory(action=\"seed_from_project\"|\"seed_endpoint\"), tracking GraphQL per operation as POST /graphql#query:<op> / #mutation:<op>.\n\
+Phase 4 (Battery loop): For every REST endpoint, GraphQL operation, and WebSocket operation listed in read_memory(action=\"coverage\"), run the full bug battery (IDOR/BOLA, BFLA, RBAC/privesc, multi-tenant bypass, path traversal, XSS reflected/stored/blind, business logic such as price manipulation, race via group single-packet, SSRF, cache poisoning/deception, SQLi/NoSQL/GraphQL injection) through Repeater against baseline, and settle each cell with save_memory(action=\"record_test\", status=\"vuln|refuted|skipped\", evidence_ref=..., notes=...). Ask me ONCE for second account/tenant IDs at the first cross-account check; if I have none, record those cells as skipped and continue. Analyze the JS for endpoints NOT recorded in Kibo, stage them in Repeater, and test them the same way. Keep looping until coverage is complete.\n\
+Phase 5 (Findings): When you suspect a vuln, keep working. Verify it with 3 independent delegate_pentest_task(mode=\"readonly\") roles — Reproducer (replay the evidence), Skeptic (hunt false positives), Assessor (impact + scope). With 2/3 agreement, stage the exact exploit request in a Repeater tab and report it to me for manual review (is it a bug, is it in scope); otherwise record it as refuted with the panel's reasons.\n\
+Phase 6 (Fallback + report): If nothing is verified, fuzz every endpoint and parameter with Intruder (baseline_request: true, get_intruder_results(only_anomalies=true)). Then deliver a COMPLETE report (what was tested, verdict totals with evidence, skipped items with reasons) and ask me what to do next.\n\
+Safety: every automated send stays strictly inside Target Scope; out-of-scope hosts/paths are recorded as passive facts and never probed."
         );
 
         let col = column![
             row![btn("Chat commands", msg(A::Page(Page::Help)))].spacing(6),
             setup,
+            custom_section,
+            hline(),
             title("1. Orchestrator loop (full & phased)").size(16),
             label("Each /workflow run preset automatically switches the active Orchestrator phase and tool allowlist.").size(12).tone(MUTED),
             command_card(
@@ -2046,11 +2481,6 @@ impl Session {
                 format!("/workflow run pentest-recon-fetch {target} --auto"),
             ),
             command_card(
-                "Phase 2 — Testing matrix loop (all 29 tools)",
-                "Tests coverage cells via Repeater, single-packet groups, and Intruder with record_test settlement guard.",
-                format!("/workflow run pentest-testing-loop {target} --auto"),
-            ),
-            command_card(
                 "Phase 3 — Discovery expansion (22 tools)",
                 "Optional passive subdomain extraction and contextual hidden-path Intruder fuzzing with soft-404 baseline.",
                 format!("/workflow run pentest-discovery-expansion {target} --auto"),
@@ -2060,7 +2490,7 @@ impl Session {
             label("Use when the phase selector is set to Full (All tools) or Testing (Matrix).").size(12).tone(MUTED),
             command_card(
                 "All-in-one autonomous loop",
-                "Explicit step-by-step instructions covering memory, proxy, web memory, JS AST, matrix settlement, and expansion.",
+                "Phase-by-phase engagement: bootstrap, characterization, parallel enrichment, bug-matrix battery over REST/GraphQL/WebSocket, 3-agent finding panel, Intruder fallback, and final report.",
                 full_goal_prompt,
             ),
             hline(),
@@ -2110,7 +2540,7 @@ impl Session {
         ]
         .spacing(10)
         .width(Fill);
-        detail_page("Example commands", col)
+        detail_page("Prompts", col)
     }
 }
 

@@ -38,9 +38,9 @@ pub(crate) fn standard_ink(color: Color, dark: bool) -> Color {
     }
     Color::from_rgb8(186, 186, 186)
 }
-pub(super) const NAME: Color = Color::from_rgb8(0, 0, 117);
-const PARAM: Color = Color::from_rgb8(0, 0, 192);
-const VALUE: Color = Color::from_rgb8(160, 16, 16);
+pub(crate) const NAME: Color = Color::from_rgb8(0, 0, 117);
+pub(crate) const PARAM: Color = Color::from_rgb8(0, 0, 192);
+pub(crate) const VALUE: Color = Color::from_rgb8(160, 16, 16);
 const STRING: Color = Color::from_rgb8(0, 90, 0);
 const NUMBER: Color = Color::from_rgb8(11, 114, 133);
 const BOOLEAN: Color = Color::from_rgb8(107, 33, 168);

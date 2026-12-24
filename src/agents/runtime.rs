@@ -14,8 +14,16 @@ use std::path::{Component, Path};
 
 pub const DEFAULT_CHAT_ROUNDS: usize = 12;
 pub const PENTEST_WORKFLOW_ROUNDS: usize = 32;
+/// Chat runs are effectively unbounded: the iteration budget uses the max
+/// uint and auto-resets to zero when full, so only the user stops a run.
+pub const UNLIMITED_ROUNDS: usize = usize::MAX;
+/// Wall-clock backing for the worker budget (1 year) — far past any real run.
+pub const UNLIMITED_RUN_SECS: i64 = 86_400 * 365;
 pub const SUBAGENT_MAX_ROUNDS: usize = 6;
 pub const MAX_SUBAGENTS_PER_TURN: usize = 6;
+/// Maximum number of subagents allowed to execute concurrently; excess
+/// subagents wait in the queue and start as soon as an active slot frees up.
+pub const MAX_CONCURRENT_SUBAGENTS: usize = 3;
 pub const MAX_STOP_GATE_NUDGES: u8 = 2;
 pub const MAX_CONSECUTIVE_DENIALS: usize = 4;
 
@@ -74,7 +82,8 @@ impl IterationBudget {
 
     pub fn consume(&mut self) -> bool {
         if self.used >= self.max_rounds {
-            return false;
+            // Full budget auto-resets instead of stopping the run.
+            self.used = 0;
         }
         self.used += 1;
         true
@@ -89,7 +98,7 @@ impl IterationBudget {
         if self.wrapup_injected || self.max_rounds < 5 {
             return false;
         }
-        let threshold = (self.max_rounds * 4).div_ceil(5);
+        let threshold = self.max_rounds.saturating_mul(4).div_ceil(5);
         if self.used >= threshold && self.used < self.max_rounds {
             self.wrapup_injected = true;
             true
@@ -1460,9 +1469,9 @@ pub fn wrap_untrusted_http_output(tool_name: &str, mut val: Value) -> Value {
 // 7. Parallel Batch Segmentation & Subagent Concurrency Cap
 // =========================================================================
 
-/// Maximum concurrent specialist subagents allowed in a single fan-out (75% of CPU threads, min 1).
+/// Maximum concurrent specialist subagents allowed in a single fan-out (capped at 3).
 pub fn max_parallel_subagents() -> usize {
-    crate::core::resource_pool::max_worker_threads()
+    crate::core::resource_pool::max_worker_threads().min(MAX_CONCURRENT_SUBAGENTS)
 }
 
 /// True when a tool can run concurrently with other parallel-safe tools without mutating shared project state.
@@ -1510,6 +1519,25 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn iteration_budget_auto_resets_when_full_and_max_uint_never_exhausts() {
+        let mut budget = IterationBudget::new(3);
+        for _ in 0..3 {
+            assert!(budget.consume());
+        }
+        assert_eq!(budget.remaining(), 0);
+        // A full budget auto-resets to zero so the agent keeps working.
+        assert!(budget.consume());
+        assert_eq!(budget.used(), 1);
+        // Max-uint budgets never trip wrapup or overflow the threshold math.
+        let mut unbounded = IterationBudget::new(usize::MAX);
+        assert!(!unbounded.take_wrapup_notice());
+        for _ in 0..1000 {
+            assert!(unbounded.consume());
+        }
+        assert_eq!(unbounded.remaining(), usize::MAX - 1000);
+    }
+
+    #[test]
     fn iteration_budget_tracks_wrapup_and_single_grace_call() {
         let mut budget = IterationBudget::new(10);
         for _ in 0..7 {
@@ -1521,12 +1549,14 @@ mod tests {
         assert!(!budget.take_wrapup_notice()); // one-shot latch
         assert!(budget.consume()); // 9
         assert!(budget.consume()); // 10
-        assert!(!budget.consume());
-        assert_eq!(budget.remaining(), 0);
+        // Full no longer denies: the budget rolls over to zero and keeps going.
+        assert!(budget.consume());
+        assert_eq!(budget.used(), 1);
+        assert_eq!(budget.remaining(), 9);
         assert!(budget.take_grace_call());
         assert!(!budget.take_grace_call());
         budget.refund();
-        assert_eq!(budget.remaining(), 1);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

@@ -7,7 +7,8 @@ mod parts;
 mod selection;
 mod views;
 pub(crate) use document::{
-    Syntax, entity_charset, header_prefix_len, pretty, repeater_ink, sections, standard_ink,
+    NAME, Syntax, VALUE, entity_charset, header_prefix_len, pretty, repeater_ink, sections,
+    standard_ink,
 };
 pub(crate) use render::render_html;
 pub(crate) use selection::draw_decoded;

@@ -153,6 +153,57 @@ pub enum Reply {
     Status(u16),
 }
 
+/// Live stream events from a provider: visible reply text and hidden
+/// reasoning ("thinking") deltas, kept separate so the UI can render each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamDelta {
+    Text(String),
+    Thinking(String),
+}
+
+/// Provider refused the request because the account hit its rate limit
+/// (per-minute, per-5-hour or weekly windows). Retried with backoff.
+pub const RATE_LIMITED: &str = "Provider rate limit reached. Try again later.";
+/// Backoff schedule (seconds) between rate-limit retry attempts.
+pub const RATE_LIMIT_DELAYS: &[u64] = &[5, 15, 45];
+/// Upper bound accepted for `max_output_tokens` across modern long-output models.
+pub const MAX_OUTPUT_TOKENS: u32 = 1_048_576;
+/// Minimum interval between consecutive requests to the same provider endpoint.
+pub const REQUEST_PACING: Duration = Duration::from_millis(250);
+
+async fn pace_request(key: &str, min_gap: Duration) {
+    if min_gap.is_zero() {
+        return;
+    }
+    static SLOTS: std::sync::LazyLock<
+        tokio::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
+    > = std::sync::LazyLock::new(|| {
+        tokio::sync::Mutex::new(std::collections::HashMap::new())
+    });
+    let wait_until = {
+        let mut slots = SLOTS.lock().await;
+        let now = tokio::time::Instant::now();
+        let next = slots
+            .get(key)
+            .copied()
+            .map_or(now, |prev| (prev + min_gap).max(now));
+        slots.insert(key.to_owned(), next);
+        next
+    };
+    let now = tokio::time::Instant::now();
+    if wait_until > now {
+        tokio::time::sleep_until(wait_until).await;
+    }
+}
+
+pub fn backoff_secs(attempt: usize) -> u64 {
+    RATE_LIMIT_DELAYS
+        .get(attempt.saturating_sub(1))
+        .copied()
+        .unwrap_or(*RATE_LIMIT_DELAYS.last().unwrap_or(&5))
+}
+
+#[derive(Clone)]
 pub struct Call {
     pub method: &'static str,
     pub url: Url,
@@ -347,8 +398,8 @@ impl Call {
             .output
             .parse::<u32>()
             .ok()
-            .filter(|n| (1..=131072).contains(n))
-            .ok_or("Set maximum output to 1-131072 tokens.")?;
+            .filter(|n| (1..=MAX_OUTPUT_TOKENS).contains(n))
+            .ok_or("Set maximum output to 1-1048576 tokens.")?;
         let format = config.format;
         let mut body = json!({"model":config.model,"stream":config.stream});
         match format {
@@ -456,21 +507,61 @@ impl Call {
     pub async fn send(self) -> Result<Reply> {
         self.run(|_| {}).await
     }
-    pub async fn run(self, delta: impl FnMut(String)) -> Result<Reply> {
+    pub async fn run(self, delta: impl FnMut(StreamDelta)) -> Result<Reply> {
         self.run_metered(&mut Usage::default(), delta).await
+    }
+
+    fn pacing_key(&self) -> String {
+        let host = self
+            .url
+            .host_str()
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        let port = self.url.port_or_known_default().unwrap_or(0);
+        format!("{host}:{port}")
     }
 
     pub async fn run_metered(
         self,
         meter: &mut Usage,
-        mut delta: impl FnMut(String),
+        mut delta: impl FnMut(StreamDelta),
     ) -> Result<Reply> {
+        pace_request(&self.pacing_key(), REQUEST_PACING).await;
         tokio::time::timeout(Duration::from_secs(180), self.connect(&mut delta, meter))
             .await
             .map_err(|_| "Request timed out.")?
     }
 
-    async fn connect(self, delta: &mut impl FnMut(String), meter: &mut Usage) -> Result<Reply> {
+    /// Like [`Call::run_metered`], but retries the same request with backoff
+    /// when the provider answers 429, instead of failing the turn. `delays`
+    /// lists the wait seconds before each retry attempt.
+    pub async fn run_metered_retrying(
+        self,
+        meter: &mut Usage,
+        mut delta: impl FnMut(StreamDelta),
+        delays: &[u64],
+        mut on_retry: impl FnMut(usize, u64),
+    ) -> Result<Reply> {
+        for attempt in 0..=delays.len() {
+            let outcome = self.clone().run_metered(meter, &mut delta).await;
+            match outcome {
+                Err(e) if e == RATE_LIMITED && attempt < delays.len() => {
+                    let wait = delays[attempt];
+                    on_retry(attempt + 1, wait);
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                }
+                other => return other,
+            }
+        }
+        unreachable!("loop returns on the last attempt")
+    }
+
+    async fn connect(
+        self,
+        delta: &mut impl FnMut(StreamDelta),
+        meter: &mut Usage,
+    ) -> Result<Reply> {
         let host = self
             .url
             .host_str()
@@ -493,7 +584,7 @@ impl Call {
     async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         self,
         io: S,
-        delta: &mut impl FnMut(String),
+        delta: &mut impl FnMut(StreamDelta),
         meter: &mut Usage,
     ) -> Result<Reply> {
         let mut builder = Request::builder()
@@ -545,7 +636,7 @@ impl Call {
                 return Ok(Reply::Status(status.as_u16()));
             };
             if status.as_u16() == 429 {
-                return Err("Provider rate limit reached. Try again later.");
+                return Err(RATE_LIMITED);
             }
             if !status.is_success() {
                 return Err(match status.as_u16() {
@@ -1105,7 +1196,7 @@ impl Events {
         bytes: &[u8],
         format: Format,
         key: &str,
-        emit: &mut impl FnMut(String),
+        emit: &mut impl FnMut(StreamDelta),
     ) -> Result<()> {
         for part in bytes.split_inclusive(|b| *b == b'\n') {
             self.line.extend_from_slice(part);
@@ -1182,6 +1273,13 @@ impl Events {
                                     }
                                 }
                             }
+                            if let Some(reasoning) = choice["delta"]["reasoning_content"]
+                                .as_str()
+                                .or_else(|| choice["delta"]["reasoning"].as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                emit(StreamDelta::Thinking(reasoning.to_owned()));
+                            }
                             text = choice["delta"]["content"].as_str();
                         }
                         Format::Messages => match kind {
@@ -1209,6 +1307,10 @@ impl Events {
                                     if let Some(chunk) = doc["delta"]["partial_json"].as_str() {
                                         self.slot_mut(idx)?.args.push_str(chunk);
                                     }
+                                } else if dt == "thinking_delta" {
+                                    if let Some(chunk) = doc["delta"]["thinking"].as_str() {
+                                        emit(StreamDelta::Thinking(chunk.to_owned()));
+                                    }
                                 } else {
                                     text = doc["delta"]["text"].as_str();
                                 }
@@ -1226,6 +1328,12 @@ impl Events {
                         Format::Responses => match kind {
                             "response.output_text.delta" => {
                                 text = doc["delta"].as_str();
+                            }
+                            "response.reasoning_summary_text.delta"
+                            | "response.reasoning_text.delta" => {
+                                if let Some(chunk) = doc["delta"].as_str() {
+                                    emit(StreamDelta::Thinking(chunk.to_owned()));
+                                }
                             }
                             "response.output_item.added"
                                 if doc["item"]["type"] == "function_call" =>
@@ -1344,11 +1452,72 @@ impl Events {
             }
         }
         if end > self.sent {
-            emit(self.text[self.sent..end].to_owned());
+            emit(StreamDelta::Text(self.text[self.sent..end].to_owned()));
             self.sent = end;
         }
         Ok(())
     }
+}
+
+#[test]
+fn streaming_events_capture_thinking_deltas_separate_from_text() {
+    for (format, event) in [
+        (
+            Format::Chat,
+            r#"{"choices":[{"delta":{"reasoning_content":"ponder"}}]}"#,
+        ),
+        (
+            Format::Chat,
+            r#"{"choices":[{"delta":{"reasoning":"deeply"}}]}"#,
+        ),
+        (
+            Format::Messages,
+            r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"slowly"}}"#,
+        ),
+        (
+            Format::Responses,
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"summarize"}"#,
+        ),
+        (
+            Format::Responses,
+            r#"{"type":"response.reasoning_text.delta","delta":"raw"}"#,
+        ),
+    ] {
+        let mut parser = Events::default();
+        let mut text = String::new();
+        let mut thinking = String::new();
+        for byte in format!("data: {event}\r\n\r\n").bytes() {
+            parser
+                .push(&[byte], format, "", &mut |delta| match delta {
+                    StreamDelta::Text(s) => text.push_str(&s),
+                    StreamDelta::Thinking(s) => thinking.push_str(&s),
+                })
+                .unwrap();
+        }
+        assert!(!thinking.is_empty(), "missing thinking for {event}");
+        assert!(text.is_empty(), "thinking leaked into text for {event}");
+    }
+    // Text deltas keep flowing through the Text variant unchanged.
+    let mut parser = Events::default();
+    let mut text = String::new();
+    let mut thinking = String::new();
+    for byte in format!(
+        "data: {}\r\n\r\ndata: {}\n\n",
+        r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+        "[DONE]"
+    )
+    .bytes()
+    {
+        parser
+            .push(&[byte], Format::Chat, "", &mut |delta| match delta {
+                StreamDelta::Text(s) => text.push_str(&s),
+                StreamDelta::Thinking(s) => thinking.push_str(&s),
+            })
+            .unwrap();
+    }
+    assert_eq!(text, "hi");
+    assert!(thinking.is_empty());
+    assert!(parser.done);
 }
 
 #[test]
@@ -1377,7 +1546,9 @@ fn streaming_protocols_handle_split_characters_and_credentials() {
             .bytes()
         {
             parser
-                .push(&[byte], format, "", &mut |s| out.push_str(&s))
+                .push(&[byte], format, "", &mut |delta| match delta {
+                    StreamDelta::Text(s) | StreamDelta::Thinking(s) => out.push_str(&s),
+                })
                 .unwrap();
         }
         assert_eq!(out, "\u{e9}");
@@ -1398,6 +1569,128 @@ fn streaming_protocols_handle_split_characters_and_credentials() {
             part == "cd"
         );
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rate_limited_requests_retry_with_backoff_until_success() {
+    use super::Provider;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let mut p = Provider::Custom.profile();
+    p.url = url;
+    p.format = Format::Chat;
+    p.model = "test-model".into();
+    p.stream = false;
+    let turns = vec![Turn {
+        role: "user",
+        content: "ping",
+    }];
+    let call = Call::chat(&p, &turns).unwrap();
+    let server = tokio::spawn(async move {
+        for attempt in 0..3 {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0; 16384];
+            let mut used = 0;
+            loop {
+                let n = client.read(&mut buf[used..]).await.unwrap();
+                assert_ne!(n, 0);
+                used += n;
+                if String::from_utf8_lossy(&buf[..used]).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let (head, body) = if attempt < 2 {
+                (
+                    String::from("HTTP/1.1 429 Too Many Requests\r\n"),
+                    String::new(),
+                )
+            } else {
+                (
+                    String::from("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"),
+                    String::from(r#"{"choices":[{"message":{"content":"pong"}}]}"#),
+                )
+            };
+            client
+                .write_all(
+                    format!("{head}Content-Length: {}\r\n\r\n{body}", body.len())
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let retries = Arc::new(Mutex::new(Vec::new()));
+    let tracked = Arc::clone(&retries);
+    let mut meter = Usage::default();
+    let result = call
+        .run_metered_retrying(&mut meter, |_| {}, &[0, 0], |attempt, wait| {
+            tracked.lock().unwrap().push((attempt, wait))
+        })
+        .await;
+    server.await.unwrap();
+    assert_eq!(*retries.lock().unwrap(), vec![(1, 0), (2, 0)]);
+    assert_eq!(result.unwrap(), Reply::Text("pong".into()));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn requests_to_same_host_are_paced_by_at_least_250ms() {
+    use super::Provider;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let mut p = Provider::Custom.profile();
+    p.url = url;
+    p.format = Format::Chat;
+    p.model = "test-model".into();
+    p.stream = false;
+    let turns = vec![Turn {
+        role: "user",
+        content: "ping",
+    }];
+    let c1 = Call::chat(&p, &turns).unwrap();
+    let c2 = Call::chat(&p, &turns).unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0; 16384];
+            let mut used = 0;
+            loop {
+                let n = client.read(&mut buf[used..]).await.unwrap();
+                assert_ne!(n, 0);
+                used += n;
+                if String::from_utf8_lossy(&buf[..used]).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = r#"{"choices":[{"message":{"content":"pong"}}]}"#;
+            client
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let started = tokio::time::Instant::now();
+    let (r1, r2) = tokio::join!(c1.send(), c2.send());
+    let elapsed = started.elapsed();
+    server.await.unwrap();
+    assert_eq!(r1.unwrap(), Reply::Text("pong".into()));
+    assert_eq!(r2.unwrap(), Reply::Text("pong".into()));
+    assert!(
+        elapsed >= Duration::from_millis(240),
+        "expected >= 240ms pacing gap, got {elapsed:?}"
+    );
 }
 
 #[cfg(test)]

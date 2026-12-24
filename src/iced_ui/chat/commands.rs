@@ -170,7 +170,7 @@ impl Session {
                     .push(
                         row![
                             primary("Open Quick Pentest", msg(A::Page(Page::Goals))),
-                            btn("Example commands", msg(A::Page(Page::Examples))),
+                            btn("Prompts", msg(A::Page(Page::Examples))),
                             btn("Run Self-Check", msg(A::RunAutomationSelfCheck)),
                         ]
                         .spacing(6),
@@ -783,7 +783,7 @@ impl Session {
                     .push(
                         row![
                             permissions_link(),
-                            btn("Example commands", msg(A::Page(Page::Examples))),
+                            btn("Prompts", msg(A::Page(Page::Examples))),
                         ]
                         .spacing(6),
                     )
@@ -1366,8 +1366,23 @@ impl State {
                             consume = false;
                         } else if target_out_of_scope {
                             self.page = Page::Chat;
+                            let active_rules: Vec<String> = project
+                                .scope
+                                .rules()
+                                .iter()
+                                .filter(|r| r.enabled && !r.exclude)
+                                .map(|r| r.to_string())
+                                .collect();
+                            let rules_text = if active_rules.is_empty() {
+                                "(no enabled include rules)".to_owned()
+                            } else {
+                                active_rules.join("; ")
+                            };
                             s.status = format!(
-                                "Hardline safety floor: target '{}' is outside Project::scope.",
+                                "Hardline safety floor: target '{}' is outside Project::scope. \
+                                 Active include rules: {rules_text}. Rules match scheme, host, \
+                                 port and path prefix exactly — add the exact target in \
+                                 Target > Scope (tick subdomains for www/other hosts), then rerun.",
                                 target_url.unwrap_or_default()
                             );
                             consume = false;

@@ -90,20 +90,6 @@ impl App {
                 .width(Fill)
                 .align_x(Horizontal::Right),
         );
-        if self.settings.store.current.memory {
-            let (fps, renderer) = crate::frames::display(self.main_window);
-            let info = format!(
-                "{renderer}\n{}\n{}",
-                crate::workers::details(),
-                self.settings.listener_metrics()
-            );
-            footer = footer.push(tooltip(
-                label(format!("{fps}   {}", crate::workers::summary()))
-                    .wrapping(text::Wrapping::None),
-                paper(label(info), HEAD).padding(8),
-                tooltip::Position::Top,
-            ));
-        }
         if self.settings.store.current.memory
             && let Some((used, total)) = self.dock.memory
         {

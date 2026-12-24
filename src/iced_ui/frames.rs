@@ -74,6 +74,7 @@ impl Meter {
         next
     }
 
+    #[cfg(test)]
     fn fps(&self) -> Option<f64> {
         if self.interval.len() < 3 || self.last?.elapsed() > IDLE {
             return None;
@@ -105,26 +106,6 @@ pub fn event(id: Id, event: FrameEvent) -> Option<Instant> {
             windows.remove(&id);
             None
         }
-    })
-}
-
-pub fn display(id: Id) -> (String, String) {
-    WINDOWS.with_borrow(|windows| {
-        let Some(m) = windows.get(&id) else {
-            return Default::default();
-        };
-        let target = if m.slow { 32 } else { 60 };
-        let fps = m
-            .fps()
-            .map_or_else(|| "FPS —".to_owned(), |v| format!("{v:.1} FPS"));
-        let details = format!(
-            "{} · {}\nTarget {target} FPS · {} frames\nLast present call {:.2} ms",
-            m.backend,
-            m.adapter,
-            m.count,
-            m.present.as_secs_f64() * 1000.
-        );
-        (fps, details)
     })
 }
 

@@ -8,6 +8,7 @@ use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -101,6 +102,9 @@ pub(super) struct LoadedSession {
     pub archived: bool,
     pub messages: Vec<StoredMessage>,
     pub tool_events: Vec<StoredToolEvent>,
+    /// Per-assistant-seq extras: (thinking, tools JSON) persisted separately so
+    /// message content stays searchable plain text.
+    pub extras: BTreeMap<i64, (String, String)>,
 }
 
 pub(super) struct UpsertSession<'a> {
@@ -120,6 +124,8 @@ pub(super) struct UpsertSession<'a> {
     pub status: &'a str,
     pub archived: bool,
     pub messages: &'a [(String, String)],
+    /// (message seq, thinking, tools JSON) — seq of the assistant message row.
+    pub extras: &'a [(i64, String, String)],
     pub tool_events: &'a [(String, String, String, bool, String)],
     /// Additional literal secret values (e.g. active provider API key) to redact
     /// even if they do not match `sk-...` or header patterns.
@@ -152,16 +158,32 @@ pub(super) fn redact_text_with_secrets(input: &str, extra_secrets: &[&str]) -> S
     out
 }
 
-/// Scrub the complete first line before truncating a generated sidebar title.
+/// Scrub the complete first line before deriving a readable sidebar/header title.
 pub(super) fn automatic_title(input: &str, secrets: &[&str]) -> String {
-    let line = input.trim().lines().next().unwrap_or_default();
+    let mut line = input
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    if let Some(rest) = line.strip_prefix("/workflow run ") {
+        line = rest.trim();
+    } else if let Some(rest) = line.strip_prefix("/goal start ") {
+        line = rest.trim();
+    } else if let Some(rest) = line.strip_prefix("/goal ") {
+        line = rest.trim();
+    }
+    if let Some(stripped) = line.strip_suffix("--auto") {
+        line = stripped.trim();
+    }
     if line.is_empty() {
         return "New chat".into();
     }
-    redact_text_with_secrets(line, secrets)
-        .chars()
-        .take(26)
-        .collect()
+    let cleaned = redact_text_with_secrets(line, secrets)
+        .split_whitespace()
+        .take(10)
+        .collect::<Vec<_>>()
+        .join(" ");
+    cleaned.chars().take(26).collect()
 }
 
 fn bound_summary(input: &str, extra_secrets: &[&str]) -> String {
@@ -281,6 +303,14 @@ fn open_at(path: &Path) -> Result<Connection, String> {
              ok             INTEGER NOT NULL,
              result_summary TEXT NOT NULL,
              created_at     INTEGER NOT NULL,
+             UNIQUE(session_id, seq)
+         );
+         CREATE TABLE IF NOT EXISTS turn_extras (
+             session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             seq        INTEGER NOT NULL,
+             thinking   TEXT NOT NULL DEFAULT '',
+             tools_json TEXT NOT NULL DEFAULT '[]',
+             created_at INTEGER NOT NULL,
              UNIQUE(session_id, seq)
          );
          CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(archived, updated_at DESC);
@@ -468,6 +498,26 @@ pub(super) fn upsert_session(
         .map_err(|e| e.to_string())?;
     }
 
+    tx.execute(
+        "DELETE FROM turn_extras WHERE session_id=?1",
+        params![session_id],
+    )
+    .map_err(|e| e.to_string())?;
+    for (seq, thinking, tools_json) in data.extras {
+        tx.execute(
+            "INSERT INTO turn_extras (session_id, seq, thinking, tools_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session_id,
+                seq,
+                redact_text_with_secrets(thinking, data.extra_secrets),
+                redact_text_with_secrets(tools_json, data.extra_secrets),
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
     tx.commit().map_err(|e| e.to_string())?;
     Ok(session_id)
 }
@@ -613,6 +663,7 @@ pub(super) fn load_session(conn: &Connection, id: i64) -> Result<Option<LoadedSe
                     profile_key: r.get(13)?,
                     messages: Vec::new(),
                     tool_events: Vec::new(),
+                    extras: BTreeMap::new(),
                 })
             },
         )
@@ -661,6 +712,23 @@ pub(super) fn load_session(conn: &Connection, id: i64) -> Result<Option<LoadedSe
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    let mut extras_stmt = conn
+        .prepare(
+            "SELECT seq, thinking, tools_json
+             FROM turn_extras WHERE session_id=?1 ORDER BY seq ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    sess.extras = extras_stmt
+        .query_map(params![id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<BTreeMap<i64, (String, String)>, _>>()
         .map_err(|e| e.to_string())?;
 
     Ok(Some(sess))
@@ -897,6 +965,7 @@ fn import_json_rows(
             status: "idle",
             archived,
             messages: &messages,
+            extras: &[],
             tool_events: &[],
             extra_secrets: &[],
         };
@@ -994,6 +1063,7 @@ mod tests {
                 status: "paused",
                 archived: false,
                 messages: &msgs,
+                extras: &[],
                 tool_events: &tools,
                 extra_secrets: &["glm_custom_secret_987654"],
             },
@@ -1165,5 +1235,74 @@ mod tests {
         let k_default = legacy_key_for_row(0, "OpenAI", "Imported chat", false, &[("hi", "yo")]);
         assert_eq!(k_empty, k_spaces);
         assert_eq!(k_empty, k_default);
+    }
+
+    #[test]
+    fn turn_extras_roundtrip_with_secret_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path().to_path_buf(), None);
+        let mut conn = open(&home).unwrap();
+        let msgs = vec![
+            ("user".to_owned(), "Scan it".to_owned()),
+            ("assistant".to_owned(), "Report follows".to_owned()),
+        ];
+        let tools_json = r#"[{"name":"get_scope","args":"{}","ok":true}]"#;
+        let sid = upsert_session(
+            &mut conn,
+            &UpsertSession {
+                id: None,
+                legacy_key: None,
+                title: "Thinking chat",
+                target_host: None,
+                provider: "GLM / Z.ai",
+                profile_key: None,
+                model: Some("glm-5"),
+                tools_enabled: true,
+                summary: "",
+                cleared: 0,
+                offset: 0,
+                plan_json: None,
+                goal_meter_json: None,
+                status: "idle",
+                archived: false,
+                messages: &msgs,
+                extras: &[(1, "analyzed with key agent_secret_12345".to_owned(), tools_json.to_owned())],
+                tool_events: &[],
+                extra_secrets: &["agent_secret_12345"],
+            },
+        )
+        .unwrap();
+        let loaded = load_session(&conn, sid).unwrap().unwrap();
+        let (thinking, tools) = loaded.extras.get(&1).cloned().unwrap_or_default();
+        assert!(!thinking.contains("agent_secret_12345"));
+        assert!(thinking.contains("analyzed"));
+        assert_eq!(tools, tools_json);
+        // A second save with no extras clears stale rows instead of duplicating.
+        upsert_session(
+            &mut conn,
+            &UpsertSession {
+                id: Some(sid),
+                legacy_key: None,
+                title: "Thinking chat",
+                target_host: None,
+                provider: "GLM / Z.ai",
+                profile_key: None,
+                model: Some("glm-5"),
+                tools_enabled: true,
+                summary: "",
+                cleared: 0,
+                offset: 0,
+                plan_json: None,
+                goal_meter_json: None,
+                status: "idle",
+                archived: false,
+                messages: &msgs,
+                extras: &[],
+                tool_events: &[],
+                extra_secrets: &["agent_secret_12345"],
+            },
+        )
+        .unwrap();
+        assert!(load_session(&conn, sid).unwrap().unwrap().extras.is_empty());
     }
 }

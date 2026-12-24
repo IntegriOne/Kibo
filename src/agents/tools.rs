@@ -106,7 +106,7 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "type":"object",
                 "properties":{
                     "target":{"type":"string","minLength":1,"description":"Target host or URL (determines `<safe_host>.kmem.lz4`)."},
-                    "action":{"type":"string","enum":["add_fact","set_matrix","seed_endpoint","seed_from_project","upsert_node","upsert_edge","record_test","ingest_batch"],"default":"add_fact"},
+                    "action":{"type":"string","enum":["add_fact","set_matrix","seed_endpoint","seed_from_project","upsert_node","upsert_edge","record_test","ingest_batch"],"default":"add_fact","description":"add_fact: store recon/lesson; set_matrix: update endpoint x BugClass status; seed_endpoint: register endpoint; seed_from_project: import project history endpoints; upsert_node/upsert_edge: update graph; record_test: atomic matrix+graph verdict; ingest_batch: bulk nodes+edges."},
                     "kind":{"type":"string","description":"Fact kind (tech, endpoint, js, auth, waf, refuted, finding, lesson) or graph node kind (host, endpoint, parameter, tech, auth, finding, evidence, bug_class, tool, hypothesis, observation)."},
                     "text":{"type":"string","description":"Short non-sensitive fact or refinement note (never full JS/page body)."},
                     "location":{"type":"string","description":"Compact full proxy URL reference with optional :line:column position (e.g. \"https://example.com/assets/js/01.js:50:100\"). Never paste full JS/HTML/page content."},
@@ -142,7 +142,7 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "type":"object",
                 "properties":{
                     "target":{"type":"string","minLength":1,"description":"Target host or URL to inspect."},
-                    "action":{"type":"string","enum":["inspect","outline","neighbors","trace","coverage","search"],"default":"inspect"},
+                    "action":{"type":"string","enum":["inspect","outline","neighbors","trace","coverage","search"],"default":"inspect","description":"inspect: full target summary; outline: node/edge counts & hubs; neighbors: 1-hop graph links; trace: bounded BFS (depth 1-5); coverage: untested matrix cells & missing evidence; search: filter nodes/edges."},
                     "query":{"type":"string","description":"Optional filter over matrix entries or graph nodes/edges."},
                     "key":{"type":"string","description":"Start node id or key for action=neighbors/trace (e.g. `endpoint:POST /api/checkout`)."},
                     "depth":{"type":"integer","minimum":1,"maximum":5,"default":2,"description":"Max BFS depth for action=neighbors/trace."},
@@ -174,23 +174,23 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         def(
             "save_web_memory",
             RiskTier::MutateWorkspace,
-            "Capture FULL raw HTTP request/response bytes and inline/history JavaScript assets into project web memory (stored in `<project_dir>/<project_stem>.web-memory/` for saved projects, or OS temp `/tmp/kibo-web-memory-temp-<pid>/` for temporary projects). Separate from `.kmem.lz4`. Automatically updates the rebuildable SQLite metadata sidecar (`index.db`). Set `auto_sync: true` once to watch future new Proxy requests for this target in memory (auto-capture, extract JS, fetch new unauthenticated external/CDN JS when outside ReconPassive, and incremental sync_index). Supports action=sync_history (default), capture_repeater, extract_js, sync_index, and unwatch.",
+            "Capture FULL raw HTTP request/response bytes and inline/history JavaScript assets into global Kibo web memory (`~/.kibo/web_memory/`, shared across saved and temporary projects; targets stay isolated by host). Separate from `.kmem.lz4`. Automatically updates the rebuildable SQLite metadata sidecar (`index/<target_key>.db`, opened on demand). Set `auto_sync: true` once to watch future new Proxy requests for this target in memory (auto-capture, extract JS, fetch new unauthenticated external/CDN JS when outside ReconPassive, and incremental sync_index). Supports action=sync_history (default), capture_repeater, extract_js, sync_index, and unwatch.",
             json!({
                 "type":"object",
                 "properties":{
                     "target":{"type":"string","minLength":1,"description":"Target host or URL (or \"*\" / \"all\" with action=unwatch)."},
-                    "action":{"type":"string","enum":["sync_history","capture_repeater","extract_js","sync_index","unwatch"],"default":"sync_history"},
+                    "action":{"type":"string","enum":["sync_history","capture_repeater","extract_js","sync_index","unwatch"],"default":"sync_history","description":"sync_history: capture proxy HTTP/WS into web memory; capture_repeater: save active/indexed Repeater tab; extract_js: extract inline/external JS refs from HTML; sync_index: update the target's SQLite index db; unwatch: stop auto_sync."},
                     "ids":{"type":"array","items":{"type":"integer","minimum":1},"description":"Specific 1-based proxy history IDs to capture (sync_history)."},
                     "since_id":{"type":"integer","minimum":0,"description":"Start scanning proxy history after this ID."},
                     "limit":{"type":"integer","minimum":1,"maximum":2000,"default":200},
                     "extract_js":{"type":"boolean","default":true,"description":"Extract inline scripts and external script refs from captured HTML."},
-                    "auto_sync":{"type":"boolean","default":false,"description":"Keep watching this target in memory (Proxy traffic only) so future new requests auto-capture, extract JS, fetch new CDN/JS assets, and sync index.db until app close or unwatch."},
+                    "auto_sync":{"type":"boolean","default":false,"description":"Keep watching this target in memory (Proxy traffic only) so future new requests auto-capture, extract JS, fetch new CDN/JS assets, and sync the target's index db until app close or unwatch."},
                     "auto_fetch_js":{"type":"boolean","default":true,"description":"Auto-fetch newly discovered unauthenticated external/CDN JS refs during auto_sync (skipped while Orchestrator phase is ReconPassive)."},
                     "include_cdn":{"type":"boolean","default":true,"description":"Include CDN JS refs when auto-fetching during auto_sync."},
                     "cdn_host":{"type":"string","description":"Optional CDN hostname filter when auto-fetching during auto_sync."},
                     "index":{"type":"integer","minimum":1,"description":"1-based Repeater tab number for capture_repeater."},
                     "force":{"type":"boolean","default":false,"description":"Re-scan already extracted HTML exchanges (extract_js)."},
-                    "rebuild":{"type":"boolean","default":false,"description":"Force full rebuild of SQLite index.db for target (sync_index)."}
+                    "rebuild":{"type":"boolean","default":false,"description":"Force full rebuild of the target's SQLite index db (sync_index)."}
                 },
                 "required":["target"],
                 "additionalProperties":false
@@ -204,7 +204,7 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "type":"object",
                 "properties":{
                     "target":{"type":"string","minLength":1,"description":"Target host owning the web memory manifest."},
-                    "action":{"type":"string","enum":["collect_js"],"default":"collect_js"},
+                    "action":{"type":"string","enum":["collect_js"],"default":"collect_js","description":"collect_js: fetch unauthenticated JS/CDN/source-map assets referenced in web memory."},
                     "include_cdn":{"type":"boolean","default":true,"description":"Allow fetching referenced third-party/CDN scripts (ports 80/443, public IPs only)."},
                     "cdn_host":{"type":"string","description":"Optional alternative to include_cdn: fetch all referenced scripts hosted on this specific CDN host and store them in the target's web memory (SSRF/port guards still apply)."},
                     "include_source_maps":{"type":"boolean","default":false,"description":"Also fetch referenced sourceMappingURL files."},
@@ -221,35 +221,39 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         def(
             "read_web_memory",
             RiskTier::ReadOnly,
-            "Query project web memory (`<project_dir>/<project_stem>.web-memory/` or OS temp `/tmp/kibo-web-memory-temp-<pid>/` for temporary projects) in bounded slices: action=stats (default), index, exchange (raw HTTP with header redaction default on), asset (JS by byte or line range), search (literal/regex over JS/request/response), extract (static routes & source maps from JS), coverage (SQLite index gaps/freshness), outline (SQLite document/edge/JS call graph summary), versions (history for a URL), trace (bounded BFS over document edges), search_index (fast non-blob SQLite FTS5/LIKE metadata search), js_symbols (list extracted JS functions/methods/classes), callers (who calls a JS function), callees (what a JS function calls), or js_trace (bounded BFS over JS CALLS edges for impact/call chains).",
+            "Query global Kibo web memory (`~/.kibo/web_memory/`, shared across projects; targets isolated by host) in bounded slices: action=stats (default), index, exchange (raw HTTP with header redaction default on), asset (JS by byte or line range), search (literal/regex over JS/request/response), extract (static routes & source maps from JS), coverage (SQLite index gaps/freshness), outline (SQLite document/edge/JS call graph summary), versions (history for a URL), trace (bounded BFS over document edges), search_index (fast non-blob SQLite FTS5/LIKE metadata search), js_symbols (list extracted JS functions/methods/classes), callers (who calls a JS function), callees (what a JS function calls), or js_trace (bounded BFS over JS CALLS edges for impact/call chains).",
             json!({
                 "type":"object",
                 "properties":{
                     "target":{"type":"string","minLength":1,"description":"Target host."},
-                    "action":{"type":"string","enum":["stats","index","exchange","asset","search","extract","coverage","outline","versions","trace","search_index","js_symbols","callers","callees","js_trace"],"default":"stats"},
-                    "kind":{"type":"string","enum":["all","exchanges","assets","refs"],"default":"all"},
+                    "action":{"type":"string","enum":["stats","index","exchange","asset","search","extract","coverage","outline","versions","trace","search_index","js_symbols","callers","callees","js_trace"],"default":"stats","description":"stats: counts/bytes; index: list items (use url_contains, no 'path' param); exchange: raw HTTP by id; asset: JS slice by id/url; search: code/body search (limit=0 dynamic); extract: static routes/sourcemaps; coverage: index gaps; outline: doc/call-graph summary; versions: URL history; trace: doc BFS; search_index: fast FTS5 metadata; js_symbols: ranked JS functions; callers/callees/js_trace: JS call graph."},
+                    "kind":{"type":"string","enum":["all","exchanges","assets","refs"],"default":"all","description":"Filter for action=index: all, exchanges, assets, or refs."},
                     "host":{"type":"string"},
                     "asset_kind":{"type":"string"},
                     "discovery":{"type":"string"},
                     "status":{"type":"string"},
-                    "url_contains":{"type":"string"},
+                    "url_contains":{"type":"string","description":"Substring filter on URL/path for action=index (replaces 'path')."},
                     "id":{"type":"integer","minimum":1,"description":"Exchange or asset ID."},
                     "asset_id":{"type":"integer","minimum":1,"description":"Asset ID for action=extract, js_symbols, callers, or callees."},
                     "url":{"type":"string","description":"Asset URL for action=asset or action=versions."},
                     "key":{"type":"string","description":"Start ref for action=trace or JS function name for action=callers/callees/js_trace."},
                     "depth":{"type":"integer","minimum":1,"maximum":5,"default":2,"description":"Max BFS depth for action=trace or js_trace."},
-                    "direction":{"type":"string","enum":["in","out","both"],"default":"both"},
+                    "direction":{"type":"string","enum":["in","out","both"],"default":"both","description":"Traversal direction for action=trace or js_trace (in: callers/incoming; out: callees/outgoing; both)."},
                     "edge_types":{"type":"array","items":{"type":"string"}},
                     "current_only":{"type":"boolean","default":false,"description":"Only return current versions for action=search_index."},
-                    "part":{"type":"string","enum":["request","response","both"],"default":"both"},
+                    "part":{"type":"string","enum":["request","response","both"],"default":"both","description":"HTTP message part for action=exchange (request, response, or both)."},
                     "offset":{"type":"integer","minimum":0,"default":0},
                     "limit":{"type":"integer","minimum":1,"maximum":16384},
                     "line_start":{"type":"integer","minimum":1},
                     "line_end":{"type":"integer","minimum":1},
                     "redact_secrets":{"type":"boolean","default":true},
-                    "query":{"type":"string","description":"Search literal or regex for action=search or metadata query for action=search_index."},
+                    "query":{"type":"string","description":"Search literal or regex for action=search, metadata query for action=search_index, or symbol filter for action=js_symbols."},
                     "regex":{"type":"boolean","default":false},
-                    "in":{"type":"array","items":{"type":"string","enum":["js","request","response"]}},
+                    "exported_only":{"type":"boolean","default":false,"description":"Only return exported JS symbols for action=js_symbols."},
+                    "hide_anon":{"type":"boolean","default":false,"description":"Exclude <anon@...> symbols for action=js_symbols."},
+                    "min_name_len":{"type":"integer","minimum":0,"default":0,"description":"Minimum symbol name length for action=js_symbols (filters minified 1-2 char names)."},
+                    "sort_by":{"type":"string","enum":["out_degree","in_degree","exported","location"],"default":"out_degree","description":"Ranking for action=js_symbols: out_degree (hubs first), in_degree (most called), exported, or location."},
+                    "in":{"type":"array","items":{"type":"string","enum":["js","request","response","all","assets"]},"description":"Scopes for action=search: omit or ['all'] for full corpus; or combine js, assets, request, response."},
                     "case_sensitive":{"type":"boolean","default":false},
                     "context_chars":{"type":"integer","minimum":10,"maximum":200,"default":80}
                 },
@@ -260,7 +264,7 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         def(
             "find_web_memory",
             RiskTier::ReadOnly,
-            "Metadata-only search across ALL targets in the active project's web memory (`<project_dir>/<project_stem>.web-memory/` or OS temp `/tmp/kibo-web-memory-temp-<pid>/` for temporary projects). Matches target host, URL, sha256 prefix, asset_kind, discovery, or ref status without decompressing blobs.",
+            "Metadata-only search across ALL targets in global Kibo web memory (`~/.kibo/web_memory/`, fanning out over each target's `index/<target_key>.db`). Matches target host, URL, sha256 prefix, asset_kind, discovery, or ref status without decompressing blobs.",
             json!({
                 "type":"object",
                 "properties":{
@@ -326,7 +330,7 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                     "id":{"type":"integer","minimum":1,"description":"1-based WebSocket proxy history id."},
                     "offset":{"type":"integer","minimum":0,"default":0},
                     "limit":{"type":"integer","minimum":1,"maximum":100,"default":50},
-                    "direction":{"type":"string","enum":["all","client","server"],"default":"all"},
+                    "direction":{"type":"string","enum":["all","client","server"],"default":"all","description":"Filter WebSocket frames by direction: all, client (outgoing), or server (incoming)."},
                     "query":{"type":"string","description":"Optional case-insensitive UTF-8 filter over frame payloads."}
                 },
                 "required":["id"],
@@ -367,7 +371,7 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "type":"object",
                 "properties":{
                     "id":{"type":"integer","minimum":1,"description":"Optional 1-based Repeater tab number (defaults to active tab)."},
-                    "op":{"type":"string","enum":["set_header","remove_header","set_query","set_body_field","replace_text","set_raw"]},
+                    "op":{"type":"string","enum":["set_header","remove_header","set_query","set_body_field","replace_text","set_raw"],"description":"set_header/remove_header: modify header key/value; set_query: update query param; set_body_field: edit JSON/form field; replace_text: replace 'old' with 'value'; set_raw: replace entire request via 'raw'."},
                     "key":{"type":"string","description":"Header name, query parameter, JSON dot-path, or form field."},
                     "value":{"type":"string","description":"New value."},
                     "old":{"type":"string","description":"Exact text to replace (for op=replace_text)."},
@@ -470,7 +474,7 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                     "target_url":{"type":"string"},
                     "marked_request":{"type":"string"},
                     "auto_mark":{"type":"boolean","default":false},
-                    "attack_type":{"type":"string","enum":["sniper","battering_ram","pitchfork","cluster_bomb"]},
+                    "attack_type":{"type":"string","enum":["sniper","battering_ram","pitchfork","cluster_bomb"],"description":"sniper: 1 payload set cycled per §position§; battering_ram: same payload in all §positions§; pitchfork: parallel 1:1 zip; cluster_bomb: cartesian product."},
                     "payloads":{"type":"array","description":"Legacy shorthand: array of string arrays (simple lists).","items":{"type":"array","items":{"type":"string"}}},
                     "payload_sets":{"type":"array","description":"Typed payload sets (simple|runtime_file|numbers|dates|brute_forcer|custom_iterator) with optional processor.","items":{"type":"object"}},
                     "options":{"type":"object","properties":{
@@ -478,7 +482,7 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                         "store_requests":{"type":"boolean"},
                         "store_responses":{"type":"boolean"},
                         "store_full_payloads":{"type":"boolean"},
-                        "redirects":{"type":"string","enum":["never","onsite","inscope","always"]},
+                        "redirects":{"type":"string","enum":["never","onsite","inscope","always"],"description":"Redirect policy: never (default safe), onsite (same host), inscope (Project::scope), or always."},
                         "cookies_in_redirects":{"type":"boolean"},
                         "resource_pool":{"type":"string"},
                         "retries":{"type":"integer","minimum":0},
@@ -532,7 +536,7 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "type":"object",
                 "properties":{
                     "attack_number":{"type":"integer","minimum":1},
-                    "action":{"type":"string","enum":["pause","resume","stop"]}
+                    "action":{"type":"string","enum":["pause","resume","stop"],"description":"pause: suspend active attack; resume: continue paused attack; stop: abort attack."}
                 },
                 "required":["attack_number","action"],
                 "additionalProperties":false
@@ -545,7 +549,7 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             json!({
                 "type":"object",
                 "properties":{
-                    "kind":{"type":"string","enum":["intruder","scan"]},
+                    "kind":{"type":"string","enum":["intruder","scan"],"description":"Engine task type: intruder (attack_number) or scan (task id)."},
                     "id":{"type":"integer","minimum":1},
                     "timeout_secs":{"type":"integer","minimum":5,"maximum":600,"default":120}
                 },
@@ -572,7 +576,7 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                     "has_error":{"type":"boolean"},
                     "grep_matched":{"type":"boolean"},
                     "payload_contains":{"type":"string"},
-                    "sort_by":{"type":"string","enum":["request","status","length","delta_length","first_byte_ms","total_time_ms"],"default":"request"},
+                    "sort_by":{"type":"string","enum":["request","status","length","delta_length","first_byte_ms","total_time_ms"],"default":"request","description":"Sort rows by request #, HTTP status, response length, delta_length vs baseline, TTFB, or total time."},
                     "sort_asc":{"type":"boolean","default":true}
                 },
                 "required":["attack_number"],

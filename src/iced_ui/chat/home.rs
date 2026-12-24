@@ -65,22 +65,15 @@ impl Home {
         }
     }
 
-    /// Resolves web memory directory scoped uniquely to this project or temporary instance.
-    pub fn web_memory_root(&self, project_file: Option<&Path>) -> PathBuf {
-        if project_file.is_some() {
-            web_memory_dir(project_file)
-        } else {
-            std::env::temp_dir().join(format!(
-                "kibo-web-memory-temp-{}-{}",
-                std::process::id(),
-                self.temp_web_id
-            ))
-        }
+    /// Resolves global Kibo web memory directory (`~/.kibo/web_memory/`) shared
+    /// across saved and temporary projects (targets remain isolated by `target_key`).
+    pub fn web_memory_root(&self, _project_file: Option<&Path>) -> PathBuf {
+        self.root.join("web_memory")
     }
 
     pub fn prepare(&self) -> io::Result<()> {
         directory(&self.root)?;
-        for folder in ["agents", "projects", "target_memory", "logs", "cache"] {
+        for folder in ["agents", "projects", "target_memory", "web_memory", "logs", "cache"] {
             directory(&self.root.join(folder))?;
         }
         directory(&self.project)?;
@@ -178,48 +171,6 @@ pub(super) struct LegacySource {
     pub database: PathBuf,
     pub legacy: PathBuf,
     pub pending: PathBuf,
-}
-
-/// Resolves the web memory storage root:
-/// - Named/created project (`Some(path)`): stored inside the project's own folder
-///   as `<parent>/<safe_stem>-<hash16>.web-memory` so distinct project names whose
-///   sanitized stems match (e.g. `Toko Jakarta` vs `Toko_Jakarta`) never collide.
-/// - Temporary project (`None`): stored directly under the OS temp dir (`/tmp/` on Unix,
-///   `%TEMP%` on Windows) as `kibo-web-memory-temp-<pid>` (or use [`Home::web_memory_root`]
-///   for per-instance isolation within the same process).
-pub fn web_memory_dir(project_file: Option<&Path>) -> PathBuf {
-    if let Some(pf) = project_file {
-        if pf.is_dir() {
-            return pf.join("web-memory");
-        }
-        let parent = pf
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let raw_stem = pf.file_stem().and_then(|s| s.to_str()).unwrap_or("project");
-        let safe_stem: String = raw_stem
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let trimmed = safe_stem.trim_matches(['.', '_']);
-        let stem = if trimmed.is_empty() || trimmed.contains("..") {
-            "project"
-        } else {
-            trimmed
-        };
-        let mut h = Sha256::new();
-        h.update(b"web-memory/");
-        h.update(pf.as_os_str().as_encoded_bytes());
-        let suffix = &hex::encode(h.finalize())[..16];
-        return parent.join(format!("{stem}-{suffix}.web-memory"));
-    }
-    std::env::temp_dir().join(format!("kibo-web-memory-temp-{}", std::process::id()))
 }
 
 pub fn regular(meta: &fs::Metadata) -> bool {

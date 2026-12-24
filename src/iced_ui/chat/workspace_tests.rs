@@ -1,5 +1,6 @@
 use super::*;
 use crate::tests::{TestLayout, finish};
+use kibo::agents::runtime::PENTEST_WORKFLOW_ROUNDS;
 use journal::Event as J;
 
 mod chat_history;
@@ -304,7 +305,7 @@ fn goal_view_button_is_next_to_attach_and_keeps_the_composer_draft() {
     app.go(Tab::Chat, 0);
     let layout = TestLayout::window(&app, app.main_window);
     assert!(layout.has_text("Attach"));
-    assert!(layout.has_text("Examples"));
+    assert!(layout.has_text("Prompts"));
     assert!(!layout.has_text("🎯 Goals"));
     active(&mut app).editor = text_editor::Content::with_text("Unsent draft");
     finish(&mut app, msg(Action::Page(Page::Examples)));
@@ -520,6 +521,7 @@ fn clear_ignores_late_learning_and_excludes_previous_requests_from_refine() {
             time: String::new(),
             input: "Please use a table".into(),
             output: "Noted".into(),
+            ..Default::default()
         });
         s.sync_rendered();
         if n < 9 {

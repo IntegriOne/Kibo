@@ -44,6 +44,7 @@ impl Chat {
             input: "Café ☕\nsecond line".into(),
             output: reply.into(),
             time: "12:30".into(),
+            ..Default::default()
         });
         session.sync_rendered();
         Self {

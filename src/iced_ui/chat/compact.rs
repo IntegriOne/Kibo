@@ -213,6 +213,7 @@ mod tests {
             input: "forgotten".into(),
             time: String::new(),
             output: String::new(),
+            ..Default::default()
         });
         s.record.cleared = 1;
         s.record.offset = 1;
@@ -221,7 +222,8 @@ mod tests {
                 input: "Design a document".into(),
                 time: String::new(),
                 output: "résumé".repeat(21),
-            });
+                ..Default::default()
+        });
         }
         s.compact(false).unwrap();
         assert!(s.context_bytes() <= 1024);

@@ -177,7 +177,8 @@ fn resume_does_not_mix_a_custom_model_with_another_custom_endpoint() {
         time: "11:00".to_owned(),
         input: "Notes".into(),
         output: "Summary".into(),
-    });
+        ..Default::default()
+        });
     app.chat.persist_session_db(app.chat.index, None);
     let id = active(&mut app).db_id.unwrap();
     drop(app);

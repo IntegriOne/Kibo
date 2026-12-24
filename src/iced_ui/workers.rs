@@ -401,6 +401,7 @@ pub fn diagnostics() -> DiagnosticsSnapshot {
     }
 }
 
+#[cfg(test)]
 pub fn summary() -> String {
     let pool = &CPU.shared;
     // Never delay a frame while the pool is starting a new thread.
@@ -417,6 +418,7 @@ pub fn summary() -> String {
     )
 }
 
+#[cfg(test)]
 pub fn details() -> String {
     let snap = diagnostics();
     let (io, blocking) = runtime_limits(*LOGICAL);

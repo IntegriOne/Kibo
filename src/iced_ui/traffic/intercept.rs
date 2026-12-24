@@ -1384,7 +1384,7 @@ impl App {
                     label("WS rows show handshake requests or replies. Forward 101 to open the socket. WS frame rows show held messages with their payload for live review and editing."),
                     label("SSE rows show the opening of an event stream. Approve once before the first event. The stream then runs without further prompts."),
                     label("Forward uses your edits for a live HTTP message or text frame. For local service summaries and WebSocket openings, Edit copy changes only the exported copy. Forward all and switching Intercept off release the originals."),
-                    label(format!("The queue holds up to {} messages or {} MiB of message data. New messages that do not fit are rejected and counted in the event log. Forward or drop messages to free space.", Held::QUEUE_LIMIT, Held::QUEUE_BYTES >> 20)),
+                    label(format!("The queue holds up to {} messages or {} MiB (80% RAM budget) of message data. New messages that do not fit are rejected and counted in the event log. Forward or drop messages to free space.", Held::QUEUE_LIMIT, kibo::proxy::memory_guard::ram_budget_bytes() >> 20)),
                     label("By default there is no queue timeout. Closing a connection, stopping the listener or changing projects can end the wait."),
                     label(format!("Enable the optional {} second timeout under Proxy settings → Intercept queue. The toolbar counts down for timed messages. Unsent edits are discarded on timeout and the event log records the count.", Held::WAIT_LIMIT.as_secs())),
                     label("Press Enter to edit a saved copy. Forward saves edits to the project. Drop hides the row and discards pending edits."),
@@ -1714,16 +1714,21 @@ impl App {
             if let Some(left) = next {
                 detail.push_str(&format!(" Another message expires in {left} s."));
             }
+            let ram_budget = crate::resources::memory()
+                .map(|(_, total)| {
+                    total.saturating_mul(kibo::proxy::memory_guard::RAM_BUDGET_PERCENT) / 100
+                })
+                .unwrap_or_else(kibo::proxy::memory_guard::ram_budget_bytes);
             detail.push_str(&format!(
                 "\nQueue usage  {} of {} messages · {:.1} of {} MiB",
                 q.held.len(),
                 Held::QUEUE_LIMIT,
                 q.queued_bytes as f64 / 1_048_576.,
-                Held::QUEUE_BYTES >> 20
+                ram_budget >> 20
             ));
             let urgent = seconds.into_iter().chain(next).any(|left| left <= 15)
                 || q.held.len() >= Held::QUEUE_LIMIT
-                || q.queued_bytes >= Held::QUEUE_BYTES;
+                || (q.queued_bytes as u64) >= ram_budget;
             tools.push(tooltip(
                 label(caption)
                     .size(12)

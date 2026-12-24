@@ -63,11 +63,7 @@ impl App {
         let workspace = self.with_bottom_panel(center.height(Fill).into());
         let workspace: View = if self.chat.dock && self.tab != Tab::Chat {
             let chat_pane = container(self.chat_view(true)).width((width * 0.32).clamp(360., 520.));
-            if matches!(self.tab, Tab::Repeater | Tab::Intruder) {
-                row![chat_pane, vline(), container(workspace).width(Fill)].into()
-            } else {
-                row![container(workspace).width(Fill), vline(), chat_pane].into()
-            }
+            row![container(workspace).width(Fill), vline(), chat_pane].into()
         } else {
             workspace
         };

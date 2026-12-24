@@ -40,6 +40,9 @@ pub(super) struct StoredProviderEntry {
     /// Optional custom CLI executable path for subscription CLI providers.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cli_path: String,
+    /// Optional user-friendly label for saved Custom endpoints (e.g. "Provider A").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
 }
 
 impl Default for StoredProviderEntry {
@@ -55,6 +58,7 @@ impl Default for StoredProviderEntry {
             stream: true,
             sealed_key: String::new(),
             cli_path: String::new(),
+            label: String::new(),
         }
     }
 }
@@ -119,6 +123,37 @@ fn parse_format(raw: &str, fallback: Format) -> Format {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SavedCustomEndpoint {
+    pub key: String,
+    pub label: String,
+    pub url: String,
+}
+
+impl SavedCustomEndpoint {
+    pub fn display_label(&self) -> String {
+        if !self.label.trim().is_empty() {
+            return self.label.trim().to_owned();
+        }
+        url::Url::parse(&self.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| self.url.clone())
+    }
+}
+
+impl std::fmt::Display for SavedCustomEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = self.display_label();
+        if name == self.url {
+            f.write_str(&self.url)
+        } else {
+            write!(f, "{name} · {}", self.url)
+        }
+    }
+}
+
 pub(super) fn entry_key(provider: Provider, url: &str) -> String {
     kibo::agents::orchestrator::storage_key(provider, url)
 }
@@ -135,6 +170,11 @@ pub(super) fn save_active_profile(
     let mut cfg = read_config_file(&path)?.unwrap_or_default();
     private_files::ensure_directory(&dir).map_err(|e| format!("create providers dir: {e}"))?;
     let pkey = entry_key(profile.provider, &profile.url);
+    let existing_label = cfg
+        .providers
+        .get(&pkey)
+        .map(|e| e.label.clone())
+        .unwrap_or_default();
     let sealed_key = if profile.key.is_empty() {
         String::new()
     } else {
@@ -155,6 +195,7 @@ pub(super) fn save_active_profile(
             stream: profile.stream,
             sealed_key,
             cli_path: cli_path.trim().to_owned(),
+            label: existing_label,
         },
     );
     let bytes = serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -302,6 +343,69 @@ pub(super) fn load_profile_for_endpoint(
     Ok(Some(hydrate_entry(home, provider, entry)))
 }
 
+/// Lists all saved `Provider::Custom` endpoints (with non-empty URLs), sorted by display label.
+pub(super) fn list_custom_endpoints(home: &Home) -> Vec<SavedCustomEndpoint> {
+    let path = config_path(home);
+    let Ok(Some(cfg)) = read_config_file(&path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<SavedCustomEndpoint> = cfg
+        .providers
+        .into_iter()
+        .filter(|(k, e)| (k == "custom" || k.starts_with("custom:")) && !e.url.trim().is_empty())
+        .map(|(key, e)| SavedCustomEndpoint {
+            key,
+            label: e.label,
+            url: e.url,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.display_label()
+            .to_ascii_lowercase()
+            .cmp(&b.display_label().to_ascii_lowercase())
+            .then_with(|| a.url.cmp(&b.url))
+    });
+    out
+}
+
+/// Updates the optional friendly label for a saved `Provider::Custom` endpoint.
+pub(super) fn save_custom_label(home: &Home, url: &str, label: &str) -> Result<(), String> {
+    if url.trim().is_empty() {
+        return Ok(());
+    }
+    let path = config_path(home);
+    let Some(mut cfg) = read_config_file(&path)? else {
+        return Ok(());
+    };
+    let pkey = entry_key(Provider::Custom, url);
+    if let Some(entry) = cfg.providers.get_mut(&pkey) {
+        entry.label = label.trim().to_owned();
+        let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+        private_files::write_bytes(&path, json.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Removes a saved `Provider::Custom` endpoint from `config.json`.
+pub(super) fn delete_custom_endpoint(home: &Home, url: &str) -> Result<(), String> {
+    if url.trim().is_empty() {
+        return Ok(());
+    }
+    let path = config_path(home);
+    let Some(mut cfg) = read_config_file(&path)? else {
+        return Ok(());
+    };
+    let pkey = entry_key(Provider::Custom, url);
+    if cfg.providers.remove(&pkey).is_some() {
+        if cfg.active_key == pkey {
+            cfg.active_key.clear();
+        }
+        let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+        private_files::write_bytes(&path, json.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn env_fallback_key(provider: Provider) -> Option<Zeroizing<String>> {
     let var = match provider {
         Provider::OpenAI => "OPENAI_API_KEY",
@@ -389,8 +493,18 @@ mod tests {
         assert_eq!(oa.model, "gpt-5-mini");
         assert_eq!(oa.key.as_str(), "sk-openai-111111111111");
 
-        // Corrupting vault.key must NOT discard non-secret metadata.
+        // Corrupting vault material must NOT discard non-secret metadata.
         fs::write(vault_dir(&home).join("vault.key"), [0xAAu8; 32]).unwrap();
+        let cfg_path = config_path(&home);
+        let raw_cfg = fs::read_to_string(&cfg_path).unwrap();
+        let mut cfg_val: serde_json::Value = serde_json::from_str(&raw_cfg).unwrap();
+        if let Some(obj) = cfg_val["providers"]["anthropic"].as_object_mut() {
+            obj.insert(
+                "sealed_key".into(),
+                serde_json::json!("kibo-vault-v1:Y29ycnVwdC1jaXBoZXJ0ZXh0"),
+            );
+        }
+        fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
         let (degraded, degraded_key, _) = load_active_profile(&home).unwrap().unwrap();
         assert_eq!(degraded.provider, Provider::Anthropic);
         assert_eq!(degraded.model, "claude-sonnet-4");
@@ -464,5 +578,17 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        save_custom_label(&home, &custom_a.url, "Provider B").unwrap();
+        save_custom_label(&home, &custom_b.url, "Provider A").unwrap();
+        let list = list_custom_endpoints(&home);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].display_label(), "Provider A");
+        assert_eq!(list[1].display_label(), "Provider B");
+
+        delete_custom_endpoint(&home, &custom_a.url).unwrap();
+        let remaining = list_custom_endpoints(&home);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].url, custom_b.url);
     }
 }

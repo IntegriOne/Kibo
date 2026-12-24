@@ -15,13 +15,12 @@ use kibo::agents::{
         KiboGoalSpec, KiboIntentOrigin, KiboLoopHarness, KiboRoundAdmission, KiboRunInfo,
         KiboWorker,
     },
-    providers::{Call, Format, Reply, Usage},
+    providers::{Call, Format, Reply, RATE_LIMIT_DELAYS, StreamDelta, Usage},
     runtime::{
-        AutonomyPolicy, DEFAULT_CHAT_ROUNDS, GuardrailDecision, IterationBudget,
-        PENTEST_WORKFLOW_ROUNDS, REPETITION_LOOP_INTERRUPTED, RUN_BUDGET_WRAPUP_NOTICE,
-        SafetyContext, SafetyDecision, ToolGuardrails, VerificationLedger, compact_agent_turns,
-        evaluate_tool_policy, is_parallel_safe_tool, is_repetition_dominated,
-        max_parallel_subagents,
+        AutonomyPolicy, GuardrailDecision, IterationBudget, REPETITION_LOOP_INTERRUPTED,
+        RUN_BUDGET_WRAPUP_NOTICE, SafetyContext, SafetyDecision, ToolGuardrails, UNLIMITED_ROUNDS,
+        UNLIMITED_RUN_SECS, VerificationLedger, compact_agent_turns, evaluate_tool_policy,
+        is_parallel_safe_tool, is_repetition_dominated, max_parallel_subagents,
     },
     subscription::{self, Login, SignIn, SignInPrompt},
     tools::{
@@ -235,6 +234,7 @@ pub(super) enum Action {
     NoticeTick,
     Dock,
     ToggleSessions,
+    ResizeSidebar(Option<f32>),
     ToggleResponseOptions,
     ToggleGoalInstructions,
     Page(Page),
@@ -244,8 +244,22 @@ pub(super) enum Action {
     Edit(text_editor::Action),
     FocusComposer,
     Choose(Provider),
+    PickCustomEndpoint(provider_store::SavedCustomEndpoint),
+    NewCustomEndpoint,
+    DeleteCustomEndpoint(String),
+    SetCustomLabel(String),
     RefreshModels,
     PickModel(Model),
+    ToggleThinking(usize),
+    ToggleTrace(usize, usize),
+    RemoveQueued(usize),
+    NewPromptTemplate,
+    EditPromptTemplate(String),
+    SetPromptTitle(String),
+    SetPromptBody(String),
+    SavePromptTemplate,
+    CancelPromptTemplate,
+    DeletePromptTemplate(String),
     PickReasoning(kibo::agents::orchestrator::ReasoningEffort),
     SetContextLimit(usize),
     Format(Format),
@@ -329,6 +343,11 @@ pub(super) enum Progress {
     Models(Result<Vec<Model>, &'static str>),
     Usage(Usage),
     Delta(String),
+    Thinking(String),
+    /// One-time provider-handoff summarize round completed.
+    Handoff(Result<String, &'static str>),
+    /// Rate-limited mid-run: backing off before retrying the same request.
+    RetryNotice(usize, u64),
     Reply(Result<Reply, &'static str>),
     Login(Result<Login, &'static str>),
     Prompt(SignInPrompt),
@@ -351,9 +370,36 @@ pub(super) struct PendingBlueprintTrigger {
     pub context: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct CustomPrompt {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+}
+
+fn prompts_path(home: &home::Home) -> std::path::PathBuf {
+    home.agents.join("prompts.json")
+}
+
+fn load_custom_prompts(home: &home::Home) -> Vec<CustomPrompt> {
+    let path = prompts_path(home);
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Vec<CustomPrompt>>(&bytes).unwrap_or_default()
+}
+
+fn save_custom_prompts(home: &home::Home, prompts: &[CustomPrompt]) {
+    let _ = kibo::core::private_files::ensure_directory(&home.agents);
+    if let Ok(json) = serde_json::to_vec_pretty(prompts) {
+        let _ = kibo::core::private_files::write_bytes(&prompts_path(home), &json);
+    }
+}
+
 pub(super) struct State {
     pub(super) dock: bool,
     sessions_hidden: bool,
+    sidebar_width: Option<f32>,
     response_options_open: bool,
     goal_instructions_open: bool,
     pub(super) previous: Tab,
@@ -382,12 +428,19 @@ pub(super) struct State {
     pub(super) web_watch: agent_bridge::WebMemoryWatchState,
     saved_sessions: Vec<sessions_db::SessionSummaryRow>,
     session_filter: sessions_db::SessionFilter,
+    custom_endpoints: Vec<provider_store::SavedCustomEndpoint>,
+    custom_prompts: Vec<CustomPrompt>,
+    prompt_form_open: bool,
+    prompt_editing_id: Option<String>,
+    prompt_draft_title: String,
+    prompt_draft_body: String,
 }
 impl Default for State {
     fn default() -> Self {
         Self {
             dock: false,
             sessions_hidden: false,
+            sidebar_width: None,
             response_options_open: false,
             goal_instructions_open: false,
             previous: Tab::Dashboard,
@@ -416,6 +469,12 @@ impl Default for State {
             web_watch: Default::default(),
             saved_sessions: Vec::new(),
             session_filter: sessions_db::SessionFilter::All,
+            custom_endpoints: Vec::new(),
+            custom_prompts: Vec::new(),
+            prompt_form_open: false,
+            prompt_editing_id: None,
+            prompt_draft_title: String::new(),
+            prompt_draft_body: String::new(),
         }
     }
 }
@@ -426,8 +485,8 @@ const HISTORY_ID: &str = "chat-session-history";
 
 impl State {
     /// Sends the active session's composer draft as the next turn (`A::Send`).
-    pub(super) fn send_current_draft(&mut self, project: &kibo::Project) -> Task<M> {
-        let s = &mut self.sessions[self.index];
+    pub(super) fn send_current_draft(&mut self, index: usize, project: &kibo::Project) -> Task<M> {
+        let s = &mut self.sessions[index];
         if s.plain()
             && s.record
                 .plan
@@ -451,6 +510,32 @@ impl State {
             return Task::none();
         }
         let home = self.storage.home.clone();
+        // Provider handoff: a one-time summarize round lets the new provider
+        // read the earlier chat before the real request (rate limits, quota
+        // windows and outages on the old provider are the usual triggers).
+        if !s.plain() && s.handoff_from.is_some() && s.profile.provider.cli().is_none() {
+            let input = s.input();
+            let turns = s.handoff_summary_turns();
+            let call = Call::chat(&s.profile, &turns)
+                .map(|c| c.with_project_network(project));
+            if let Ok(call) = call {
+                s.outgoing = Some(Outgoing {
+                    rendered: markdown::parse(input.trim()).collect(),
+                    draft: input.clone(),
+                    time: chat_timestamp(),
+                    started: iced::time::Instant::now(),
+                });
+                s.active_user_input = Some(input);
+                s.editor = text_editor::Content::new();
+                return Task::batch([
+                    s.start(Job::Handoff(call)),
+                    iced::widget::operation::snap_to(
+                        TRANSCRIPT_ID,
+                        iced::widget::scrollable::RelativeOffset::START,
+                    ),
+                ]);
+            }
+        }
         let job = s.job_with_home(project, home.as_ref());
         match job {
             Ok(j) => {
@@ -479,6 +564,79 @@ impl State {
         Task::none()
     }
 
+    /// Holds the composer draft in the session's message queue (oldest first).
+    /// The oldest entry auto-sends when the in-flight turn completes.
+    fn enqueue_current_draft(&mut self) -> Task<M> {
+        let s = &mut self.sessions[self.index];
+        let text = s.editor.text();
+        if text.trim().is_empty() {
+            s.status = "Enter a message.".into();
+            return Task::none();
+        }
+        if s.queue.len() >= 10 {
+            s.status = "Queue is full (10 messages). Remove one first.".into();
+            return Task::none();
+        }
+        s.queue.push(Queued {
+            text,
+            time: chat_timestamp(),
+        });
+        s.editor = text_editor::Content::new();
+        s.status = format!(
+            "Queued ({} waiting). It sends automatically when the agent finishes.",
+            s.queue.len()
+        );
+        Task::none()
+    }
+
+    /// Sends the oldest queued draft of the first idle session that holds one.
+    fn flush_message_queue(&mut self, project: &kibo::Project) -> Task<M> {
+        let Some(i) = self.sessions.iter().position(|s| {
+            !s.queue.is_empty() && s.pending.is_none() && s.pending_tools.is_none()
+        }) else {
+            return Task::none();
+        };
+        let next = self.sessions[i].queue.remove(0);
+        self.sessions[i].editor = text_editor::Content::with_text(&next.text);
+        self.send_current_draft(i, project)
+    }
+
+    /// Summarize round finished: store the brief and fire the real request so
+    /// the conversation continues on the new provider with restored context.
+    fn complete_handoff(
+        &mut self,
+        index: usize,
+        result: Result<String, &'static str>,
+        project: &kibo::Project,
+    ) -> Task<M> {
+        let home = self.storage.home.clone();
+        let s = &mut self.sessions[index];
+        let from = s.handoff_from.take().unwrap_or_else(|| "another provider".into());
+        s.handoff_summary = result.ok().map(|summary| {
+            format!("[Context handoff — the earlier part of this chat ran on {from}. Summary of the earlier conversation:]\n{summary}\n\n[Current message]\n")
+        });
+        let input = s.active_user_input.take().unwrap_or_default();
+        if input.trim().is_empty() {
+            s.restore_draft();
+            s.status = "Handoff failed — resend the message.".into();
+            return Task::none();
+        }
+        s.editor = text_editor::Content::with_text(&input);
+        let job = s.job_with_home(project, home.as_ref());
+        match job {
+            Ok(job) => {
+                s.editor = text_editor::Content::new();
+                return s.start(job);
+            }
+            Err(e) => {
+                s.restore_draft();
+                s.active_user_input = None;
+                s.status = e.into();
+            }
+        }
+        Task::none()
+    }
+
     pub(super) fn persist_active_provider(&self, index: usize) {
         if cfg!(test) {
             return;
@@ -492,7 +650,28 @@ impl State {
         let _ = provider_store::save_active_profile(home, &s.profile, &s.path);
     }
 
+    pub(super) fn refresh_custom_endpoints(&mut self) {
+        let Some(home) = self.storage.home.as_ref() else {
+            self.custom_endpoints.clear();
+            return;
+        };
+        self.custom_endpoints = provider_store::list_custom_endpoints(home);
+        if let Some(s) = self.sessions.get_mut(self.index)
+            && s.profile.provider == Provider::Custom
+            && let Some(ep) = self
+                .custom_endpoints
+                .iter()
+                .find(|ep| ep.url == s.profile.url)
+        {
+            s.custom_label = ep.label.clone();
+        }
+    }
+
     pub(super) fn refresh_saved_sessions(&mut self) {
+        self.refresh_custom_endpoints();
+        if let Some(home) = self.storage.home.as_ref() {
+            self.custom_prompts = load_custom_prompts(home);
+        }
         // A new query, mutation or project invalidates any in-flight page.
         self.journal.loading_older = None;
         let Some(home) = self.storage.home.as_ref() else {
@@ -604,12 +783,19 @@ impl State {
             return;
         };
         let mut messages = Vec::with_capacity(s.turns.len() * 2);
+        let mut extras: Vec<(i64, String, String)> = Vec::new();
         for t in &s.turns {
             if !t.input.is_empty() {
                 messages.push(("user".to_owned(), t.input.clone()));
             }
             if !t.output.is_empty() {
+                let seq = messages.len() as i64;
                 messages.push(("assistant".to_owned(), t.output.clone()));
+                if !t.thinking.is_empty() || !t.tools.is_empty() {
+                    let tools_json =
+                        serde_json::to_string(&t.tools).unwrap_or_else(|_| "[]".to_owned());
+                    extras.push((seq, t.thinking.clone(), tools_json));
+                }
             }
         }
         let plan_json = serde_json::to_string(&s.record.plan).ok();
@@ -661,6 +847,7 @@ impl State {
                 status,
                 archived: s.record.archived,
                 messages: &messages,
+                extras: &extras,
                 tool_events: &s.saved_tool_events,
                 extra_secrets: &secrets,
             },
@@ -761,6 +948,7 @@ impl State {
                             time: sessions_db::format_message_time(ts),
                             input: prev,
                             output: String::new(),
+                            ..Default::default()
                         });
                     }
                     pending_user = Some((msg.content.clone(), msg.created_at));
@@ -769,10 +957,23 @@ impl State {
                     let (input, ts) = pending_user
                         .take()
                         .unwrap_or_else(|| (String::new(), msg.created_at));
+                    let (thinking, tools) = loaded
+                        .extras
+                        .get(&msg.seq)
+                        .map(|(t, json)| {
+                            (
+                                t.clone(),
+                                serde_json::from_str::<Vec<TraceCall>>(json).unwrap_or_default(),
+                            )
+                        })
+                        .unwrap_or_default();
                     turns.push(Exchange {
                         time: sessions_db::format_message_time(ts),
                         input,
                         output: msg.content.clone(),
+                        thinking,
+                        tools,
+                        thinking_open: false,
                     });
                 }
                 _ => {}
@@ -783,6 +984,7 @@ impl State {
                 time: sessions_db::format_message_time(ts),
                 input: leftover,
                 output: String::new(),
+                ..Default::default()
             });
         }
         s.turns = turns;
@@ -1067,11 +1269,38 @@ impl State {
     }
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Exchange {
     time: String,
     input: String,
     output: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    thinking: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<TraceCall>,
+    #[serde(default, skip)]
+    thinking_open: bool,
+}
+
+/// One tool invocation in the collapsible Tools trace.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct TraceCall {
+    #[serde(default, skip)]
+    call_id: String,
+    name: String,
+    args: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<String>,
+    ok: bool,
+    #[serde(default, skip)]
+    open: bool,
+}
+
+/// A draft held in the message queue while the agent is busy.
+#[derive(Clone)]
+struct Queued {
+    text: String,
+    time: String,
 }
 
 struct RenderedExchange {
@@ -1158,6 +1387,21 @@ struct Session {
     agent_turns: Vec<ChatTurn>,
     active_user_input: Option<String>,
     tool_log: Vec<String>,
+    /// Live reasoning ("thinking") for the in-flight turn; unbounded by design
+    /// so max-effort runs are never truncated.
+    thinking_live: String,
+    /// Tool calls dispatched during the in-flight turn; moved into the
+    /// `Exchange` when the final reply completes.
+    trace: Vec<TraceCall>,
+    /// Drafts submitted while the agent is busy; oldest is sent on completion.
+    queue: Vec<Queued>,
+    /// Provider switched mid-chat: summarizes the earlier conversation into the
+    /// next request so context survives (rate limits, quota windows, outages).
+    handoff_from: Option<String>,
+    /// One-shot summary produced by the new provider; consumed on the next send.
+    handoff_summary: Option<String>,
+    /// Friendly label for the active `Provider::Custom` endpoint.
+    custom_label: String,
     tool_budget: IterationBudget,
     guardrails: ToolGuardrails,
     evidence_ledger: VerificationLedger,
@@ -1203,6 +1447,8 @@ struct Session {
 }
 enum Job {
     Api(Call),
+    /// Provider-handoff summarize request (user input is held in `active_user_input`).
+    Handoff(Call),
     Models(Discovery),
     LocalModels(Login),
     Local(subscription::Request),
@@ -1244,6 +1490,12 @@ impl Session {
             agent_turns: vec![],
             active_user_input: None,
             tool_log: vec![],
+            thinking_live: String::new(),
+            trace: vec![],
+            queue: vec![],
+            handoff_from: None,
+            handoff_summary: None,
+            custom_label: String::new(),
             tool_budget: IterationBudget::default(),
             guardrails: ToolGuardrails::default(),
             evidence_ledger: VerificationLedger::default(),
@@ -1293,6 +1545,23 @@ impl Session {
         !self.profile.key.is_empty() && text.contains(self.profile.key.as_str())
     }
 
+    /// Applies provider-reported context & output token limits from the
+    /// selected `Model` so users do not need to tune them manually.
+    fn apply_model_limits(&mut self, model: &Model) {
+        if let Some(max_out) = model.max_output_tokens.filter(|&n| n > 0) {
+            let cap = u64::from(kibo::agents::providers::MAX_OUTPUT_TOKENS);
+            self.profile.output = max_out.clamp(1, cap).to_string();
+        }
+        if let Some(ctx_tokens) = model.context_tokens.filter(|&n| n > 0) {
+            let reserve = model
+                .max_output_tokens
+                .unwrap_or(0)
+                .min(ctx_tokens / 4);
+            let input_tokens = ctx_tokens.saturating_sub(reserve).max(ctx_tokens / 2);
+            let bytes = input_tokens.saturating_mul(3).clamp(16_384, 16_777_216);
+            self.profile.context = bytes.to_string();
+        }
+    }
     fn reset_models(&mut self) {
         self.profile.model.clear();
         self.models = iced::widget::combo_box::State::new(Vec::new());
@@ -1314,18 +1583,14 @@ impl Session {
         if !self.record.title.is_empty() {
             return self.record.title.clone();
         }
-        self.turns
+        let first = self
+            .turns
             .first()
-            .map(|t| {
-                t.input
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(26)
-                    .collect()
-            })
-            .unwrap_or_else(|| "New chat".into())
+            .map(|t| t.input.as_str())
+            .or_else(|| self.outgoing.as_ref().map(|o| o.draft.as_str()))
+            .or(self.active_user_input.as_deref())
+            .unwrap_or_default();
+        sessions_db::automatic_title(first, &[self.profile.key.as_str()])
     }
     fn report(&self) -> String {
         let mut md = format!("# Kibo chat\n\n{}\n", self.profile.provider);
@@ -1352,6 +1617,40 @@ impl Session {
         if let Some(sent) = self.outgoing.take() {
             self.editor = text_editor::Content::with_text(&sent.draft);
         }
+    }
+    /// Bounded transcript for the provider-handoff summarize request.
+    fn handoff_summary_turns(&self) -> Vec<Turn<'_>> {
+        const INSTRUCTION: &str = "You are taking over an existing conversation from another assistant. Summarize the transcript below into a concise handoff brief: the user's goals, key decisions, facts discovered, open questions, and the current state. Plain text, at most 300 words. Reply with the summary only.";
+        fn excerpt(text: &str) -> &str {
+            let max = 600.min(text.len());
+            &text[..text.floor_char_boundary(max)]
+        }
+        let mut turns = vec![Turn {
+            role: "user",
+            content: INSTRUCTION,
+        }];
+        if let Some(first) = self.turns.first() {
+            turns.push(Turn {
+                role: "user",
+                content: excerpt(&first.input),
+            });
+            turns.push(Turn {
+                role: "assistant",
+                content: excerpt(&first.output),
+            });
+        }
+        let recent: Vec<_> = self.turns.iter().rev().take(12).collect();
+        for t in recent.into_iter().rev() {
+            turns.push(Turn {
+                role: "user",
+                content: excerpt(&t.input),
+            });
+            turns.push(Turn {
+                role: "assistant",
+                content: excerpt(&t.output),
+            });
+        }
+        turns
     }
     #[cfg(test)]
     fn job(&mut self, project: &kibo::Project) -> Result<Job, &'static str> {
@@ -1387,7 +1686,10 @@ impl Session {
         if self.editor.text().trim().is_empty() {
             return Err("Enter a message.");
         }
-        let input = self.input();
+        let input = match self.handoff_summary.take() {
+            Some(prefix) => format!("{prefix}{}", self.input()),
+            None => self.input(),
+        };
         if self.plain() {
             return self.text_job(project, &input);
         }
@@ -1447,17 +1749,10 @@ impl Session {
         self.active_requests_used = 0;
         self.consecutive_denials = 0;
         self.tool_started_at.clear();
-        let max_rounds = if self.workflow_active && self.record.plan.active().is_some() {
-            PENTEST_WORKFLOW_ROUNDS
-        } else {
-            DEFAULT_CHAT_ROUNDS
-        };
+        // Runs are unbounded: max-uint rounds with auto-reset, no run deadline,
+        // and no active-request cap. Only the user stops an agent chat.
+        let max_rounds = UNLIMITED_ROUNDS;
         self.kibo_start(max_rounds);
-        if self.autonomy_policy == AutonomyPolicy::AutoTest && self.run_deadline.is_none() {
-            self.run_deadline =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(300));
-            self.max_active_requests = Some(120);
-        }
         let wf_title = self
             .record
             .plan
@@ -1565,11 +1860,7 @@ impl Session {
             .trim_end_matches(':')
             .to_owned();
         let task_id = Self::kibo_task_id(&title);
-        let total_secs = if self.autonomy_policy == AutonomyPolicy::AutoTest {
-            300
-        } else {
-            900
-        };
+        let total_secs = UNLIMITED_RUN_SECS;
         let now = chrono::Local::now().timestamp();
         if self.kibo.is_none() {
             self.kibo = Some(KiboAgent::new(
@@ -1828,6 +2119,7 @@ impl Session {
             Job::Connect(..) => "Checking subscription...",
             Job::SignIn(..) => "Starting OpenAI sign-in...",
             Job::Export(_) | Job::ExportNamed(..) => "Saving...",
+            Job::Handoff(_) => "Summarizing the earlier chat for the new provider...",
             _ => "Waiting for reply...",
         }
         .into();
@@ -1848,22 +2140,53 @@ impl Session {
                 ),
                 Job::Api(call) => {
                     let mut buffer = String::new();
+                    let mut think = String::new();
                     let mut meter = Usage::default();
+                    let mut retry_sink = sink.clone();
                     let result = call
-                        .run_metered(&mut meter, |s| {
-                            buffer.push_str(&s);
-                            if sink
-                                .try_send(event(Progress::Delta(buffer.clone())))
-                                .is_ok()
-                            {
-                                buffer.clear();
-                            }
-                        })
+                        .run_metered_retrying(
+                            &mut meter,
+                            |delta| match delta {
+                                StreamDelta::Text(s) => {
+                                    buffer.push_str(&s);
+                                    if sink
+                                        .try_send(event(Progress::Delta(buffer.clone())))
+                                        .is_ok()
+                                    {
+                                        buffer.clear();
+                                    }
+                                }
+                                StreamDelta::Thinking(s) => {
+                                    think.push_str(&s);
+                                    if sink
+                                        .try_send(event(Progress::Thinking(think.clone())))
+                                        .is_ok()
+                                    {
+                                        think.clear();
+                                    }
+                                }
+                            },
+                            RATE_LIMIT_DELAYS,
+                            |attempt, wait| {
+                                let _ =
+                                    retry_sink.try_send(event(Progress::RetryNotice(attempt, wait)));
+                            },
+                        )
                         .await;
                     if matches!(result, Ok(Reply::Text(_))) {
                         let _ = sink.send(event(Progress::Usage(meter))).await;
                     }
                     Progress::Reply(result)
+                }
+                Job::Handoff(call) => {
+                    let mut meter = Usage::default();
+                    let result = call
+                        .run_metered_retrying(&mut meter, |_| {}, RATE_LIMIT_DELAYS, |_, _| {})
+                        .await;
+                    Progress::Handoff(match result {
+                        Ok(Reply::Text(text)) if !text.trim().is_empty() => Ok(text),
+                        Ok(_) | Err(_) => Err("Provider handoff summary unavailable."),
+                    })
                 }
                 Job::Local(request) => Progress::Reply(request.run().await),
                 Job::Export(report) => {
@@ -1929,6 +2252,15 @@ impl Session {
             self.partial.push_str(&text);
             return false;
         }
+        if let Progress::Thinking(text) = progress {
+            self.thinking_live.push_str(&text);
+            return false;
+        }
+        if let Progress::RetryNotice(attempt, wait) = progress {
+            self.status =
+                format!("Provider rate limited — retry {attempt}/3 in {wait}s…");
+            return false;
+        }
         self.pending = None;
         self.prompt = None;
         self.partial.clear();
@@ -1945,12 +2277,8 @@ impl Session {
                         tool_calls: Vec::new(),
                     });
                 }
-                let final_output = if self.tool_log.is_empty() {
-                    output
-                } else {
-                    let log = std::mem::take(&mut self.tool_log).join("\n");
-                    format!("[Tools]\n{log}\n\n{output}")
-                };
+                self.tool_log.clear();
+                let final_output = output;
                 // Keep the reviewed identity for the action, never as a new attachment.
                 self.suggestion = self
                     .snapshot
@@ -1980,6 +2308,9 @@ impl Session {
                         .map_or_else(chat_timestamp, |sent| sent.time),
                     input,
                     output: final_output,
+                    thinking: std::mem::take(&mut self.thinking_live),
+                    tools: std::mem::take(&mut self.trace),
+                    thinking_open: false,
                 });
                 self.sync_rendered();
                 if let Some(t) = self.turns.last() {
@@ -2053,7 +2384,10 @@ impl Session {
                 false
             }
             Progress::Models(Ok(models)) => {
-                if !models.iter().any(|m| m.id == self.profile.model) {
+                if let Some(matched) = models.iter().find(|m| m.id == self.profile.model) {
+                    let matched = matched.clone();
+                    self.apply_model_limits(&matched);
+                } else {
                     self.profile.model.clear();
                 }
                 self.status = format!("{} models returned.", models.len());
@@ -2081,6 +2415,8 @@ impl Session {
                     self.agent_turns.pop();
                 }
                 self.active_user_input = None;
+                self.thinking_live.clear();
+                self.trace.clear();
                 self.status = e.into();
                 false
             }
@@ -2089,7 +2425,12 @@ impl Session {
                 self.status = e.into();
                 false
             }
-            Progress::Delta(_) | Progress::Prompt(_) | Progress::Usage(_) => unreachable!(),
+            Progress::Delta(_)
+            | Progress::Thinking(_)
+            | Progress::Handoff(_)
+            | Progress::RetryNotice(_, _)
+            | Progress::Prompt(_)
+            | Progress::Usage(_) => unreachable!(),
         }
     }
     fn reviewed_snapshot(&self) -> Option<&Snapshot> {
@@ -2163,6 +2504,10 @@ impl App {
         if let Some(notice) = after.notice {
             item.content.push('\n');
             item.content.push_str(&notice);
+        }
+        if let Some(entry) = s.trace.iter_mut().find(|t| t.call_id == call.id) {
+            entry.ok = item.ok;
+            entry.result = Some(item.content.chars().take(2048).collect());
         }
         if item.ok {
             s.consecutive_denials = 0;
@@ -2359,6 +2704,11 @@ impl App {
                     return state.section_ready(i, result, &self.project);
                 }
                 if let Some(i) = idx
+                    && let Progress::Handoff(result) = progress
+                {
+                    return state.complete_handoff(i, result, &self.project);
+                }
+                if let Some(i) = idx
                     && let Progress::Reply(Ok(Reply::Text(ref mut text))) = progress
                 {
                     if is_repetition_dominated(text) {
@@ -2505,10 +2855,16 @@ impl App {
                     let save = state.save_workflow_goals(i);
                     let review = state.review_if_due(i);
                     state.persist_session_db(i, Some("idle"));
+                    // A queued draft sends automatically once this turn settles.
+                    let flush = if state.sessions[i].pending.is_none() {
+                        state.flush_message_queue(&self.project)
+                    } else {
+                        Task::none()
+                    };
                     if state.sessions[i].record.keep {
-                        return Task::batch([state.persist(), review, save]);
+                        return Task::batch([state.persist(), review, save, flush]);
                     }
-                    return Task::batch([review, save]);
+                    return Task::batch([review, save, flush]);
                 }
                 return Task::none();
             }
@@ -2612,6 +2968,10 @@ impl App {
                 state.sessions_hidden = !state.sessions_hidden;
                 return Task::none();
             }
+            A::ResizeSidebar(w) => {
+                state.sidebar_width = w.map(f32::round);
+                return Task::none();
+            }
             A::ToggleResponseOptions => {
                 state.response_options_open = !state.response_options_open;
                 return Task::none();
@@ -2620,9 +2980,125 @@ impl App {
                 state.goal_instructions_open = !state.goal_instructions_open;
                 return Task::none();
             }
+            A::ToggleThinking(turn) => {
+                if let Some(exchange) = state.sessions[state.index].turns.get_mut(turn) {
+                    exchange.thinking_open = !exchange.thinking_open;
+                }
+                return Task::none();
+            }
+            A::ToggleTrace(turn, entry) => {
+                let s = &mut state.sessions[state.index];
+                let live = turn == s.turns.len();
+                let target = if live {
+                    s.trace.get_mut(entry)
+                } else {
+                    s.turns.get_mut(turn).and_then(|t| t.tools.get_mut(entry))
+                };
+                if let Some(call) = target {
+                    call.open = !call.open;
+                }
+                return Task::none();
+            }
+            A::RemoveQueued(i) => {
+                let s = &mut state.sessions[state.index];
+                if i < s.queue.len() {
+                    s.queue.remove(i);
+                    s.status = if s.queue.is_empty() {
+                        "Queue cleared.".into()
+                    } else {
+                        format!("Removed. {} still queued.", s.queue.len())
+                    };
+                }
+                return Task::none();
+            }
+            A::NewPromptTemplate => {
+                state.prompt_form_open = true;
+                state.prompt_editing_id = None;
+                state.prompt_draft_title.clear();
+                state.prompt_draft_body.clear();
+                return Task::none();
+            }
+            A::EditPromptTemplate(id) => {
+                if let Some(p) = state.custom_prompts.iter().find(|p| p.id == id).cloned() {
+                    state.prompt_form_open = true;
+                    state.prompt_editing_id = Some(p.id);
+                    state.prompt_draft_title = p.title;
+                    state.prompt_draft_body = p.body;
+                }
+                return Task::none();
+            }
+            A::SetPromptTitle(title) => {
+                state.prompt_draft_title = title;
+                return Task::none();
+            }
+            A::SetPromptBody(body) => {
+                state.prompt_draft_body = body;
+                return Task::none();
+            }
+            A::CancelPromptTemplate => {
+                state.prompt_form_open = false;
+                state.prompt_editing_id = None;
+                state.prompt_draft_title.clear();
+                state.prompt_draft_body.clear();
+                return Task::none();
+            }
+            A::SavePromptTemplate => {
+                let title = state.prompt_draft_title.trim().to_owned();
+                let body = state.prompt_draft_body.trim().to_owned();
+                if title.is_empty() || body.is_empty() {
+                    state.sessions[state.index].status =
+                        "Enter both a title and prompt body.".into();
+                    return Task::none();
+                }
+                if let Some(edit_id) = state.prompt_editing_id.take() {
+                    if let Some(existing) =
+                        state.custom_prompts.iter_mut().find(|p| p.id == edit_id)
+                    {
+                        existing.title = title;
+                        existing.body = body;
+                    }
+                } else {
+                    let seq = chrono::Local::now().timestamp_millis();
+                    state.custom_prompts.insert(
+                        0,
+                        CustomPrompt {
+                            id: format!("prompt-{seq}-{}", state.custom_prompts.len()),
+                            title,
+                            body,
+                        },
+                    );
+                }
+                if !cfg!(test)
+                    && let Some(home) = state.storage.home.as_ref()
+                {
+                    save_custom_prompts(home, &state.custom_prompts);
+                }
+                state.prompt_form_open = false;
+                state.prompt_draft_title.clear();
+                state.prompt_draft_body.clear();
+                state.sessions[state.index].status = "Prompt template saved.".into();
+                return Task::none();
+            }
+            A::DeletePromptTemplate(id) => {
+                state.custom_prompts.retain(|p| p.id != id);
+                if state.prompt_editing_id.as_deref() == Some(id.as_str()) {
+                    state.prompt_form_open = false;
+                    state.prompt_editing_id = None;
+                    state.prompt_draft_title.clear();
+                    state.prompt_draft_body.clear();
+                }
+                if !cfg!(test)
+                    && let Some(home) = state.storage.home.as_ref()
+                {
+                    save_custom_prompts(home, &state.custom_prompts);
+                }
+                state.sessions[state.index].status = "Prompt template removed.".into();
+                return Task::none();
+            }
             A::Page(page) => {
                 if state.page == Page::Provider && page != Page::Provider {
                     state.persist_active_provider(state.index);
+                    state.refresh_custom_endpoints();
                 }
                 if page == Page::Goals {
                     state.show_writing_goal = false;
@@ -2713,11 +3189,49 @@ impl App {
                     Some(agent_core::KiboCancelCause::OperatorCancel(detail.into())),
                 );
             }
-            s.restore_draft();
+            let has_progress = !s.partial.raw.trim().is_empty()
+                || !s.thinking_live.trim().is_empty()
+                || !s.trace.is_empty();
+            if has_progress {
+                let sent = s.outgoing.take();
+                let time = sent
+                    .as_ref()
+                    .map_or_else(chat_timestamp, |o| o.time.clone());
+                let input = s
+                    .active_user_input
+                    .take()
+                    .or_else(|| sent.map(|o| o.draft))
+                    .unwrap_or_default();
+                let partial = s.partial.raw.trim_end().to_owned();
+                let output = if partial.is_empty() {
+                    "*[Stopped]*".to_owned()
+                } else {
+                    format!("{partial}\n\n*[Stopped]*")
+                };
+                if s.tools_enabled {
+                    s.agent_turns.push(ChatTurn::Assistant {
+                        text: output.clone(),
+                        tool_calls: Vec::new(),
+                    });
+                }
+                s.turns.push(Exchange {
+                    time,
+                    input,
+                    output,
+                    thinking: std::mem::take(&mut s.thinking_live),
+                    tools: std::mem::take(&mut s.trace),
+                    thinking_open: false,
+                });
+                s.sync_rendered();
+            } else {
+                s.restore_draft();
+                s.active_user_input = None;
+                s.thinking_live.clear();
+                s.trace.clear();
+            }
             s.pending = None;
             s.prompt = None;
             s.pending_tools = None;
-            s.active_user_input = None;
             s.run_deadline = None;
             s.tool_log.clear();
             s.partial.clear();
@@ -2865,15 +3379,27 @@ impl App {
         }
         let state = &mut self.chat;
         let s = &mut state.sessions[state.index];
-        if s.pending.is_some() || s.pending_tools.is_some() {
+        // While the agent is busy only queue-related, typing, and escape-hatch
+        // actions pass through; A::Send enqueues instead of starting a turn and
+        // A::New/A::Open/A::Choose keep provider switching reachable mid-run.
+        if (s.pending.is_some() || s.pending_tools.is_some())
+            && !matches!(
+                event,
+                A::Send
+                    | A::Edit(_)
+                    | A::RemoveQueued(_)
+                    | A::New
+                    | A::Open(_)
+                    | A::Choose(_)
+                    | A::PickCustomEndpoint(_)
+            )
+        {
             return Task::none();
         }
         if matches!(event, A::FocusComposer) {
             return iced::widget::operation::focus(s.editor_id.clone());
         }
         s.status.clear();
-        let unlocked = s.turns.is_empty();
-        let edit_route = unlocked || s.reconnecting;
         match event {
             A::Edit(edit) => {
                 let changed = edit.is_edit();
@@ -2907,6 +3433,7 @@ impl App {
                 }
             }
             A::PickModel(model) if s.models.options().contains(&model) => {
+                s.apply_model_limits(&model);
                 s.profile.model = model.id;
                 if s.profile.provider.cli().is_none() {
                     let cap = kibo::agents::orchestrator::model_reasoning_capability(
@@ -2934,7 +3461,9 @@ impl App {
                 s.profile.context = bytes.to_string();
                 state.persist_active_provider(state.index);
             }
-            A::Choose(p) if unlocked => {
+            A::Choose(p) => {
+                let previous = s.profile.provider;
+                let mid_chat = !s.turns.is_empty();
                 let saved = if !cfg!(test)
                     && let Some(home) = state.storage.home.as_ref()
                 {
@@ -2960,10 +3489,100 @@ impl App {
                         .map(|path| path.display().to_string())
                         .unwrap_or_default();
                 }
+                if mid_chat && previous != p {
+                    if s.plain() {
+                        s.status = format!(
+                            "Provider switched to {p}. The full transcript is resent with the next message."
+                        );
+                    } else if s.profile.provider.cli().is_none() {
+                        s.handoff_from = Some(previous.to_string());
+                        s.status = format!(
+                            "Provider switched to {p}. The next send summarizes this chat first."
+                        );
+                    } else {
+                        s.status = format!(
+                            "Provider switched to {p}. Local CLI sessions do not summarize; context comes from the recent transcript."
+                        );
+                    }
+                }
                 state.orchestrator.editing_provider = Some(p);
                 state.orchestrator.editing_custom_key = None;
                 state.orchestrator.notice = None;
                 state.persist_active_provider(state.index);
+                state.refresh_custom_endpoints();
+            }
+            A::PickCustomEndpoint(ep) => {
+                let previous_label = if s.profile.provider == Provider::Custom && !s.custom_label.is_empty() {
+                    s.custom_label.clone()
+                } else {
+                    s.profile.provider.to_string()
+                };
+                let previous_url = s.profile.url.clone();
+                let mid_chat = !s.turns.is_empty();
+                if let Some(home) = state.storage.home.as_ref()
+                    && let Ok(Some((profile, _, _))) =
+                        provider_store::load_profile_for_endpoint(home, Provider::Custom, &ep.url)
+                {
+                    s.profile = profile;
+                } else {
+                    s.profile = Provider::Custom.profile();
+                    s.profile.url = ep.url.clone();
+                }
+                s.custom_label = ep.label.clone();
+                s.reset_models();
+                if mid_chat && previous_url != s.profile.url {
+                    if s.plain() {
+                        s.status = format!(
+                            "Switched to {}. The full transcript is resent with the next message.",
+                            ep.display_label()
+                        );
+                    } else {
+                        s.handoff_from = Some(previous_label);
+                        s.status = format!(
+                            "Switched to {}. The next send summarizes this chat first.",
+                            ep.display_label()
+                        );
+                    }
+                } else {
+                    s.status = format!("Loaded {}.", ep.display_label());
+                }
+                state.orchestrator.editing_provider = Some(Provider::Custom);
+                state.orchestrator.editing_custom_key = Some(ep.key);
+                state.orchestrator.notice = None;
+                state.persist_active_provider(state.index);
+                state.refresh_custom_endpoints();
+            }
+            A::NewCustomEndpoint => {
+                s.profile = Provider::Custom.profile();
+                s.custom_label.clear();
+                s.reset_models();
+                s.status = "Enter URL and API key for the new custom endpoint.".into();
+                state.orchestrator.editing_provider = Some(Provider::Custom);
+                state.orchestrator.editing_custom_key = None;
+                state.orchestrator.notice = None;
+            }
+            A::DeleteCustomEndpoint(url) => {
+                if let Some(home) = state.storage.home.as_ref() {
+                    let _ = provider_store::delete_custom_endpoint(home, &url);
+                }
+                if s.profile.provider == Provider::Custom && s.profile.url == url {
+                    s.profile = Provider::Custom.profile();
+                    s.custom_label.clear();
+                    s.reset_models();
+                }
+                state.refresh_custom_endpoints();
+                state.sessions[state.index].status = "Removed saved custom endpoint.".into();
+            }
+            A::SetCustomLabel(lbl) => {
+                s.custom_label = lbl.clone();
+                let url = s.profile.url.clone();
+                if !url.trim().is_empty() {
+                    state.persist_active_provider(state.index);
+                    if let Some(home) = state.storage.home.as_ref() {
+                        let _ = provider_store::save_custom_label(home, &url, &lbl);
+                    }
+                    state.refresh_custom_endpoints();
+                }
             }
             A::OrchestratorProvider(provider) => {
                 state.orchestrator.editing_provider = Some(provider);
@@ -3141,8 +3760,17 @@ impl App {
                 let home = state.storage.home.as_ref().cloned();
                 state.orchestrator.save_to_home(home.as_ref());
             }
-            A::Set(field, t) if edit_route || !matches!(field, Field::Url) => s.set(field, t),
-            A::Format(fmt) if edit_route => {
+            A::Set(field, t) => {
+                s.set(field, t);
+                if matches!(field, Field::Url | Field::Key)
+                    && s.profile.provider == Provider::Custom
+                    && !s.profile.url.trim().is_empty()
+                {
+                    state.persist_active_provider(state.index);
+                    state.refresh_custom_endpoints();
+                }
+            }
+            A::Format(fmt) => {
                 s.reset_models();
                 s.profile.format = fmt;
                 s.profile.key = Default::default();
@@ -3205,7 +3833,13 @@ impl App {
             }
             A::Send => {
                 state.persist_active_provider(state.index);
-                return state.send_current_draft(&self.project);
+                let busy = state.sessions[state.index].pending.is_some()
+                    || state.sessions[state.index].pending_tools.is_some();
+                return if busy {
+                    state.enqueue_current_draft()
+                } else {
+                    state.send_current_draft(state.index, &self.project)
+                };
             }
             A::Export => return s.start(Job::Export(s.report())),
             A::Detach => s.detach(),
@@ -3535,7 +4169,7 @@ impl App {
                     &[]
                 } else {
                     let input = s.active_user_input.take().unwrap_or_else(|| s.input());
-                    let log = std::mem::take(&mut s.tool_log).join("\n");
+                    s.tool_log.clear();
                     let fallback = s.pending_fallback_response.take().unwrap_or_else(|| {
                         format!(
                             "Stopped after {} workflow tool rounds.\n\n{}",
@@ -3549,7 +4183,10 @@ impl App {
                             .take()
                             .map_or_else(chat_timestamp, |sent| sent.time),
                         input,
-                        output: format!("[Tools]\n{log}\n\n{fallback}"),
+                        output: fallback,
+                        thinking: std::mem::take(&mut s.thinking_live),
+                        tools: std::mem::take(&mut s.trace),
+                        thinking_open: false,
                     });
                     s.sync_rendered();
                     s.editor = text_editor::Content::new();
@@ -3895,6 +4532,14 @@ impl App {
                         call.name,
                         cap_tool_json(call.arguments.clone())
                     ));
+                    s.trace.push(TraceCall {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        args: cap_tool_json(call.arguments.clone()),
+                        result: None,
+                        ok: false,
+                        open: false,
+                    });
                     s.tool_started_at.insert(call.id.clone(), started);
                 }
                 match self.dispatch_agent_tool(session_idx, &call) {

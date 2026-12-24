@@ -1,8 +1,10 @@
-//! Layer 2 SQLite metadata index sidecar for project web memory (`<home.project>/memory/web/index.db`).
+//! Layer 2 SQLite metadata index sidecar for project web memory: one
+//! rebuildable db per target at `<web_memory_root>/index/<target_key>.db`.
 //!
 //! Inspired by `reference/codebase-memory-mcp`:
 //! - **Rebuildable sidecar**: Raw `KWB1` LZ4 blobs and `KWM1` manifests remain the
-//!   source of truth. Deleting `index.db` never loses captured data.
+//!   source of truth. Deleting a per-target `index/<target_key>.db` never loses
+//!   captured data; the target's index rebuilds lazily from its manifest.
 //! - **Incremental sync**: Compares canonical `manifest_digest` and per-document
 //!   `content_hash`; unchanged manifests skip all SQLite writes.
 //! - **Content identity + version history**: Separates logical `doc_key` (URL) from
@@ -32,7 +34,7 @@ pub const WEB_INDEX_FILENAME: &str = "index.db";
 const MAX_TRACE_DEPTH: usize = 5;
 const MAX_GAP_SAMPLES: usize = 50;
 
-/// Summary returned after syncing a [`WebManifest`] into `index.db`.
+/// Summary returned after syncing a [`WebManifest`] into its per-target index db.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexSyncStats {
     pub target: String,
@@ -110,8 +112,28 @@ pub fn redact_url_query(raw: &str) -> String {
     out
 }
 
-fn index_db_path(root: &Path) -> PathBuf {
-    root.join(WEB_INDEX_FILENAME)
+fn index_dir(root: &Path) -> PathBuf {
+    root.join("index")
+}
+
+fn index_db_path(root: &Path, target_key: &str) -> PathBuf {
+    index_dir(root).join(format!("{target_key}.db"))
+}
+
+/// One-time retirement of the pre-split global `index.db`: manifests remain the
+/// source of truth and each per-target sidecar rebuilds lazily, so the legacy
+/// file is renamed aside on first per-target open.
+fn retire_legacy_global_index(root: &Path) {
+    let legacy = root.join(WEB_INDEX_FILENAME);
+    if !legacy.exists() {
+        return;
+    }
+    let retired = root.join("index.db.legacy");
+    if std::fs::rename(&legacy, &retired).is_ok() {
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(root.join(format!("{WEB_INDEX_FILENAME}{suffix}")));
+        }
+    }
 }
 
 fn restrict_sqlite_sidecars(path: &Path) {
@@ -157,9 +179,16 @@ fn fts5_enabled(conn: &Connection) -> bool {
     .is_some_and(|v| v == "1")
 }
 
-fn open_index_db(root: &Path) -> Result<Connection, String> {
+/// Opens the per-target index sidecar for exactly this operation. The caller
+/// drops the connection when done, so Kibo never holds one connection per
+/// target: each db is opened on demand and closed immediately after use.
+fn open_index_db(root: &Path, target: &str) -> Result<Connection, String> {
+    let key = sanitize_target_key(target)?;
     private_files::ensure_directory(root).map_err(|e| format!("create web memory root: {e}"))?;
-    let path = index_db_path(root);
+    private_files::ensure_directory(&index_dir(root))
+        .map_err(|e| format!("create web index dir: {e}"))?;
+    retire_legacy_global_index(root);
+    let path = index_db_path(root, &key);
     let conn = Connection::open(&path).map_err(|e| format!("open web index db: {e}"))?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     restrict_sqlite_sidecars(&path);
@@ -313,7 +342,7 @@ fn open_index_db(root: &Path) -> Result<Connection, String> {
 /// Updates the lifecycle status of a target index (`pending | indexing | ready | partial | stale | failed`).
 pub fn set_target_status(root: &Path, target: &str, status: &str) -> Result<(), String> {
     let key = sanitize_target_key(target)?;
-    let conn = open_index_db(root)?;
+    let conn = open_index_db(root, &key)?;
     let now = now_unix_secs();
     let updated = conn
         .execute(
@@ -469,15 +498,15 @@ struct DocRow {
     captured_at: u64,
 }
 
-/// Incrementally synchronizes one [`WebManifest`] into `<root>/index.db`.
+/// Incrementally synchronizes one [`WebManifest`] into `<root>/index/<target_key>.db`.
 /// Skips rewriting when `manifest_digest` is unchanged unless `rebuild` is `true`.
 pub fn sync_manifest_to_index(
     root: &Path,
     manifest: &WebManifest,
     rebuild: bool,
 ) -> Result<IndexSyncStats, String> {
-    let mut conn = open_index_db(root)?;
     let target = &manifest.target_key;
+    let mut conn = open_index_db(root, target)?;
     let digest = manifest_metadata_digest(manifest);
     let existing: Option<(String, u64)> = conn
         .query_row(
@@ -1419,7 +1448,7 @@ pub fn sync_manifest_to_index(
 
     tx.commit()
         .map_err(|e| format!("commit web index transaction: {e}"))?;
-    restrict_sqlite_sidecars(&index_db_path(root));
+    restrict_sqlite_sidecars(&index_db_path(root, target));
 
     Ok(IndexSyncStats {
         target: target.clone(),
@@ -1438,7 +1467,7 @@ pub fn sync_manifest_to_index(
     })
 }
 
-/// Coverage and freshness report from SQLite `index.db` (analog `check_index_coverage`).
+/// Coverage and freshness report from a target's SQLite index db (analog `check_index_coverage`).
 pub fn coverage_report(root: &Path, target: &str) -> Result<Value, String> {
     coverage_report_with_freshness(root, target, None)
 }
@@ -1451,7 +1480,7 @@ pub fn coverage_report_with_freshness(
     live_manifest_digest: Option<&str>,
 ) -> Result<Value, String> {
     let key = sanitize_target_key(target)?;
-    let conn = open_index_db(root)?;
+    let conn = open_index_db(root, &key)?;
     let meta: Option<(String, i64, i64, i64, String)> = conn
         .query_row(
             "SELECT manifest_digest, generation, history_watermark, last_indexed_at, status
@@ -1558,55 +1587,20 @@ fn sanitize_fts_query(raw: &str) -> String {
     tokens.join(" AND ")
 }
 
-/// Fast non-blob metadata search over `index.db` using FTS5 BM25 when available
-/// (falling back cleanly to parameterized `LIKE`). Checks freshness against an
-/// optional `live_manifest_digest` so stale or missing indexes never claim `complete_scan: true`.
-pub fn search_index(
-    root: &Path,
-    target: Option<&str>,
-    query: &str,
-    doc_kind: Option<&str>,
-    current_only: bool,
-    limit: usize,
-    live_manifest_digest: Option<&str>,
-) -> Result<Value, String> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Err("Missing query for search_index".into());
-    }
-    let conn = open_index_db(root)?;
-    let cap = limit.clamp(1, 100) as i64;
-    let target_key = match target.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) => Some(sanitize_target_key(t)?),
-        None => None,
-    };
-    let (freshness, stale) = if let Some(ref tk) = target_key {
-        let stored: Option<String> = conn
-            .query_row(
-                "SELECT manifest_digest FROM index_targets WHERE target_key = ?1",
-                params![tk],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("query index freshness: {e}"))?;
-        match stored {
-            None => ("missing", true),
-            Some(ref d) if live_manifest_digest.is_some_and(|live| live != d) => ("stale", true),
-            Some(_) => ("fresh", false),
-        }
-    } else {
-        ("unknown", false)
-    };
-    let kind_filter = doc_kind
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    let cur_flag = i64::from(current_only);
-
-    let fts_expr = sanitize_fts_query(q);
-    let use_fts = fts5_enabled(&conn) && !fts_expr.is_empty();
+/// Runs one FTS5/LIKE metadata search against a single per-target db connection.
+/// Returns merged hits plus the engine label used.
+fn search_one_target_db(
+    conn: &Connection,
+    target_key: Option<&str>,
+    fts_expr: &str,
+    use_fts: bool,
+    kind_filter: Option<&str>,
+    cur_flag: i64,
+    cap: i64,
+    q: &str,
+) -> Result<(Vec<Value>, &'static str), String> {
     let cap_plus_one = cap.saturating_add(1);
-    let mut hits = Vec::new();
+    let mut hits: Vec<Value> = Vec::new();
     let mut engine = "like";
 
     if use_fts {
@@ -1715,6 +1709,134 @@ pub fn search_index(
         }
     }
 
+    Ok((hits, engine))
+}
+
+/// Fast non-blob metadata search over the per-target index sidecars using FTS5
+/// BM25 when available (falling back cleanly to parameterized `LIKE`). A target
+/// filter opens only that target's db; no filter fans out over every per-target
+/// db and merges results round-robin so no single target dominates the page.
+/// Checks freshness against an optional `live_manifest_digest` so stale or
+/// missing indexes never claim `complete_scan: true`.
+pub fn search_index(
+    root: &Path,
+    target: Option<&str>,
+    query: &str,
+    doc_kind: Option<&str>,
+    current_only: bool,
+    limit: usize,
+    live_manifest_digest: Option<&str>,
+) -> Result<Value, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("Missing query for search_index".into());
+    }
+    let cap = limit.clamp(1, 100) as i64;
+    let kind_filter = doc_kind
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let cur_flag = i64::from(current_only);
+    let fts_expr = sanitize_fts_query(q);
+    let target_key = match target.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(sanitize_target_key(t)?),
+        None => None,
+    };
+
+    let (mut hits, engine, freshness, stale) = if let Some(ref tk) = target_key {
+        let conn = open_index_db(root, tk)?;
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT manifest_digest FROM index_targets WHERE target_key = ?1",
+                params![tk],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("query index freshness: {e}"))?;
+        let (freshness, stale) = match stored {
+            None => ("missing", true),
+            Some(ref d) if live_manifest_digest.is_some_and(|live| live != d) => ("stale", true),
+            Some(_) => ("fresh", false),
+        };
+        let use_fts = fts5_enabled(&conn) && !fts_expr.is_empty();
+        let (hits, engine) = search_one_target_db(
+            &conn,
+            Some(tk),
+            fts_expr.as_str(),
+            use_fts,
+            kind_filter.as_deref(),
+            cur_flag,
+            cap,
+            q,
+        )?;
+        (hits, engine, freshness, stale)
+    } else {
+        // Fan-out: one ephemeral connection per target db, merged round-robin.
+        let mut db_targets: Vec<String> = std::fs::read_dir(index_dir(root))
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .strip_suffix(".db")
+                            .map(str::to_owned)
+                    })
+                    .filter(|n| !n.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        db_targets.sort();
+        let mut queues: Vec<Vec<Value>> = Vec::new();
+        let mut engines: Vec<&'static str> = Vec::new();
+        for t in &db_targets {
+            let Ok(conn) = open_index_db(root, t) else {
+                continue;
+            };
+            let use_fts = fts5_enabled(&conn) && !fts_expr.is_empty();
+            if let Ok((db_hits, db_engine)) = search_one_target_db(
+                &conn,
+                Some(t),
+                fts_expr.as_str(),
+                use_fts,
+                kind_filter.as_deref(),
+                cur_flag,
+                cap,
+                q,
+            ) {
+                queues.push(db_hits);
+                engines.push(db_engine);
+            }
+        }
+        let mut cursors = vec![0usize; queues.len()];
+        let mut merged: Vec<Value> = Vec::new();
+        'merge: loop {
+            let mut progressed = false;
+            for (qi, queue) in queues.iter().enumerate() {
+                if cursors[qi] < queue.len() {
+                    merged.push(queue[cursors[qi]].clone());
+                    cursors[qi] += 1;
+                    progressed = true;
+                    if merged.len() > cap as usize {
+                        break 'merge;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        let engine = if engines.is_empty() {
+            "like"
+        } else if engines.iter().all(|&e| e == "fts5") {
+            "fts5"
+        } else if engines.contains(&"fts5") {
+            "like_fallback"
+        } else {
+            "like"
+        };
+        (merged, engine, "unknown", false)
+    };
+
     let truncated = hits.len() as i64 > cap;
     if truncated {
         hits.truncate(cap as usize);
@@ -1734,10 +1856,10 @@ pub fn search_index(
     }))
 }
 
-/// High-level graph/document outline from `index.db` without opening any blobs.
+/// High-level graph/document outline from a target's index db without opening any blobs.
 pub fn outline_report(root: &Path, target: &str, limit: usize) -> Result<Value, String> {
     let key = sanitize_target_key(target)?;
-    let conn = open_index_db(root)?;
+    let conn = open_index_db(root, &key)?;
     let cap = limit.clamp(1, 50) as i64;
 
     let mut by_kind: BTreeMap<String, i64> = BTreeMap::new();
@@ -1840,7 +1962,7 @@ pub fn outline_report(root: &Path, target: &str, limit: usize) -> Result<Value, 
 /// sensitive query parameters still resolve cleanly.
 pub fn versions_report(root: &Path, target: &str, url: &str) -> Result<Value, String> {
     let key = sanitize_target_key(target)?;
-    let conn = open_index_db(root)?;
+    let conn = open_index_db(root, &key)?;
     let mut stmt = conn
         .prepare(
             "SELECT doc_ref, doc_kind, version, is_current, content_hash, byte_len, captured_at, index_status
@@ -1877,7 +1999,7 @@ pub fn versions_report(root: &Path, target: &str, url: &str) -> Result<Value, St
     }))
 }
 
-/// Bounded BFS traversal over `document_edges` in `index.db`.
+/// Bounded BFS traversal over `document_edges` in a target's index db.
 pub fn trace_documents(
     root: &Path,
     target: &str,
@@ -1888,7 +2010,7 @@ pub fn trace_documents(
     limit: usize,
 ) -> Result<Value, String> {
     let key = sanitize_target_key(target)?;
-    let conn = open_index_db(root)?;
+    let conn = open_index_db(root, &key)?;
     let max_depth = depth.clamp(1, MAX_TRACE_DEPTH);
     let cap = limit.clamp(1, 200);
     let allowed: BTreeSet<String> = edge_types
@@ -2055,7 +2177,21 @@ fn read_js_index_meta(
     })
 }
 
-/// Lists extracted JavaScript symbols (functions, arrows, methods, classes) from `index.db`.
+/// Filter and ranking options for [`js_symbols_report_filtered`].
+#[derive(Clone, Debug, Default)]
+pub struct JsSymbolsFilter<'a> {
+    pub asset_id: Option<u64>,
+    pub query: Option<&'a str>,
+    pub use_regex: bool,
+    pub exported_only: bool,
+    pub hide_anon: bool,
+    pub min_name_len: usize,
+    pub sort_by: Option<&'a str>,
+    pub limit: usize,
+    pub live_manifest_digest: Option<&'a str>,
+}
+
+/// Lists extracted JavaScript symbols (functions, arrows, methods, classes) from a target's index db.
 pub fn js_symbols_report(
     root: &Path,
     target: &str,
@@ -2064,54 +2200,217 @@ pub fn js_symbols_report(
     limit: usize,
     live_manifest_digest: Option<&str>,
 ) -> Result<Value, String> {
+    js_symbols_report_filtered(
+        root,
+        target,
+        JsSymbolsFilter {
+            asset_id,
+            query,
+            limit,
+            live_manifest_digest,
+            ..Default::default()
+        },
+    )
+}
+
+/// Lists extracted JavaScript symbols with optional regex/export/length filters
+/// and call-graph ranking (`out_degree`, `in_degree`, `exported`, `location`).
+pub fn js_symbols_report_filtered(
+    root: &Path,
+    target: &str,
+    filter: JsSymbolsFilter<'_>,
+) -> Result<Value, String> {
     let key = sanitize_target_key(target)?;
-    let conn = open_index_db(root)?;
-    let meta = read_js_index_meta(&conn, &key, live_manifest_digest)?;
-    let cap = limit.clamp(1, 200);
-    let fetch_cap = (cap + 1) as i64;
-    let asset_filter = asset_id.map(|id| format!("web:{key}/asset/{id}"));
-    let q_like = query
+    let conn = open_index_db(root, &key)?;
+    let meta = read_js_index_meta(&conn, &key, filter.live_manifest_digest)?;
+    let cap = filter.limit.clamp(1, 200);
+    let asset_filter = filter.asset_id.map(|id| format!("web:{key}/asset/{id}"));
+    let q_trimmed = filter.query.map(str::trim).filter(|s| !s.is_empty());
+    let regex_re = if filter.use_regex {
+        if let Some(q) = q_trimmed {
+            Some(
+                regex::RegexBuilder::new(q)
+                    .case_insensitive(true)
+                    .size_limit(1 << 20)
+                    .build()
+                    .map_err(|e| format!("Invalid regex: {e}"))?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let q_like = (!filter.use_regex)
+        .then_some(q_trimmed)
+        .flatten()
+        .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+
+    let sort_mode = filter
+        .sort_by
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+        .unwrap_or("location");
 
     let mut stmt = conn
         .prepare(
             "SELECT s.asset_ref, COALESCE(p.asset_url, ''), s.symbol_id, s.name, s.qualified_name,
-                    s.kind, s.line, s.col, s.end_line, s.is_exported
+                    s.kind, s.line, s.col, s.end_line, s.is_exported,
+                    COALESCE(oc.out_deg, 0), COALESCE(ic.in_deg, 0)
              FROM js_symbols s
              LEFT JOIN js_parsed_assets p
                ON p.target_key = s.target_key AND p.asset_ref = s.asset_ref
+             LEFT JOIN (
+                 SELECT caller_asset_ref, caller_symbol_id, COUNT(*) AS out_deg
+                 FROM js_calls
+                 WHERE target_key = ?1
+                 GROUP BY caller_asset_ref, caller_symbol_id
+             ) oc
+               ON oc.caller_asset_ref = s.asset_ref AND oc.caller_symbol_id = s.symbol_id
+             LEFT JOIN (
+                 SELECT callee_asset_ref, callee_symbol_id, COUNT(*) AS in_deg
+                 FROM js_calls
+                 WHERE target_key = ?1 AND callee_asset_ref IS NOT NULL AND callee_symbol_id IS NOT NULL
+                 GROUP BY callee_asset_ref, callee_symbol_id
+             ) ic
+               ON ic.callee_asset_ref = s.asset_ref AND ic.callee_symbol_id = s.symbol_id
              WHERE s.target_key = ?1
                AND (?2 IS NULL OR s.asset_ref = ?2)
                AND (?3 IS NULL OR LOWER(s.name) LIKE ?3 OR LOWER(s.qualified_name) LIKE ?3)
-             ORDER BY s.asset_ref ASC, s.line ASC, s.col ASC
-             LIMIT ?4",
+               AND (?4 = 0 OR s.is_exported = 1)",
         )
         .map_err(|e| format!("prepare js_symbols_report: {e}"))?;
 
-    let mut items = Vec::new();
+    struct SymRow {
+        asset_ref: String,
+        line: i64,
+        col: i64,
+        out_degree: i64,
+        in_degree: i64,
+        exported: bool,
+        json: Value,
+    }
+
+    let mut collected = Vec::new();
+    let exported_flag: i64 = if filter.exported_only { 1 } else { 0 };
     let rows = stmt
-        .query_map(params![key, asset_filter, q_like, fetch_cap], |r| {
-            Ok(json!({
-                "asset_ref": r.get::<_, String>(0)?,
-                "url": r.get::<_, String>(1)?,
-                "symbol_id": r.get::<_, String>(2)?,
-                "name": r.get::<_, String>(3)?,
-                "qualified_name": r.get::<_, String>(4)?,
-                "kind": r.get::<_, String>(5)?,
-                "line": r.get::<_, i64>(6)?,
-                "col": r.get::<_, i64>(7)?,
-                "end_line": r.get::<_, i64>(8)?,
-                "exported": r.get::<_, i64>(9)? != 0,
-            }))
+        .query_map(params![key, asset_filter, q_like, exported_flag], |r| {
+            let asset_ref: String = r.get(0)?;
+            let url: String = r.get(1)?;
+            let symbol_id: String = r.get(2)?;
+            let name: String = r.get(3)?;
+            let qualified_name: String = r.get(4)?;
+            let kind: String = r.get(5)?;
+            let line: i64 = r.get(6)?;
+            let col: i64 = r.get(7)?;
+            let end_line: i64 = r.get(8)?;
+            let exported = r.get::<_, i64>(9)? != 0;
+            let out_degree: i64 = r.get(10)?;
+            let in_degree: i64 = r.get(11)?;
+            Ok((
+                asset_ref,
+                url,
+                symbol_id,
+                name,
+                qualified_name,
+                kind,
+                line,
+                col,
+                end_line,
+                exported,
+                out_degree,
+                in_degree,
+            ))
         })
         .map_err(|e| format!("query js_symbols_report: {e}"))?;
     for row in rows {
-        items.push(row.map_err(|e| format!("read js_symbols_report row: {e}"))?);
+        let (
+            asset_ref,
+            url,
+            symbol_id,
+            name,
+            qualified_name,
+            kind,
+            line,
+            col,
+            end_line,
+            exported,
+            out_degree,
+            in_degree,
+        ) = row.map_err(|e| format!("read js_symbols_report row: {e}"))?;
+        if filter.hide_anon && name.starts_with("<anon") {
+            continue;
+        }
+        if filter.min_name_len > 0 && name.chars().count() < filter.min_name_len {
+            continue;
+        }
+        if let Some(re) = &regex_re
+            && !re.is_match(&name)
+            && !re.is_match(&qualified_name)
+        {
+            continue;
+        }
+        let json = json!({
+            "asset_ref": asset_ref,
+            "url": url,
+            "symbol_id": symbol_id,
+            "name": name,
+            "qualified_name": qualified_name,
+            "kind": kind,
+            "line": line,
+            "col": col,
+            "end_line": end_line,
+            "exported": exported,
+            "out_degree": out_degree,
+            "in_degree": in_degree,
+        });
+        collected.push(SymRow {
+            asset_ref,
+            line,
+            col,
+            out_degree,
+            in_degree,
+            exported,
+            json,
+        });
     }
-    let truncated = items.len() > cap;
-    items.truncate(cap);
+
+    match sort_mode {
+        "out_degree" => collected.sort_by(|a, b| {
+            b.out_degree
+                .cmp(&a.out_degree)
+                .then_with(|| b.exported.cmp(&a.exported))
+                .then_with(|| a.asset_ref.cmp(&b.asset_ref))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.col.cmp(&b.col))
+        }),
+        "in_degree" => collected.sort_by(|a, b| {
+            b.in_degree
+                .cmp(&a.in_degree)
+                .then_with(|| b.out_degree.cmp(&a.out_degree))
+                .then_with(|| a.asset_ref.cmp(&b.asset_ref))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.col.cmp(&b.col))
+        }),
+        "exported" => collected.sort_by(|a, b| {
+            b.exported
+                .cmp(&a.exported)
+                .then_with(|| b.out_degree.cmp(&a.out_degree))
+                .then_with(|| a.asset_ref.cmp(&b.asset_ref))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.col.cmp(&b.col))
+        }),
+        _ => collected.sort_by(|a, b| {
+            a.asset_ref
+                .cmp(&b.asset_ref)
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.col.cmp(&b.col))
+        }),
+    }
+
+    let total_matched = collected.len();
+    let truncated = total_matched > cap;
+    let items: Vec<Value> = collected.into_iter().take(cap).map(|r| r.json).collect();
     let unique_symbols: BTreeSet<(&str, &str)> = items
         .iter()
         .filter_map(|item| Some((item["asset_ref"].as_str()?, item["symbol_id"].as_str()?)))
@@ -2124,6 +2423,8 @@ pub fn js_symbols_report(
         "stale": meta.stale,
         "complete_scan": meta.complete_scan(truncated),
         "parse_coverage": meta.parse_coverage_json(),
+        "sort_by": sort_mode,
+        "total_matched": total_matched,
         "count": items.len(),
         "unique_symbols": unique_symbols.len(),
         "truncated": truncated,
@@ -2145,7 +2446,7 @@ pub fn js_callers_report(
     if fn_name.is_empty() {
         return Err("Missing function name for action=callers".into());
     }
-    let conn = open_index_db(root)?;
+    let conn = open_index_db(root, &key)?;
     let meta = read_js_index_meta(&conn, &key, live_manifest_digest)?;
     let cap = limit.clamp(1, 200);
     let fetch_cap = (cap + 1) as i64;
@@ -2229,7 +2530,7 @@ pub fn js_callees_report(
     if fn_name.is_empty() {
         return Err("Missing function name for action=callees".into());
     }
-    let conn = open_index_db(root)?;
+    let conn = open_index_db(root, &key)?;
     let meta = read_js_index_meta(&conn, &key, live_manifest_digest)?;
     let cap = limit.clamp(1, 200);
     let fetch_cap = (cap + 1) as i64;
@@ -2316,7 +2617,7 @@ pub fn js_trace_report(
     if start.is_empty() {
         return Err("Missing function name for action=js_trace".into());
     }
-    let conn = open_index_db(root)?;
+    let conn = open_index_db(root, &key)?;
     let meta = read_js_index_meta(&conn, &key, live_manifest_digest)?;
     let max_depth = depth.clamp(1, MAX_TRACE_DEPTH);
     let cap = limit.clamp(1, 200);
@@ -2459,7 +2760,7 @@ mod tests {
         assert_eq!(s2.status, "rebuilt");
         assert_eq!(s2.generation, 2);
 
-        // Add a second version of the same inline script URL => version history.
+        // Re-capture the same inline script URL with changed content => strict replace in place.
         let resp2 = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body><script>const v = 2;</script></body></html>";
         let (eid2, _, _) = record_exchange(root, &mut m, "proxy_history", "history:2", "GET", "https://idx.test/app", Some(200), req, Some(resp2), 200).unwrap();
         extract_js_from_exchange(root, &mut m, eid2.unwrap(), false, 200).unwrap();
@@ -2470,19 +2771,19 @@ mod tests {
         assert_eq!(s3.generation, 3);
 
         let vers = versions_report(root, "idx.test", "https://idx.test/app#kibo-inline-script-1").unwrap();
-        assert_eq!(vers["count"], 2);
-        assert_eq!(vers["versions"][0]["state"], "historical");
-        assert_eq!(vers["versions"][1]["state"], "current");
+        assert_eq!(vers["count"], 1, "strict replace keeps a single current version per URL");
+        assert_eq!(vers["versions"][0]["state"], "current");
 
         let cov = coverage_report(root, "idx.test").unwrap();
         assert_eq!(cov["indexed"], true);
         assert_eq!(cov["gaps_by_kind"]["pending_ref"], 1);
 
         let outline = outline_report(root, "idx.test", 10).unwrap();
-        assert_eq!(outline["versioned_asset_urls"], 1);
+        assert_eq!(outline["versioned_asset_urls"], 0, "no URL keeps more than one version under strict replace");
 
-        let tr = trace_documents(root, "idx.test", "web:idx.test/ex/1", 2, TraceDirection::Out, &[], 20).unwrap();
-        assert!(tr["edges"].as_array().unwrap().len() >= 2);
+        // The inline asset's parent flipped to ex/2 on strict replace, so trace from the host.
+        let tr = trace_documents(root, "idx.test", "host:idx.test", 2, TraceDirection::Out, &[], 20).unwrap();
+        assert!(tr["edges"].as_array().unwrap().len() >= 3, "host must expose exchanges and reach the current asset");
 
         // Freshness check: matching digest => fresh, mismatched digest => stale.
         let live_digest = manifest_metadata_digest(&m);
@@ -2498,7 +2799,7 @@ mod tests {
 
         // Fast metadata search (FTS5 BM25 or LIKE fallback) respects current_only and freshness.
         let all_hits = search_index(root, Some("idx.test"), "inline-script", Some("asset"), false, 10, Some(&live_digest)).unwrap();
-        assert_eq!(all_hits["count"], 2);
+        assert_eq!(all_hits["count"], 1, "replaced asset must not leave a historical row behind");
         assert_eq!(all_hits["complete_scan"], true);
         let cur_hits = search_index(root, Some("idx.test"), "inline-script", Some("asset"), true, 10, Some(&live_digest)).unwrap();
         assert_eq!(cur_hits["count"], 1);
@@ -2552,7 +2853,7 @@ mod tests {
         assert_eq!(miss["complete_scan"], false);
 
         // Newer unsupported schema version => refuse without dropping existing tables.
-        let conn = open_index_db(root).unwrap();
+        let conn = open_index_db(root, "ghost.test").unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('schema_version', '999')",
             [],
@@ -2564,11 +2865,11 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        let newer_err = open_index_db(root).unwrap_err();
+        let newer_err = open_index_db(root, "ghost.test").unwrap_err();
         assert!(newer_err.contains("newer"), "{newer_err}");
 
         // Older incompatible schema version => cleanly migrated.
-        let conn_raw = Connection::open(index_db_path(root)).unwrap();
+        let conn_raw = Connection::open(index_db_path(root, "ghost.test")).unwrap();
         conn_raw
             .execute(
                 "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('schema_version', '1')",
@@ -2576,11 +2877,88 @@ mod tests {
             )
             .unwrap();
         drop(conn_raw);
-        let conn2 = open_index_db(root).unwrap();
+        let conn2 = open_index_db(root, "ghost.test").unwrap();
         let ver: String = conn2
             .query_row("SELECT value FROM index_meta WHERE key = 'schema_version'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, WEB_INDEX_SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn per_target_index_dbs_isolate_targets_and_global_search_fans_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let mut a = WebManifest::new("alpha.test", 100).unwrap();
+        let req_a = b"GET /app HTTP/1.1\r\nHost: alpha.test\r\n\r\n";
+        let resp_a = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>alpha landing page</body></html>";
+        record_exchange(root, &mut a, "proxy_history", "history:1", "GET", "https://alpha.test/app", Some(200), req_a, Some(resp_a), 100).unwrap();
+        save_manifest(root, &mut a).unwrap();
+
+        let mut b = WebManifest::new("beta.test", 100).unwrap();
+        let req_b = b"GET /app HTTP/1.1\r\nHost: beta.test\r\n\r\n";
+        let resp_b = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>beta landing page</body></html>";
+        record_exchange(root, &mut b, "proxy_history", "history:1", "GET", "https://beta.test/app", Some(200), req_b, Some(resp_b), 100).unwrap();
+        save_manifest(root, &mut b).unwrap();
+
+        // Each target owns its own rebuildable sidecar db; no shared index.db.
+        assert!(index_db_path(root, "alpha.test").exists());
+        assert!(index_db_path(root, "beta.test").exists());
+        assert!(!root.join(WEB_INDEX_FILENAME).exists());
+
+        // Per-target search stays scoped to that target's db. Bodies are never
+        // indexed, so match on metadata (the URL) instead of body words.
+        let only_a = search_index(root, Some("alpha.test"), "app", None, false, 10, None).unwrap();
+        assert_eq!(only_a["count"], 1);
+        assert_eq!(only_a["hits"][0]["target"], "alpha.test");
+
+        // Global search fans out over every per-target db.
+        let all = search_index(root, None, "app", None, false, 10, None).unwrap();
+        assert_eq!(all["count"], 2);
+        let targets: Vec<&str> = all["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["target"].as_str())
+            .collect();
+        assert!(targets.contains(&"alpha.test"), "{targets:?}");
+        assert!(targets.contains(&"beta.test"), "{targets:?}");
+
+        // Deleting one sidecar rebuilds only that target; the other is untouched.
+        std::fs::remove_file(index_db_path(root, "alpha.test")).unwrap();
+        let resync = sync_manifest_to_index(root, &a, false).unwrap();
+        assert_eq!(
+            resync.documents_upserted, resync.documents_total,
+            "missing sidecar must fully rewrite from the manifest: {resync:?}"
+        );
+        let only_a2 = search_index(root, Some("alpha.test"), "app", None, false, 10, None).unwrap();
+        assert_eq!(only_a2["count"], 1);
+        let still_b = search_index(root, Some("beta.test"), "app", None, false, 10, None).unwrap();
+        assert_eq!(still_b["count"], 1);
+    }
+
+    #[test]
+    fn legacy_global_index_db_is_retired_on_first_per_target_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        private_files::ensure_directory(root).unwrap();
+        {
+            let conn = Connection::open(root.join(WEB_INDEX_FILENAME)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE documents(doc_ref TEXT);
+                 INSERT INTO documents VALUES ('legacy');",
+            )
+            .unwrap();
+        }
+        assert!(root.join(WEB_INDEX_FILENAME).exists());
+
+        let conn = open_index_db(root, "alpha.test").unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "per-target db starts empty; the manifest is the source of truth");
+        assert!(!root.join(WEB_INDEX_FILENAME).exists(), "legacy file must be renamed aside");
+        assert!(root.join("index.db.legacy").exists());
     }
 
     #[test]
@@ -2619,7 +2997,7 @@ mod tests {
         let inc = sync_manifest_to_index(root, &m, false).unwrap();
         assert_eq!(inc.documents_upserted, 1, "metadata-only update must re-upsert document");
 
-        let conn = open_index_db(root).unwrap();
+        let conn = open_index_db(root, "meta.test").unwrap();
         let (inc_method, inc_ct): (Option<String>, Option<String>) = conn
             .query_row(
                 "SELECT method, content_type FROM documents WHERE target_key = 'meta.test' AND doc_ref = 'web:meta.test/ex/1'",
@@ -2739,6 +3117,19 @@ mod tests {
         let live_d2 = manifest_metadata_digest(&m);
 
         let syms = js_symbols_report(root, "cg.test", None, None, 50, Some(&live_d2)).unwrap();
+        assert!(syms["symbols"].as_array().unwrap().iter().all(|s| s["out_degree"].is_number()));
+        let ranked = js_symbols_report_filtered(
+            root,
+            "cg.test",
+            JsSymbolsFilter {
+                sort_by: Some("out_degree"),
+                limit: 50,
+                live_manifest_digest: Some(&live_d2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ranked["sort_by"], "out_degree");
         assert_eq!(syms["count"], 4);
         assert_eq!(syms["unique_symbols"], 4);
         assert_eq!(syms["complete_scan"], true);
@@ -2781,7 +3172,7 @@ mod tests {
         assert!(!inconsistent.complete_scan(false));
 
         // Failed metadata query must return Err instead of faking 0/complete_scan=true.
-        let conn = open_index_db(root).unwrap();
+        let conn = open_index_db(root, "cg.test").unwrap();
         conn.execute("DROP TABLE js_parsed_assets", []).unwrap();
         assert!(read_js_index_meta(&conn, "cg.test", Some(&live_d2)).is_err());
 

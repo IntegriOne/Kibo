@@ -797,6 +797,137 @@ fn store_blob_ref(
     })
 }
 
+struct PreparedAssetMeta<'a> {
+    url: &'a str,
+    final_url: &'a str,
+    kind: &'a str,
+    discovery: &'a str,
+    host_scope: &'a str,
+    source: &'a str,
+    inline: bool,
+    page_url: Option<String>,
+    parent_exchange_id: Option<u64>,
+    parent_asset_id: Option<u64>,
+    ref_id: Option<u64>,
+    http_status: Option<u16>,
+    content_type: Option<String>,
+    now_ts: u64,
+}
+
+/// Insert, content-deduplicate, or replace-in-place a `WebAsset` in `manifest`.
+///
+/// Rules (strict dedup + replace):
+/// 1. Same URL + same `sha256` -> skip and return existing asset id (`changed = false`).
+/// 2. For `kind == "js"`, different URL + same `sha256` -> skip and return existing JS asset id (`changed = false`).
+/// 3. Same URL + changed `sha256` -> replace the existing `WebAsset` in place (`changed = true`).
+/// 4. New URL + new `sha256` -> append a new `WebAsset` (`changed = true`).
+fn commit_prepared_asset(
+    manifest: &mut WebManifest,
+    meta: PreparedAssetMeta<'_>,
+    sha: &str,
+    make_blob: impl FnOnce(&WebManifest) -> Result<BlobRef, String>,
+) -> Result<(Option<u64>, bool, Option<&'static str>), String> {
+    if let Some(existing) = manifest.assets.iter().rev().find(|a| a.url == meta.url)
+        && existing.blob.sha256.as_deref() == Some(sha)
+    {
+        return Ok((Some(existing.id), false, None));
+    }
+    if meta.kind == "js"
+        && let Some(existing) = manifest
+            .assets
+            .iter()
+            .find(|a| a.kind == "js" && a.blob.sha256.as_deref() == Some(sha))
+    {
+        return Ok((Some(existing.id), false, None));
+    }
+
+    if let Some(pos) = manifest.assets.iter().rposition(|a| a.url == meta.url) {
+        let blob = make_blob(manifest)?;
+        if !blob.stored {
+            let reason = match blob.reason.as_deref() {
+                Some("blob_too_large") => "blob_too_large",
+                _ => "quota",
+            };
+            return Ok((None, false, Some(reason)));
+        }
+        let id = manifest.assets[pos].id;
+        manifest.assets[pos] = WebAsset {
+            id,
+            url: meta.url.to_owned(),
+            final_url: meta.final_url.to_owned(),
+            kind: meta.kind.to_owned(),
+            discovery: meta.discovery.to_owned(),
+            host_scope: meta.host_scope.to_owned(),
+            source: meta.source.to_owned(),
+            inline: meta.inline,
+            page_url: meta.page_url,
+            parent_exchange_id: meta.parent_exchange_id,
+            parent_asset_id: meta.parent_asset_id,
+            ref_id: meta.ref_id,
+            http_status: meta.http_status,
+            content_type: meta.content_type,
+            fetched_at: meta.now_ts,
+            blob,
+        };
+        manifest.assets.retain(|a| a.url != meta.url || a.id == id);
+        manifest.updated_at = meta.now_ts;
+        return Ok((Some(id), true, None));
+    }
+
+    if manifest.assets.len() >= MAX_WEB_ASSETS_PER_TARGET {
+        return Ok((None, false, Some("manifest_limit")));
+    }
+    let blob = make_blob(manifest)?;
+    if !blob.stored {
+        let reason = match blob.reason.as_deref() {
+            Some("blob_too_large") => "blob_too_large",
+            _ => "quota",
+        };
+        return Ok((None, false, Some(reason)));
+    }
+    let id = manifest.next_asset_id;
+    manifest.next_asset_id = manifest.next_asset_id.saturating_add(1);
+    manifest.assets.push(WebAsset {
+        id,
+        url: meta.url.to_owned(),
+        final_url: meta.final_url.to_owned(),
+        kind: meta.kind.to_owned(),
+        discovery: meta.discovery.to_owned(),
+        host_scope: meta.host_scope.to_owned(),
+        source: meta.source.to_owned(),
+        inline: meta.inline,
+        page_url: meta.page_url,
+        parent_exchange_id: meta.parent_exchange_id,
+        parent_asset_id: meta.parent_asset_id,
+        ref_id: meta.ref_id,
+        http_status: meta.http_status,
+        content_type: meta.content_type,
+        fetched_at: meta.now_ts,
+        blob,
+    });
+    manifest.updated_at = meta.now_ts;
+    Ok((Some(id), true, None))
+}
+
+fn prestored_blob_ref(manifest: &WebManifest, sha256: &str, len: u64) -> Result<BlobRef, String> {
+    if !manifest.fits_quota(sha256, len) {
+        return Ok(BlobRef {
+            sha256: Some(sha256.to_owned()),
+            len,
+            stored: false,
+            complete: false,
+            reason: Some("quota".into()),
+        });
+    }
+    Ok(BlobRef {
+        sha256: Some(sha256.to_owned()),
+        len,
+        stored: true,
+        complete: true,
+        reason: None,
+    })
+}
+
 pub(super) fn record_asset(
     root: &Path,
     manifest: &mut WebManifest,
@@ -817,46 +948,27 @@ pub(super) fn record_asset(
     now_ts: u64,
 ) -> Result<(Option<u64>, bool, Option<&'static str>), String> {
     let sha = sha256_hex(body);
-    // Only deduplicate against the LATEST version for this URL so content rollbacks
-    // (A -> B -> A) still record v3 while reusing the existing KWB1 blob on disk.
-    if let Some(latest) = manifest.assets.iter().rev().find(|a| a.url == url)
-        && latest.blob.sha256.as_deref() == Some(sha.as_str())
-    {
-        return Ok((Some(latest.id), false, None));
-    }
-    if manifest.assets.len() >= MAX_WEB_ASSETS_PER_TARGET {
-        return Ok((None, false, Some("manifest_limit")));
-    }
-    let blob = store_blob_ref(root, manifest, body, &sha)?;
-    if !blob.stored {
-        let reason = match blob.reason.as_deref() {
-            Some("blob_too_large") => "blob_too_large",
-            _ => "quota",
-        };
-        return Ok((None, false, Some(reason)));
-    }
-    let id = manifest.next_asset_id;
-    manifest.next_asset_id = manifest.next_asset_id.saturating_add(1);
-    manifest.assets.push(WebAsset {
-        id,
-        url: url.to_owned(),
-        final_url: final_url.to_owned(),
-        kind: kind.to_owned(),
-        discovery: discovery.to_owned(),
-        host_scope: host_scope.to_owned(),
-        source: source.to_owned(),
-        inline,
-        page_url,
-        parent_exchange_id,
-        parent_asset_id,
-        ref_id,
-        http_status,
-        content_type,
-        fetched_at: now_ts,
-        blob,
-    });
-    manifest.updated_at = now_ts;
-    Ok((Some(id), true, None))
+    commit_prepared_asset(
+        manifest,
+        PreparedAssetMeta {
+            url,
+            final_url,
+            kind,
+            discovery,
+            host_scope,
+            source,
+            inline,
+            page_url,
+            parent_exchange_id,
+            parent_asset_id,
+            ref_id,
+            http_status,
+            content_type,
+            now_ts,
+        },
+        &sha,
+        |m| store_blob_ref(root, m, body, &sha),
+    )
 }
 
 fn upsert_ref(
@@ -1514,35 +1626,19 @@ pub fn sync_history_batch(
                     body_len,
                     ..
                 } => {
-                    let already_same = latest_asset_sha
-                        .get(&item.url)
-                        .is_some_and(|(_, prev_sha)| prev_sha.as_deref() == Some(sha256.as_str()));
-                    if let Some((existing_id, _)) = latest_asset_sha.get(&item.url).filter(|_| already_same) {
-                        mark_refs_captured(&mut manifest, &item.url, *existing_id, now_ts);
-                        manifest.extracted_exchange_ids.insert(eid);
-                    } else if manifest.assets.len() >= MAX_WEB_ASSETS_PER_TARGET {
-                        limit_reached = true;
-                        limit_reason = Some("manifest_limit");
-                        break;
-                    } else if !manifest.fits_quota(&sha256, body_len as u64) {
-                        limit_reached = true;
-                        limit_reason = Some("quota");
-                        break;
-                    } else {
-                        let host_scope = match classify_fetch_url(&target_key, &item.url, true) {
-                            FetchUrlClass::SameHost => "same_host",
-                            _ => "cdn",
-                        };
-                        let aid = manifest.next_asset_id;
-                        manifest.next_asset_id = manifest.next_asset_id.saturating_add(1);
-                        manifest.assets.push(WebAsset {
-                            id: aid,
-                            url: item.url.clone(),
-                            final_url: item.url.clone(),
-                            kind: "js".to_owned(),
-                            discovery: "history_js".to_owned(),
-                            host_scope: host_scope.to_owned(),
-                            source: "proxy_history".to_owned(),
+                    let host_scope = match classify_fetch_url(&target_key, &item.url, true) {
+                        FetchUrlClass::SameHost => "same_host",
+                        _ => "cdn",
+                    };
+                    match commit_prepared_asset(
+                        &mut manifest,
+                        PreparedAssetMeta {
+                            url: &item.url,
+                            final_url: &item.url,
+                            kind: "js",
+                            discovery: "history_js",
+                            host_scope,
+                            source: "proxy_history",
                             inline: false,
                             page_url: None,
                             parent_exchange_id: Some(eid),
@@ -1550,19 +1646,23 @@ pub fn sync_history_batch(
                             ref_id: None,
                             http_status: item.status_code,
                             content_type: ct,
-                            fetched_at: now_ts,
-                            blob: BlobRef {
-                                sha256: Some(sha256.clone()),
-                                len: body_len as u64,
-                                stored: true,
-                                complete: true,
-                                reason: None,
-                            },
-                        });
-                        latest_asset_sha.insert(item.url.clone(), (aid, Some(sha256)));
-                        assets_created += 1;
-                        mark_refs_captured(&mut manifest, &item.url, aid, now_ts);
-                        manifest.extracted_exchange_ids.insert(eid);
+                            now_ts,
+                        },
+                        &sha256,
+                        |m| prestored_blob_ref(m, &sha256, body_len as u64),
+                    )? {
+                        (None, _, reason) => {
+                            limit_reached = true;
+                            limit_reason = reason;
+                            break;
+                        }
+                        (Some(aid), changed, _) => {
+                            if changed {
+                                assets_created += 1;
+                            }
+                            mark_refs_captured(&mut manifest, &item.url, aid, now_ts);
+                            manifest.extracted_exchange_ids.insert(eid);
+                        }
                     }
                 }
                 PreparedJsExtraction::Html {
@@ -1571,52 +1671,39 @@ pub fn sync_history_batch(
                 } => {
                     let mut aborted = false;
                     for s in inline_scripts {
-                        let already_same = latest_asset_sha
-                            .get(&s.inline_url)
-                            .is_some_and(|(_, prev_sha)| prev_sha.as_deref() == Some(s.sha256.as_str()));
-                        if already_same {
-                            continue;
-                        }
-                        if manifest.assets.len() >= MAX_WEB_ASSETS_PER_TARGET {
-                            limit_reached = true;
-                            limit_reason = Some("manifest_limit");
-                            aborted = true;
-                            break;
-                        }
-                        if !manifest.fits_quota(&s.sha256, s.bytes_len as u64) {
-                            limit_reached = true;
-                            limit_reason = Some("quota");
-                            aborted = true;
-                            break;
-                        }
-                        let aid = manifest.next_asset_id;
-                        manifest.next_asset_id = manifest.next_asset_id.saturating_add(1);
-                        manifest.assets.push(WebAsset {
-                            id: aid,
-                            url: s.inline_url.clone(),
-                            final_url: s.inline_url.clone(),
-                            kind: "js".to_owned(),
-                            discovery: "inline_script".to_owned(),
-                            host_scope: "inline".to_owned(),
-                            source: "inline_script".to_owned(),
-                            inline: true,
-                            page_url: Some(item.url.clone()),
-                            parent_exchange_id: Some(eid),
-                            parent_asset_id: None,
-                            ref_id: None,
-                            http_status: item.status_code,
-                            content_type: Some("application/javascript".into()),
-                            fetched_at: now_ts,
-                            blob: BlobRef {
-                                sha256: Some(s.sha256.clone()),
-                                len: s.bytes_len as u64,
-                                stored: true,
-                                complete: true,
-                                reason: None,
+                        match commit_prepared_asset(
+                            &mut manifest,
+                            PreparedAssetMeta {
+                                url: &s.inline_url,
+                                final_url: &s.inline_url,
+                                kind: "js",
+                                discovery: "inline_script",
+                                host_scope: "inline",
+                                source: "inline_script",
+                                inline: true,
+                                page_url: Some(item.url.clone()),
+                                parent_exchange_id: Some(eid),
+                                parent_asset_id: None,
+                                ref_id: None,
+                                http_status: item.status_code,
+                                content_type: Some("application/javascript".into()),
+                                now_ts,
                             },
-                        });
-                        latest_asset_sha.insert(s.inline_url, (aid, Some(s.sha256)));
-                        assets_created += 1;
+                            &s.sha256,
+                            |m| prestored_blob_ref(m, &s.sha256, s.bytes_len as u64),
+                        )? {
+                            (None, _, reason) => {
+                                limit_reached = true;
+                                limit_reason = reason;
+                                aborted = true;
+                                break;
+                            }
+                            (Some(_), changed, _) => {
+                                if changed {
+                                    assets_created += 1;
+                                }
+                            }
+                        }
                     }
                     if aborted {
                         break;
@@ -1795,32 +1882,19 @@ pub fn extract_js_batch(
                 manifest.extracted_exchange_ids.insert(eid);
             }
             PreparedJsExtraction::DirectJs { ct, sha256, body_len, .. } => {
-                let already_same = latest_asset_sha
-                    .get(&url)
-                    .is_some_and(|(_, prev_sha)| prev_sha.as_deref() == Some(sha256.as_str()));
-                if let Some((existing_id, _)) = latest_asset_sha.get(&url).filter(|_| already_same) {
-                    mark_refs_captured(&mut manifest, &url, *existing_id, now_ts);
-                    manifest.extracted_exchange_ids.insert(eid);
-                } else if manifest.assets.len() >= MAX_WEB_ASSETS_PER_TARGET
-                    || !manifest.fits_quota(&sha256, body_len as u64)
-                {
-                    limit_reached = true;
-                    break;
-                } else {
-                    let host_scope = match classify_fetch_url(&target_key, &url, true) {
-                        FetchUrlClass::SameHost => "same_host",
-                        _ => "cdn",
-                    };
-                    let aid = manifest.next_asset_id;
-                    manifest.next_asset_id = manifest.next_asset_id.saturating_add(1);
-                    manifest.assets.push(WebAsset {
-                        id: aid,
-                        url: url.clone(),
-                        final_url: url.clone(),
-                        kind: "js".to_owned(),
-                        discovery: "history_js".to_owned(),
-                        host_scope: host_scope.to_owned(),
-                        source: "proxy_history".to_owned(),
+                let host_scope = match classify_fetch_url(&target_key, &url, true) {
+                    FetchUrlClass::SameHost => "same_host",
+                    _ => "cdn",
+                };
+                match commit_prepared_asset(
+                    &mut manifest,
+                    PreparedAssetMeta {
+                        url: &url,
+                        final_url: &url,
+                        kind: "js",
+                        discovery: "history_js",
+                        host_scope,
+                        source: "proxy_history",
                         inline: false,
                         page_url: None,
                         parent_exchange_id: Some(eid),
@@ -1828,65 +1902,59 @@ pub fn extract_js_batch(
                         ref_id: None,
                         http_status: status,
                         content_type: ct,
-                        fetched_at: now_ts,
-                        blob: BlobRef {
-                            sha256: Some(sha256.clone()),
-                            len: body_len as u64,
-                            stored: true,
-                            complete: true,
-                            reason: None,
-                        },
-                    });
-                    latest_asset_sha.insert(url.clone(), (aid, Some(sha256)));
-                    assets_created += 1;
-                    mark_refs_captured(&mut manifest, &url, aid, now_ts);
-                    manifest.extracted_exchange_ids.insert(eid);
+                        now_ts,
+                    },
+                    &sha256,
+                    |m| prestored_blob_ref(m, &sha256, body_len as u64),
+                )? {
+                    (None, _, _) => {
+                        limit_reached = true;
+                        break;
+                    }
+                    (Some(aid), changed, _) => {
+                        if changed {
+                            assets_created += 1;
+                        }
+                        mark_refs_captured(&mut manifest, &url, aid, now_ts);
+                        manifest.extracted_exchange_ids.insert(eid);
+                    }
                 }
             }
             PreparedJsExtraction::Html { inline_scripts, external_refs } => {
                 let mut aborted = false;
                 for s in inline_scripts {
-                    let already_same = latest_asset_sha
-                        .get(&s.inline_url)
-                        .is_some_and(|(_, prev_sha)| prev_sha.as_deref() == Some(s.sha256.as_str()));
-                    if already_same {
-                        continue;
-                    }
-                    if manifest.assets.len() >= MAX_WEB_ASSETS_PER_TARGET
-                        || !manifest.fits_quota(&s.sha256, s.bytes_len as u64)
-                    {
-                        limit_reached = true;
-                        aborted = true;
-                        break;
-                    }
-                    let aid = manifest.next_asset_id;
-                    manifest.next_asset_id = manifest.next_asset_id.saturating_add(1);
-                    manifest.assets.push(WebAsset {
-                        id: aid,
-                        url: s.inline_url.clone(),
-                        final_url: s.inline_url.clone(),
-                        kind: "js".to_owned(),
-                        discovery: "inline_script".to_owned(),
-                        host_scope: "inline".to_owned(),
-                        source: "inline_script".to_owned(),
-                        inline: true,
-                        page_url: Some(url.clone()),
-                        parent_exchange_id: Some(eid),
-                        parent_asset_id: None,
-                        ref_id: None,
-                        http_status: status,
-                        content_type: Some("application/javascript".into()),
-                        fetched_at: now_ts,
-                        blob: BlobRef {
-                            sha256: Some(s.sha256.clone()),
-                            len: s.bytes_len as u64,
-                            stored: true,
-                            complete: true,
-                            reason: None,
+                    match commit_prepared_asset(
+                        &mut manifest,
+                        PreparedAssetMeta {
+                            url: &s.inline_url,
+                            final_url: &s.inline_url,
+                            kind: "js",
+                            discovery: "inline_script",
+                            host_scope: "inline",
+                            source: "inline_script",
+                            inline: true,
+                            page_url: Some(url.clone()),
+                            parent_exchange_id: Some(eid),
+                            parent_asset_id: None,
+                            ref_id: None,
+                            http_status: status,
+                            content_type: Some("application/javascript".into()),
+                            now_ts,
                         },
-                    });
-                    latest_asset_sha.insert(s.inline_url, (aid, Some(s.sha256)));
-                    assets_created += 1;
+                        &s.sha256,
+                        |m| prestored_blob_ref(m, &s.sha256, s.bytes_len as u64),
+                    )? {
+                        (None, _, _) => {
+                            limit_reached = true;
+                            aborted = true;
+                            break;
+                        }
+                        (Some(_), changed, _) => {
+                            if changed {
+                                assets_created += 1;
+                            }
+                        }
+                    }
                 }
                 if aborted {
                     break;
@@ -2162,6 +2230,25 @@ fn extract_snippet(text: &str, match_start: usize, match_end: usize, ctx: usize)
 
 /// Bounded literal or regex search over stored JS assets and/or raw HTTP exchanges.
 #[allow(clippy::too_many_arguments)]
+const HARD_SEARCH_HIT_CAP: usize = 500;
+
+fn is_binary_asset_kind(kind: &str) -> bool {
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "image" | "img" | "font" | "media" | "audio" | "video" | "wasm" | "binary"
+    )
+}
+
+fn dynamic_hit_cap(scope_bytes: usize) -> usize {
+    if scope_bytes <= 256 * 1024 {
+        100
+    } else if scope_bytes <= 2 * 1024 * 1024 {
+        200
+    } else {
+        400
+    }
+}
+
 pub fn search_blobs(
     root: &Path,
     manifest: &WebManifest,
@@ -2190,10 +2277,86 @@ pub fn search_blobs(
             .map_err(|e| format!("Invalid regex: {e}"))?
     };
 
-    let want_js = scopes.is_empty() || scopes.iter().any(|s| s.eq_ignore_ascii_case("js"));
-    let want_req = scopes.iter().any(|s| s.eq_ignore_ascii_case("request"));
-    let want_resp = scopes.iter().any(|s| s.eq_ignore_ascii_case("response"));
-    let hit_cap = limit.clamp(1, 50);
+    let want_all = scopes.is_empty() || scopes.iter().any(|s| s.eq_ignore_ascii_case("all"));
+    let want_js_only = !want_all && scopes.iter().any(|s| s.eq_ignore_ascii_case("js"));
+    let want_assets = want_all
+        || want_js_only
+        || scopes
+            .iter()
+            .any(|s| matches!(s.to_ascii_lowercase().as_str(), "asset" | "assets" | "html" | "json" | "text"));
+    let want_req = want_all || scopes.iter().any(|s| s.eq_ignore_ascii_case("request"));
+    let want_resp = want_all || scopes.iter().any(|s| s.eq_ignore_ascii_case("response"));
+
+    let asset_matches_scope = |kind: &str| -> bool {
+        if want_all {
+            return !is_binary_asset_kind(kind);
+        }
+        if want_js_only && kind.eq_ignore_ascii_case("js") {
+            return true;
+        }
+        scopes.iter().any(|s| {
+            s.eq_ignore_ascii_case(kind)
+                || (matches!(s.to_ascii_lowercase().as_str(), "asset" | "assets")
+                    && !is_binary_asset_kind(kind))
+        })
+    };
+
+    let corpus_total_bytes: usize = manifest
+        .assets
+        .iter()
+        .filter(|a| a.blob.stored && !is_binary_asset_kind(&a.kind))
+        .map(|a| a.blob.len as usize)
+        .sum::<usize>()
+        .saturating_add(
+            manifest
+                .exchanges
+                .iter()
+                .map(|ex| {
+                    let req = if ex.request.stored { ex.request.len as usize } else { 0 };
+                    let resp = ex
+                        .response
+                        .as_ref()
+                        .filter(|r| r.stored)
+                        .map_or(0, |r| r.len as usize);
+                    req.saturating_add(resp)
+                })
+                .sum::<usize>(),
+        );
+
+    let scope_total_bytes: usize = manifest
+        .assets
+        .iter()
+        .filter(|a| want_assets && a.blob.stored && asset_matches_scope(&a.kind))
+        .map(|a| a.blob.len as usize)
+        .sum::<usize>()
+        .saturating_add(
+            manifest
+                .exchanges
+                .iter()
+                .map(|ex| {
+                    let req = if want_req && ex.request.stored {
+                        ex.request.len as usize
+                    } else {
+                        0
+                    };
+                    let resp = if want_resp {
+                        ex.response
+                            .as_ref()
+                            .filter(|r| r.stored)
+                            .map_or(0, |r| r.len as usize)
+                    } else {
+                        0
+                    };
+                    req.saturating_add(resp)
+                })
+                .sum::<usize>(),
+        );
+
+    let hit_cap = if limit == 0 {
+        dynamic_hit_cap(scope_total_bytes)
+    } else {
+        limit.clamp(1, HARD_SEARCH_HIT_CAP)
+    };
     let ctx = context_chars.clamp(10, 200);
     let max_scan = DEFAULT_SEARCH_SCAN_BYTES.min(HARD_SEARCH_SCAN_BYTES);
     let mut scanned_bytes = 0usize;
@@ -2201,9 +2364,9 @@ pub fn search_blobs(
     let mut blob_errors = 0usize;
     let mut hits = Vec::new();
 
-    if want_js {
+    if want_assets {
         for asset in &manifest.assets {
-            if asset.kind != "js" || !asset.blob.stored {
+            if !asset.blob.stored || !asset_matches_scope(&asset.kind) {
                 continue;
             }
             if hits.len() >= hit_cap || scanned_bytes >= max_scan {
@@ -2295,13 +2458,32 @@ pub fn search_blobs(
         }
     }
 
-    let complete_scan = !truncated && blob_errors == 0;
+    let scope_complete_scan = !truncated && blob_errors == 0;
+    let complete_scan = scope_complete_scan && scanned_bytes >= corpus_total_bytes;
+    let mut scanned_scopes: Vec<&str> = Vec::new();
+    if want_all {
+        scanned_scopes.push("assets");
+    } else if want_assets {
+        scanned_scopes.push("js");
+    }
+    if want_req {
+        scanned_scopes.push("request");
+    }
+    if want_resp {
+        scanned_scopes.push("response");
+    }
     let mut out = json!({
         "target": manifest.target_key,
         "query": q,
         "regex": use_regex,
         "scanned_bytes": scanned_bytes,
+        "scope_total_bytes": scope_total_bytes,
+        "corpus_total_bytes": corpus_total_bytes,
+        "hit_cap": hit_cap,
+        "dynamic_limit": limit == 0,
+        "scanned_scopes": scanned_scopes,
         "blob_errors": blob_errors,
+        "scope_complete_scan": scope_complete_scan,
         "complete_scan": complete_scan,
         "truncated": truncated,
         "count": hits.len(),
@@ -2311,6 +2493,8 @@ pub fn search_blobs(
         out["note"] = json!("Scan stopped at byte or hit limit; absent matches do NOT prove the query does not exist in unscanned blobs.");
     } else if blob_errors > 0 {
         out["note"] = json!("One or more blobs could not be read; absent matches do NOT prove the query does not exist in unreadable blobs.");
+    } else if !complete_scan {
+        out["note"] = json!("Only the requested scopes were scanned; unscanned corpus bytes exist outside these scopes.");
     }
     Ok(out)
 }
@@ -3076,60 +3260,41 @@ pub fn fetch_web_assets_blocking(root: &Path, params: FetchAssetsParams) -> Resu
                             );
                             continue;
                         }
-                        if let Some(&existing_id) = asset_url_to_id.get(&candidate_url) {
-                            let latest_same = manifest
-                                .assets
-                                .iter()
-                                .rev()
-                                .find(|a| a.id == existing_id)
-                                .is_some_and(|a| a.blob.sha256.as_deref() == Some(sha256.as_str()));
-                            if latest_same {
-                                fetched += 1;
-                                mark_refs_captured(&mut manifest, &candidate_url, existing_id, now_ts);
-                                continue;
-                            }
-                        }
-                        if manifest.assets.len() >= MAX_WEB_ASSETS_PER_TARGET {
-                            notes.push("Stopped at limit: manifest_limit".to_owned());
-                            stopped_at_limit = true;
-                            break;
-                        }
-                        if !manifest.fits_quota(&sha256, body_len as u64) {
-                            notes.push("Stopped at limit: quota".to_owned());
-                            stopped_at_limit = true;
-                            break;
-                        }
-                        let id = manifest.next_asset_id;
-                        manifest.next_asset_id = manifest.next_asset_id.saturating_add(1);
-                        manifest.assets.push(WebAsset {
-                            id,
-                            url: candidate_url.clone(),
-                            final_url: final_url.clone(),
-                            kind: kind.to_owned(),
-                            discovery: cand.discovery.clone(),
-                            host_scope: host_scope.to_owned(),
-                            source: "http_fetch".to_owned(),
-                            inline: false,
-                            page_url: cand.page_url.clone(),
-                            parent_exchange_id: cand.parent_exchange_id,
-                            parent_asset_id: cand.parent_asset_id,
-                            ref_id: cand.ref_id,
-                            http_status: Some(status_code),
-                            content_type: ct,
-                            fetched_at: now_ts,
-                            blob: BlobRef {
-                                sha256: Some(sha256),
-                                len: body_len as u64,
-                                stored: true,
-                                complete: true,
-                                reason: None,
+                        let (id, changed) = match commit_prepared_asset(
+                            &mut manifest,
+                            PreparedAssetMeta {
+                                url: &candidate_url,
+                                final_url: &final_url,
+                                kind,
+                                discovery: &cand.discovery,
+                                host_scope,
+                                source: "http_fetch",
+                                inline: false,
+                                page_url: cand.page_url.clone(),
+                                parent_exchange_id: cand.parent_exchange_id,
+                                parent_asset_id: cand.parent_asset_id,
+                                ref_id: cand.ref_id,
+                                http_status: Some(status_code),
+                                content_type: ct,
+                                now_ts,
                             },
-                        });
-                        manifest.updated_at = now_ts;
+                            &sha256,
+                            |m| prestored_blob_ref(m, &sha256, body_len as u64),
+                        )? {
+                            (None, _, reason) => {
+                                notes.push(format!("Stopped at limit: {}", reason.unwrap_or("quota")));
+                                stopped_at_limit = true;
+                                break;
+                            }
+                            (Some(id), changed, _) => (id, changed),
+                        };
                         asset_url_to_id.insert(candidate_url.clone(), id);
                         fetched += 1;
-                        created_assets.push(id);
                         mark_refs_captured(&mut manifest, &candidate_url, id, now_ts);
+                        if !changed {
+                            continue;
+                        }
+                        created_assets.push(id);
 
                         for nested in nested_urls {
                             let scope = match classify_fetch_url(&manifest.target_key, &nested, true) {
@@ -3498,10 +3663,20 @@ mod tests {
         let raw = read_exchange_part(root, &reloaded, ex_id, "request", 0, 4096, false).unwrap();
         assert!(raw["headers"].as_str().unwrap().contains("Bearer secret123"));
 
-        // Search inside JS asset.
+        // Search inside JS asset (scoped: corpus_total_bytes > scanned_bytes because exchange also exists).
         let srch = search_blobs(root, &reloaded, "/api/pay", false, &["js".into()], false, 10, 40).unwrap();
         assert_eq!(srch["count"], 1);
         assert_eq!(srch["hits"][0]["line"], 1);
+        assert_eq!(srch["scope_complete_scan"], true);
+        assert_eq!(srch["complete_scan"], false);
+        assert!(srch["corpus_total_bytes"].as_u64().unwrap() > srch["scanned_bytes"].as_u64().unwrap());
+
+        // Dynamic limit (limit=0) + default all-corpus scan finds tokens across assets and exchanges.
+        let full = search_blobs(root, &reloaded, "/api/pay", false, &[], false, 0, 40).unwrap();
+        assert_eq!(full["dynamic_limit"], true);
+        assert_eq!(full["hit_cap"], 100);
+        assert_eq!(full["complete_scan"], true);
+        assert_eq!(full["scanned_bytes"], full["corpus_total_bytes"]);
 
         // Read asset by line range.
         let slice = read_asset_slice(root, &reloaded, Some(1), None, 0, 4096, Some(1), Some(5)).unwrap();
@@ -3701,28 +3876,50 @@ mod tests {
     }
 
     #[test]
-    fn asset_rollback_a_b_a_preserves_three_versions_with_two_blobs() {
+    fn asset_strict_replace_single_entry_per_url_and_hash_dedup_for_js() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut m = WebManifest::new("ver.test", 10).unwrap();
         let url = "https://ver.test/app.js";
+        let record = |m: &mut WebManifest, u: &str, kind: &str, body: &[u8], ts: u64| {
+            record_asset(root, m, u, u, kind, "script_src", "same_host", "http_fetch", false, None, None, None, None, Some(200), Some("application/javascript".into()), body, ts).unwrap()
+        };
 
-        record_asset(root, &mut m, url, url, "js", "script_src", "same_host", "http_fetch", false, None, None, None, None, Some(200), Some("application/javascript".into()), b"const v = 'A';", 10).unwrap();
-        record_asset(root, &mut m, url, url, "js", "script_src", "same_host", "http_fetch", false, None, None, None, None, Some(200), Some("application/javascript".into()), b"const v = 'A';", 11).unwrap();
-        record_asset(root, &mut m, url, url, "js", "script_src", "same_host", "http_fetch", false, None, None, None, None, Some(200), Some("application/javascript".into()), b"const v = 'B';", 20).unwrap();
-        record_asset(root, &mut m, url, url, "js", "script_src", "same_host", "http_fetch", false, None, None, None, None, Some(200), Some("application/javascript".into()), b"const v = 'A';", 30).unwrap();
+        let (id_a, changed, _) = record(&mut m, url, "js", b"const v = 'A';", 10);
+        assert_eq!(id_a, Some(1));
+        assert!(changed);
 
-        assert_eq!(m.assets.len(), 3, "A -> B -> A must record 3 ordered versions");
+        let (dup_id, dup_changed, _) = record(&mut m, url, "js", b"const v = 'A';", 11);
+        assert_eq!(dup_id, id_a, "same URL + same content must be skipped");
+        assert!(!dup_changed);
+
+        let (id_b, changed_b, _) = record(&mut m, url, "js", b"const v = 'B';", 20);
+        assert_eq!(id_b, id_a, "same URL + changed content must replace in place");
+        assert!(changed_b);
+
+        let (id_a2, changed_a2, _) = record(&mut m, url, "js", b"const v = 'A';", 30);
+        assert_eq!(id_a2, id_a, "A -> B -> A rollback must end on the single entry");
+        assert!(changed_a2);
+        assert_eq!(m.assets.len(), 1, "strict replace keeps only the latest version per URL");
+
+        let (mirror_id, mirror_changed, _) = record(&mut m, "https://ver.test/vendor.js", "js", b"const v = 'A';", 40);
+        assert_eq!(mirror_id, id_a, "identical JS content on another URL must dedup to the existing asset");
+        assert!(!mirror_changed);
+        assert_eq!(m.assets.len(), 1);
+
+        let (sm_id, sm_changed, _) = record(&mut m, "https://ver.test/app.js.map", "source_map", b"const v = 'A';", 50);
+        assert!(sm_changed, "source_map kind must not be swallowed by the JS hash dedup");
+        assert_ne!(sm_id, id_a);
+        assert_eq!(m.assets.len(), 2);
+
         let (_, unique_blobs) = m.logical_referenced_bytes();
-        assert_eq!(unique_blobs, 2, "identical A blobs must stay deduplicated");
+        assert_eq!(unique_blobs, 1, "quota counts referenced blobs only; the superseded blob stays on disk as an orphan");
 
         save_manifest(root, &mut m).unwrap();
         let vers = super::super::web_index::versions_report(root, "ver.test", url).unwrap();
-        assert_eq!(vers["count"], 3);
-        assert_eq!(vers["versions"][0]["state"], "historical");
-        assert_eq!(vers["versions"][1]["state"], "historical");
-        assert_eq!(vers["versions"][2]["state"], "current");
-        assert_eq!(vers["versions"][0]["content_hash"], vers["versions"][2]["content_hash"]);
+        assert_eq!(vers["count"], 1, "no version history is retained under strict replace");
+        assert_eq!(vers["versions"][0]["state"], "current");
+        assert_eq!(vers["versions"][0]["content_hash"], sha256_hex(b"const v = 'A';"));
     }
 
     #[test]
@@ -3730,8 +3927,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         ensure_web_root(root).unwrap();
-        // Place a directory where index.db belongs so SQLite open fails.
-        fs::create_dir_all(root.join("index.db")).unwrap();
+        // Place a directory where the target's index db belongs so SQLite open fails.
+        fs::create_dir_all(root.join("index").join("fail.test.db")).unwrap();
         let mut m = WebManifest::new("fail.test", 10).unwrap();
         let err = save_manifest(root, &mut m).unwrap_err();
         assert!(err.contains("sqlite index sync failed"), "{err}");

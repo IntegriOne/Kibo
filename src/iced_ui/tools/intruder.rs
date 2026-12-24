@@ -153,7 +153,6 @@ pub(super) enum HelpNotice {
 }
 
 /// Shared search, line-wrap, and `§...§` marker layout state for a Positions request editor.
-#[derive(Default)]
 pub(crate) struct EditorSearch {
     pub(super) query: String,
     pub(super) wrap: bool,
@@ -161,6 +160,19 @@ pub(crate) struct EditorSearch {
     pub(super) matches: crate::message_view::Matches,
     pub(super) line_starts: Vec<usize>,
     pub(super) marker_ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl Default for EditorSearch {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            wrap: true,
+            menu_open: false,
+            matches: crate::message_view::Matches::default(),
+            line_starts: Vec::new(),
+            marker_ranges: Vec::new(),
+        }
+    }
 }
 
 impl EditorSearch {
@@ -1643,10 +1655,18 @@ fn payloads_intro() -> View<'static> {
 
 // ---------------------------------------------------------------- shared Positions editor & highlights
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PositionSyntax {
+    Marker,
+    HeaderName,
+    HeaderValue,
+}
+
 #[derive(Clone, PartialEq)]
 struct MarkerSettings {
     line_starts: Arc<[usize]>,
     markers: Arc<[std::ops::Range<usize>]>,
+    body_start: usize,
 }
 
 struct PositionsHighlight {
@@ -1656,8 +1676,8 @@ struct PositionsHighlight {
 
 impl adv_text::Highlighter for PositionsHighlight {
     type Settings = MarkerSettings;
-    type Highlight = ();
-    type Iterator<'a> = std::vec::IntoIter<(std::ops::Range<usize>, ())>;
+    type Highlight = PositionSyntax;
+    type Iterator<'a> = std::vec::IntoIter<(std::ops::Range<usize>, PositionSyntax)>;
 
     fn new(settings: &Self::Settings) -> Self {
         Self {
@@ -1680,24 +1700,67 @@ impl adv_text::Highlighter for PositionsHighlight {
     }
 
     fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
-        let mut out = Vec::new();
-        if let Some(&base) = self.settings.line_starts.get(self.next) {
-            let line_end = base + line.len();
-            let first = self.settings.markers.partition_point(|r| r.end <= base);
+        let mut out: Vec<(std::ops::Range<usize>, PositionSyntax)> = Vec::new();
+        let line_idx = self.next;
+        let base = self.settings.line_starts.get(line_idx).copied();
+
+        if let Some(b) = base
+            && b < self.settings.body_start
+            && !line.trim().is_empty()
+        {
+            if line_idx == 0 {
+                if let Some(sp) = line.find(' ') {
+                    out.push((0..sp, PositionSyntax::HeaderName));
+                    if sp + 1 < line.len() {
+                        out.push(((sp + 1)..line.len(), PositionSyntax::HeaderValue));
+                    }
+                }
+            } else if let Some(colon) = line.find(':')
+                && colon > 0
+                && line[..colon]
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || b"-_".contains(&ch))
+            {
+                out.push((0..(colon + 1), PositionSyntax::HeaderName));
+                if colon + 1 < line.len() {
+                    out.push(((colon + 1)..line.len(), PositionSyntax::HeaderValue));
+                }
+            }
+        }
+
+        if let Some(b) = base {
+            let line_end = b + line.len();
+            let first = self.settings.markers.partition_point(|r| r.end <= b);
             for r in &self.settings.markers[first..] {
                 if r.start >= line_end {
                     break;
                 }
-                let mut a = r.start.saturating_sub(base).min(line.len());
-                let mut b = r.end.saturating_sub(base).min(line.len());
+                let mut a = r.start.saturating_sub(b).min(line.len());
+                let mut e = r.end.saturating_sub(b).min(line.len());
                 while a > 0 && !line.is_char_boundary(a) {
                     a -= 1;
                 }
-                while b < line.len() && !line.is_char_boundary(b) {
-                    b += 1;
+                while e < line.len() && !line.is_char_boundary(e) {
+                    e += 1;
                 }
-                if a < b {
-                    out.push((a..b, ()));
+                if a < e {
+                    // Overlay `§...§` marker span on top of any header syntax spans.
+                    let mut next_out = Vec::with_capacity(out.len() + 2);
+                    for (span, kind) in out {
+                        if span.end <= a || span.start >= e {
+                            next_out.push((span, kind));
+                        } else {
+                            if span.start < a {
+                                next_out.push((span.start..a, kind));
+                            }
+                            if e < span.end {
+                                next_out.push((e..span.end, kind));
+                            }
+                        }
+                    }
+                    next_out.push((a..e, PositionSyntax::Marker));
+                    next_out.sort_by_key(|(s, _)| s.start);
+                    out = next_out;
                 }
             }
         }
@@ -1706,12 +1769,22 @@ impl adv_text::Highlighter for PositionsHighlight {
     }
 }
 
-fn marker_format(_: &(), theme: &Theme) -> adv_text::highlighter::Format<Font> {
-    // PositionsPanel.markerText: #A01010 light / #FF8A80 dark.
-    let color = if theme.extended_palette().is_dark {
-        Color::from_rgb8(0xFF, 0x8A, 0x80)
-    } else {
-        Color::from_rgb8(0xA0, 0x10, 0x10)
+fn marker_format(kind: &PositionSyntax, theme: &Theme) -> adv_text::highlighter::Format<Font> {
+    let dark = theme.extended_palette().is_dark;
+    let color = match kind {
+        PositionSyntax::Marker => {
+            if dark {
+                Color::from_rgb8(0xFF, 0x8A, 0x80)
+            } else {
+                Color::from_rgb8(0xA0, 0x10, 0x10)
+            }
+        }
+        PositionSyntax::HeaderName => {
+            crate::message_view::repeater_ink(crate::message_view::NAME, dark)
+        }
+        PositionSyntax::HeaderValue => {
+            crate::message_view::repeater_ink(crate::message_view::VALUE, dark)
+        }
     };
     adv_text::highlighter::Format {
         color: Some(color),
@@ -1915,9 +1988,15 @@ pub(super) fn positions_editor_view<'a>(
     } else {
         text::Wrapping::None
     };
+    let body_start = raw
+        .find("\r\n\r\n")
+        .map(|i| i + 4)
+        .or_else(|| raw.find("\n\n").map(|i| i + 2))
+        .unwrap_or(raw.len());
     let settings = MarkerSettings {
         line_starts: Arc::from(search.line_starts.as_slice()),
         markers: Arc::from(search.marker_ranges.as_slice()),
+        body_start,
     };
     let ed = text_editor(editor)
         .height(Fill)
@@ -1926,6 +2005,12 @@ pub(super) fn positions_editor_view<'a>(
         .line_height(text::LineHeight::Absolute((size * 1.22).round().into()))
         .padding(iced::Padding::from([0., 5.]).left(gutter + 5.))
         .wrapping(wrap)
+        .style(|theme: &Theme, status| {
+            let mut style = text_editor::default(theme, status);
+            style.background = surface(theme, WHITE).into();
+            style.border = iced::Border::default();
+            style
+        })
         .highlight_with::<PositionsHighlight>(settings, marker_format)
         .on_action(on_action);
     let overlay = PositionsOverlay {

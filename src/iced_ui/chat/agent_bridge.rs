@@ -6709,8 +6709,7 @@ impl App {
     fn tool_delegate_pentest_task_async(&self, call: &ToolCallRequest) -> ToolDispatch {
         let mut specs_list: Vec<(String, String, String)> = Vec::new();
         if let Some(tasks_arr) = call.arguments.get("tasks").and_then(Value::as_array) {
-            let cap = max_parallel_subagents();
-            for (idx, item) in tasks_arr.iter().take(cap).enumerate() {
+            for (idx, item) in tasks_arr.iter().enumerate() {
                 if let Some(goal) = item
                     .get("goal")
                     .and_then(Value::as_str)
@@ -6849,9 +6848,17 @@ impl App {
                     .await
                     .map(AsyncToolPayload::Json)
                 } else {
-                    let cap = max_parallel_subagents();
+                    let cap = max_parallel_subagents().max(1);
+                    let mut pending: std::collections::VecDeque<(usize, String, String, String)> =
+                        specs_list
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, (role, goal, context))| (idx, role, goal, context))
+                            .collect();
                     let mut set = tokio::task::JoinSet::new();
-                    for (idx, (role, goal, context)) in specs_list.into_iter().enumerate() {
+                    let spawn_one = |set: &mut tokio::task::JoinSet<_>,
+                                     item: (usize, String, String, String)| {
+                        let (idx, role, goal, context) = item;
                         let prof = sub_profile.clone();
                         let login = cli_login.clone();
                         let snap = Arc::clone(&snapshot);
@@ -6864,9 +6871,18 @@ impl App {
                             .await;
                             (idx, role_clone, goal, res)
                         });
+                    };
+                    while set.len() < cap {
+                        let Some(next) = pending.pop_front() else {
+                            break;
+                        };
+                        spawn_one(&mut set, next);
                     }
                     let mut collected: Vec<(usize, Value)> = Vec::new();
                     while let Some(joined) = set.join_next().await {
+                        if let Some(next) = pending.pop_front() {
+                            spawn_one(&mut set, next);
+                        }
                         match joined {
                             Ok((idx, role, goal, Ok(val))) => {
                                 collected.push((
@@ -6985,6 +7001,14 @@ async fn run_readonly_pentest_subagent(
     let mut ledger = VerificationLedger::default();
     let mut executed_tools: Vec<String> = Vec::new();
     const SUBAGENT_CONTEXT_BYTES: usize = 128 * 1024;
+    static SUBAGENT_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
+        std::sync::LazyLock::new(|| {
+            tokio::sync::Semaphore::new(kibo::agents::runtime::MAX_CONCURRENT_SUBAGENTS)
+        });
+    let _subagent_permit = SUBAGENT_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| "Subagent queue closed.".to_owned())?;
 
     loop {
         if !budget.consume() {
@@ -6999,7 +7023,12 @@ async fn run_readonly_pentest_subagent(
                     Call::chat_with_tools(&profile, &turns, &[])
                         .map_err(|e| format!("Subagent wrap-up failed: {e}"))?
                         .with_project_network(&snapshot.project)
-                        .run(|_| {})
+                        .run_metered_retrying(
+                            &mut kibo::agents::providers::Usage::default(),
+                            |_| {},
+                            kibo::agents::providers::RATE_LIMIT_DELAYS,
+                            |_, _| {},
+                        )
                         .await
                 };
                 match grace_reply {
@@ -7030,9 +7059,14 @@ async fn run_readonly_pentest_subagent(
             let req = Call::chat_with_tools(&profile, &turns, &specs)
                 .map_err(|e| format!("Subagent API build failed: {e}"))?
                 .with_project_network(&snapshot.project);
-            req.run(|_| {})
-                .await
-                .map_err(|e| format!("Subagent request failed: {e}"))?
+            req.run_metered_retrying(
+                &mut kibo::agents::providers::Usage::default(),
+                |_| {},
+                kibo::agents::providers::RATE_LIMIT_DELAYS,
+                |_, _| {},
+            )
+            .await
+            .map_err(|e| format!("Subagent request failed: {e}"))?
         };
         match reply {
             Reply::Text(text) => {
@@ -7857,7 +7891,7 @@ fn read_web_memory_in_dir(root: &std::path::Path, args: &Value) -> Result<Value,
                 })
                 .unwrap_or_default();
             let case_sensitive = arg_bool(args, "case_sensitive", false);
-            let limit = arg_usize(args, "limit").unwrap_or(20);
+            let limit = arg_usize(args, "limit").unwrap_or(0);
             let ctx = arg_usize(args, "context_chars").unwrap_or(80);
             web_memory::search_blobs(
                 root,
@@ -7954,15 +7988,27 @@ fn read_web_memory_in_dir(root: &std::path::Path, args: &Value) -> Result<Value,
         "js_symbols" => {
             let asset_id = arg_u64(args, "asset_id").or_else(|| arg_u64(args, "id"));
             let query = arg_str(args, "query");
+            let use_regex = arg_bool(args, "regex", false);
+            let exported_only = arg_bool(args, "exported_only", false);
+            let hide_anon = arg_bool(args, "hide_anon", false);
+            let min_name_len = arg_usize(args, "min_name_len").unwrap_or(0);
+            let sort_by = arg_str(args, "sort_by").or(Some("out_degree"));
             let limit = arg_usize(args, "limit").unwrap_or(50);
             let live_digest = kibo::agents::kibo::web_index::manifest_metadata_digest(&manifest);
-            kibo::agents::kibo::web_index::js_symbols_report(
+            kibo::agents::kibo::web_index::js_symbols_report_filtered(
                 root,
                 &manifest.target_key,
-                asset_id,
-                query,
-                limit,
-                Some(&live_digest),
+                kibo::agents::kibo::web_index::JsSymbolsFilter {
+                    asset_id,
+                    query,
+                    use_regex,
+                    exported_only,
+                    hide_anon,
+                    min_name_len,
+                    sort_by,
+                    limit,
+                    live_manifest_digest: Some(&live_digest),
+                },
             )
         }
         "callers" => {
