@@ -1,19 +1,26 @@
 # Extensions workspace
 
-For the current design and runtime plan, see [Rancangan runtime dan alur Load](rancangan-runtime.md). Try the standalone renderer using the two example folders from [Extension Views](../../examples/extension_renderer/main.rs).
-+~target~ ignored compiler artifacts; run from repo root:
+For the current design and runtime plan, see [Rancangan runtime dan alur Load](rancangan-runtime.md).
+
+## Dynamic UI experiment (Extension Views)
+
+Try the standalone renderer using the two example folders from [Extension Views](../../examples/extension_renderer/main.rs). The contract, limits, and interaction rules are documented in [views.md](views.md).
+
+Run from the repository root (`target/` only holds ignored build output):
 
 ~~~powershell
 cargo run --frozen --example extension_renderer -- examples/extensions/reading-room examples/extensions/workshop
 ~~~
 
-Choose **Load folder** to open one additional extension. **Auto preview** is enabled initially. Each saved manifest change is validated in the background and rendered as a whole. A failed edit leaves the last valid tab visible. Current field values survive when their view and typed control IDs remain compatible. To capture the tested light/dark and narrow layouts, set ~$env:KIBO_VIEW_SCREENSHOTS = '1'~ before running:
+Choose **Load folder** to open one additional extension. **Auto preview** is enabled initially. Each second it re-reads the active extension's folder in the background and renders a saved, valid manifest change as a whole. A failed edit leaves the last valid tab visible. Current field values survive when their view and typed control IDs remain compatible. To capture the tested light/dark and narrow layouts, set `$env:KIBO_VIEW_SCREENSHOTS = '1'` before running:
 
 ~~~powershell
 cargo test --frozen --example extension_renderer
 ~~~
 
 The sample extension folders are plain JSON. Change a button label, arrange new panels or swap a subtree. Save the manifest and watch the loaded tab update. This small experiment runs the renderer in a separate example process. Kibo's main desktop still has its session-only Installed UI and has not connected this renderer or its watcher to the worker runtime.
+
+## Kibo Extensions UI today
 
 Open **Extensions → Installed** between **Organizer** and **MCP**. On small windows use **View → Extensions** or search for Extensions in the command palette.
 

@@ -124,6 +124,11 @@ fn maybe_run_mcp_stdio() -> Option<i32> {
 
 fn main() -> iced::Result {
     // Chromium-style single-binary worker dispatch before initializing Iced or UI pools.
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--extension-worker"))
+    {
+        std::process::exit(kibo::extensions::worker::worker_main());
+    }
     if let Some(code) = kibo::intruder::sandbox::maybe_run_worker_host() {
         std::process::exit(code);
     }

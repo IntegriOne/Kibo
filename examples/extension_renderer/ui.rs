@@ -255,19 +255,42 @@ impl<'a> Render<'a> {
         let width = width.max(1.);
         match node {
             Column { children } => self.stack(children, width),
-            Row { children } => row(children.iter().map(|child| self.node(child, width)))
-                .spacing(10)
-                .align_y(Center)
-                .wrap()
-                .into(),
-            Split { children } if width >= 680. => row(children.iter().map(|child| {
-                container(self.node(child, (width - 16.) / 2.))
-                    .width(Fill)
-                    .into()
-            }))
-            .spacing(16)
-            .into(),
-            Split { children } => self.stack(children, width),
+            Row { children } => {
+                let visible: Vec<_> = children
+                    .iter()
+                    .filter(|child| child.visible(self.root))
+                    .collect();
+                if visible.is_empty() {
+                    space().into()
+                } else {
+                    row(visible.into_iter().map(|child| self.node(child, width)))
+                        .spacing(10)
+                        .align_y(Center)
+                        .wrap()
+                        .into()
+                }
+            }
+            Split { children } => {
+                let visible: Vec<_> = children
+                    .iter()
+                    .filter(|child| child.visible(self.root))
+                    .collect();
+                match (width >= 680., visible.as_slice()) {
+                    (_, []) => space().into(),
+                    (_, [only]) => self.node(only, width),
+                    (true, [left, right, ..]) => row([
+                        container(self.node(left, (width - 16.) / 2.))
+                            .width(Fill)
+                            .into(),
+                        container(self.node(right, (width - 16.) / 2.))
+                            .width(Fill)
+                            .into(),
+                    ])
+                    .spacing(16)
+                    .into(),
+                    (false, _) => self.stack(children, width),
+                }
+            }
             Panel { title, children } => container(
                 column![
                     text(title).font(BOLD).size(18),

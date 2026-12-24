@@ -109,20 +109,26 @@ impl Panel {
                     }
                 }
                 Action::Toggle { target } => {
-                    if let Some(Node::Checkbox { checked, .. }) = root.find_mut(&target) {
+                    if root.visible_control(root, &target).is_some()
+                        && let Some(Node::Checkbox { checked, .. }) = root.find_mut(&target)
+                    {
                         *checked = !*checked;
                         edited.insert(target);
                     }
                 }
                 Action::Clear { target } => {
-                    if let Some(Node::Input { value, preview, .. }) = root.find_mut(&target) {
+                    if root.visible_control(root, &target).is_some()
+                        && let Some(Node::Input { value, preview, .. }) = root.find_mut(&target)
+                    {
                         value.clear();
                         preview.clear();
                         edited.insert(target);
                     }
                 }
                 Action::Adjust { target, by } => {
-                    if let Some(Node::Number { value, max, .. }) = root.find_mut(&target) {
+                    if root.visible_control(root, &target).is_some()
+                        && let Some(Node::Number { value, max, .. }) = root.find_mut(&target)
+                    {
                         *value = value.saturating_add_signed(i32::from(by)).min(*max);
                         edited.insert(target);
                     }

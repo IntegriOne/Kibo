@@ -576,3 +576,223 @@ fn file_picker_errors_are_recoverable_and_do_not_remove_valid_tabs() {
     pick(&mut app, dir.path());
     assert!(app.error.is_none() && has(&app, "Valid now"));
 }
+
+#[test]
+fn manifest_rejects_nested_duplicates_bad_controls_and_size_overruns() {
+    let base = manifest(json!({"type":"column","children":[
+        {"type":"text","value":"ok"},
+        {"type":"input","id":"note","label":"Note"}
+    ]}));
+    let text = serde_json::to_string(&base).unwrap();
+    for duplicate in [
+        text.replacen("\"format\":1", "\"format\":1,\"format\":1", 1),
+        text.replacen(
+            "\"type\":\"column\"",
+            "\"type\":\"column\",\"type\":\"column\"",
+            1,
+        ),
+        text.replacen("\"id\":\"note\"", "\"id\":\"note\",\"id\":\"note\"", 1),
+        format!("{text} {{}}"),
+    ] {
+        assert!(
+            Manifest::parse(duplicate.as_bytes()).is_err(),
+            "unexpected valid JSON {duplicate}"
+        );
+    }
+    for bad in [
+        "line\nbreak",
+        "tab\tvalue",
+        "right\u{202e}to-left",
+        "separator\u{2028}here",
+    ] {
+        let doc = manifest(json!({"type":"text","value":bad}));
+        assert!(
+            Manifest::parse(&serde_json::to_vec(&doc).unwrap()).is_err(),
+            "control text accepted: {bad:?}"
+        );
+    }
+    let mut padded = manifest(json!({"type":"text","value":"ok"}));
+    padded["tab"]["title"] = json!(" Custom");
+    assert!(Manifest::parse(&serde_json::to_vec(&padded).unwrap()).is_err());
+
+    let empty = manifest(json!({"type":"table","id":"t","columns":["A"],"rows":[]}));
+    assert!(Manifest::parse(&serde_json::to_vec(&empty).unwrap()).is_ok());
+    let rows = |count: usize| -> Vec<Vec<String>> {
+        (1..=count)
+            .map(|i| vec![format!("Row {i}")])
+            .collect()
+    };
+    for count in [500, 501] {
+        let doc = manifest(json!({
+            "type":"table", "id":"t", "columns":["A"], "rows": rows(count)
+        }));
+        let parsed = Manifest::parse(&serde_json::to_vec(&doc).unwrap());
+        assert_eq!(parsed.is_ok(), count == 500, "{count} rows");
+    }
+    let columns: Vec<String> = (0..9).map(|i| format!("Column {i}")).collect();
+    let wide = serde_json::json!({
+        "type":"table", "id":"t", "columns": columns, "rows":[columns.iter().map(|_| "x").collect::<Vec<_>>()]
+    });
+    let doc = manifest(wide);
+    assert!(Manifest::parse(&serde_json::to_vec(&doc).unwrap()).is_err());
+    let mut long_markdown = manifest(json!({"type":"text","value":"ok"}));
+    long_markdown["tab"]["views"][0]["root"] =
+        json!({"type":"markdown","value": (0..129).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n")});
+    assert!(Manifest::parse(&serde_json::to_vec(&long_markdown).unwrap()).is_err());
+}
+
+#[test]
+fn empty_and_large_tables_paginate_filter_and_survive_narrow_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows: Vec<_> = (1..=23)
+        .map(|i| json!([format!("Item {i}"), "B", "C", "D", "E", "F", "G", "H"]))
+        .collect();
+    write(
+        dir.path(),
+        json!({"type":"column","children":[
+            {"type":"table","id":"empty","columns":["Name","Status"],"rows":[]},
+            {"type":"table","id":"full","columns":["A","B","C","D","E","F","G","H"],"rows":rows}
+        ]}),
+    );
+    let mut app = App::start(&[]);
+    pick(&mut app, dir.path());
+    assert!(has(&app, "0 of 0 rows"));
+    assert!(has(&app, "23 of 23 rows"));
+    assert!(has(&app, "Page 1 of 5"));
+    assert!(has(&app, "No matching rows."));
+    edit(&mut app, "full", Edit::Page(99));
+    assert!(has(&app, "Page 5 of 5"));
+    assert!(has(&app, "Item 23") && !has(&app, "Item 1"));
+    edit(&mut app, "full", Edit::Filter("item 23".into()));
+    assert!(has(&app, "1 of 23 rows") && has(&app, "Page 1 of 1"));
+    edit(&mut app, "full", Edit::Filter("missing".into()));
+    assert!(has(&app, "0 of 23 rows") && has(&app, "No matching rows."));
+    let _ = app.update(Message::Resized(850.));
+    draw(&app, 800, "tables-850");
+    let _ = app.update(Message::Resized(430.));
+    draw(&app, 700, "tables-430");
+}
+
+#[test]
+fn conditional_nodes_inside_rows_and_splits_take_no_space() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        json!({"type":"column","children":[
+            {"type":"checkbox","id":"show","label":"Show details"},
+            {"type":"row","children":[
+                {"type":"text","value":"Row start"},
+                {"type":"when","target":"show","children":[
+                    {"type":"text","value":"Row detail"}
+                ]}
+            ]},
+            {"type":"split","children":[
+                {"type":"panel","title":"Left","children":[
+                    {"type":"text","value":"Always"}
+                ]},
+                {"type":"when","target":"show","children":[
+                    {"type":"panel","title":"Right","children":[
+                        {"type":"text","value":"Conditional"}
+                    ]}
+                ]}
+            ]}
+        ]}),
+    );
+    let mut app = App::start(&[]);
+    pick(&mut app, dir.path());
+    assert!(has(&app, "Always"));
+    assert!(!has(&app, "Row detail") && !has(&app, "Conditional"));
+    click(&mut app, "Show details");
+    assert!(has(&app, "Row detail") && has(&app, "Conditional"));
+    let position = |app: &App, s: &str| {
+        labels(app)
+            .0
+            .iter()
+            .find(|(name, _)| name == s)
+            .unwrap()
+            .1
+            .center()
+    };
+    let left = position(&app, "Always");
+    let right = position(&app, "Conditional");
+    assert!(left.x < right.x && (left.y - right.y).abs() < 2.);
+    let _ = app.update(Message::Resized(600.));
+    let left = position(&app, "Always");
+    let right = position(&app, "Conditional");
+    assert!(left.y < right.y);
+    click(&mut app, "Show details");
+    assert!(!has(&app, "Row detail") && !has(&app, "Conditional"));
+}
+
+#[test]
+fn actions_cannot_mutate_controls_hidden_by_a_condition() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        json!({"type":"column","children":[
+            {"type":"checkbox","id":"gate","label":"Gate"},
+            {"type":"button","id":"arm","label":"Arm hidden checkbox","action":{"type":"toggle","target":"inside"}},
+            {"type":"button","id":"wipe","label":"Wipe hidden input","action":{"type":"clear","target":"text"}},
+            {"type":"button","id":"bump","label":"Bump hidden number","action":{"type":"adjust","target":"count","by":1}},
+            {"type":"when","target":"gate","children":[
+                {"type":"checkbox","id":"inside","label":"Inside checkbox"},
+                {"type":"input","id":"text","label":"Inside input","value":"keep"},
+                {"type":"number","id":"count","label":"Inside number","value":5,"max":10}
+            ]}
+        ]}),
+    );
+    let mut app = App::start(&[]);
+    pick(&mut app, dir.path());
+    assert!(!has(&app, "Inside checkbox"));
+    edit(&mut app, "arm", Edit::Press);
+    edit(&mut app, "wipe", Edit::Press);
+    edit(&mut app, "bump", Edit::Press);
+    click(&mut app, "Gate");
+    assert!(has(&app, "Inside checkbox"));
+    assert_eq!(value(&app, "text"), "keep");
+    assert!(matches!(
+        root(&app).find("inside"),
+        Some(Node::Checkbox { checked: false, .. })
+    ));
+    assert!(matches!(
+        root(&app).find("count"),
+        Some(Node::Number { value: 5, .. })
+    ));
+    edit(&mut app, "gate", Edit::Check(false));
+    edit(&mut app, "text", Edit::Type("hidden edit".into()));
+    assert_eq!(value(&app, "text"), "keep");
+}
+
+#[test]
+fn startup_reports_bad_folders_and_enforces_folder_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let app = App::start(&[missing, fixture("workshop")]);
+    assert_eq!(app.panels.len(), 1);
+    let error = app.error.as_ref().expect("startup error");
+    assert!(error.contains("missing"), "{error}");
+    assert!(has(&app, "Studio workshop"));
+
+    let mut folders = Vec::new();
+    for i in 0..9 {
+        let folder = dir.path().join(format!("ext-{i}"));
+        fs::create_dir(&folder).unwrap();
+        let mut m = manifest(json!({"type":"text","value":format!("Extension {i}")}));
+        m["id"] = json!(format!("local.ext{i}"));
+        m["tab"]["id"] = json!(format!("tab{i}"));
+        m["tab"]["title"] = json!(format!("Ext {i}"));
+        fs::write(folder.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        folders.push(folder);
+    }
+    let app = App::start(&folders);
+    assert_eq!(app.panels.len(), MAX_PANELS);
+    assert!(app.error.as_ref().unwrap().contains("first 8"));
+    let mut app = App::start(&folders[..MAX_PANELS]);
+    assert!(app.error.is_none());
+    assert_eq!(app.panels.len(), MAX_PANELS);
+    let active = app.current().unwrap().route;
+    pick(&mut app, &folders[MAX_PANELS]);
+    assert!(app.error.as_ref().unwrap().contains("Limit"));
+    assert_eq!(app.panels.len(), MAX_PANELS);
+    assert_eq!(app.current().unwrap().route, active);
+}

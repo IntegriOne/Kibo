@@ -107,6 +107,7 @@ impl App {
             ..Default::default()
         };
         // Positional folders are explicit requests, never a directory scan.
+        let mut errors = Vec::new();
         for path in paths.iter().take(MAX_PANELS) {
             let result = Panel::read(path, None).and_then(|panel| {
                 if let Some(panel) = panel {
@@ -115,14 +116,15 @@ impl App {
                 Ok(())
             });
             if let Err(e) = result {
-                app.error = Some(format!("{} — {e:#}", path.display()));
+                errors.push(format!("{} — {e:#}", path.display()));
             }
         }
         if paths.len() > MAX_PANELS {
-            app.error = Some(format!(
+            errors.push(format!(
                 "Only the first {MAX_PANELS} folders were considered."
             ));
         }
+        app.error = (!errors.is_empty()).then(|| errors.join(" · "));
         app.active = app.panels.first().map(|p| p.route.generation);
         if !app.panels.is_empty() {
             app.notice = format!("{} loaded · Local preview", app.panels.len());

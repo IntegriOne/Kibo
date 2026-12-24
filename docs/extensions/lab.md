@@ -1,6 +1,6 @@
 # Extension Kibo dari nol
 
-**Status — demo terpisah.** Kibo Desktop masih menampilkan UI Installed yang session-only. [Rancangan alur Load, schema tampilan dinamis, sinkronisasi state dan runtime](rancangan-runtime.md) adalah desain integrasi. Renderer data-only baru tersedia terpisah di [contoh Extension Views](../../examples/extension_renderer/main.rs). Demo lab Wasm pada halaman ini juga belum memasang apa pun ke profil Kibo.
+**Status — demo terpisah.** Kibo Desktop masih menampilkan UI Installed yang session-only. [Rancangan alur Load, schema tampilan dinamis, sinkronisasi state dan runtime](rancangan-runtime.md) adalah desain integrasi. Renderer data-only baru tersedia terpisah di [contoh Extension Views](../../examples/extension_renderer/main.rs) dengan [dokumentasi kontrak](views.md). Demo lab Wasm pada halaman ini juga belum memasang apa pun ke profil Kibo.
 
 **Rekomendasi awal** — pengembang menulis logika Rust dan satu manifest, lalu mendistribusikan satu paket `.kiboext`. Kibo membaca manifest untuk membuat tab native, mengirim event yang didaftarkan ke WebAssembly (Wasm), lalu menggambar hasil dengan Iced. Pengguna paket jadi cukup memiliki Kibo yang kelak menyertakan runtime. Rust hanya dibutuhkan di sisi pembuat paket.
 

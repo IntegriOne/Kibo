@@ -40,7 +40,10 @@ This roadmap tracks what is **actually implemented in the repository today** alo
 ### 4. Extensions
 
 - [x] [Extensions workspace](docs/extensions/README.md) with six navigation entries, a session-only folder list, search, reordering, and a native folder picker.
-- [ ] Load and run extensions. Runtime work is on hold.
+- [x] Standalone dynamic UI experiment in `examples/extension_renderer` (`kibo:lab/views@1`): strict manifest validation, responsive native widgets, per-view local state, hot reload, and 15 headless tests ([views.md](docs/extensions/views.md)).
+- [x] Separate Wasm `.kiboext` lab demo in `docs/extensions/lab` (`kibo:lab/number-panel@0.1.0`): in-process Wasmi, `pack`/`inspect`/`run`/`preview`, and 5 tests ([lab.md](docs/extensions/lab.md)).
+- [x] Core runtime primitives under `src/extensions/`: strict `kibo:ui/number-panel@1` manifest, folder inspection and approval digest, worker protocol with `--extension-worker` dispatch, bounded supervisor, and generation-aware registry; real subprocess tests in `tests/extensions_worker.rs`.
+- [ ] Connect the runtime registry, dynamic view renderer, extension tabs, and persistence to the main Kibo desktop UI (`src/iced_ui`), then replace the session-only folder list with the tested end-to-end flow.
 
 ### 5. Packaging & Public GitHub Releases (High Priority)
 - [x] Extend `.github/workflows/release.yml` to build and attach **Windows `.msi` (x64 WiX 3.14 & ARM64 WiX v4)**, **Windows portable `.exe` (x64 & ARM64)**, **Linux `.deb`**, **Linux `.rpm`**, **Linux portable binary**, and **macOS binary / `.pkg`** directly to **GitHub Releases** on `v*` tags (with unified `SHA256SUMS.txt`).
