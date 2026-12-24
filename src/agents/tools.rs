@@ -101,7 +101,7 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         def(
             "save_memory",
             RiskTier::MutateWorkspace,
-            "Save non-sensitive recon facts, lessons, endpoint x BugClass matrix verdicts, and graph-first nodes/edges (with SHA-256 content_hash incremental skip) into the target's LZ4-compressed memory file (.kmem.lz4). For information gathering / JS / page references, store ONLY the compact `location` URL with `:line:column` (e.g. \"https://example.com/assets/js/01.js:50:100\"), NEVER full JS or HTML bodies. Supports action=add_fact, set_matrix, seed_endpoint, seed_from_project, upsert_node, upsert_edge, record_test (atomic matrix+graph pass), and ingest_batch.",
+            "Save recon facts, lessons, endpoint x BugClass matrix verdicts, and graph-first nodes/edges (with SHA-256 content_hash incremental skip) into the target's LZ4-compressed memory file (.kmem.lz4). Pentest observations may freely mention credential field names and IDs (user_id, api_key, password); only the Kibo process's own provider API key is refused. For information gathering / JS / page references, store ONLY the compact `location` URL with `:line:column` (e.g. \"https://example.com/assets/js/01.js:50:100\"), NEVER full JS or HTML bodies. Supports action=add_fact, set_matrix, seed_endpoint, seed_from_project, upsert_node, upsert_edge, record_test (atomic matrix+graph pass), and ingest_batch.",
             json!({
                 "type":"object",
                 "properties":{

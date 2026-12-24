@@ -237,6 +237,7 @@ pub(super) enum Action {
     ResizeSidebar(Option<f32>),
     ToggleResponseOptions,
     ToggleGoalInstructions,
+    ToggleGoalDropdown,
     Page(Page),
     New,
     Open(usize),
@@ -402,6 +403,7 @@ pub(super) struct State {
     sidebar_width: Option<f32>,
     response_options_open: bool,
     goal_instructions_open: bool,
+    goal_dropdown_open: bool,
     pub(super) previous: Tab,
     journal: journal::Journal,
     storage: library::store::Storage,
@@ -443,6 +445,7 @@ impl Default for State {
             sidebar_width: None,
             response_options_open: false,
             goal_instructions_open: false,
+            goal_dropdown_open: false,
             previous: Tab::Dashboard,
             journal: Default::default(),
             storage: Default::default(),
@@ -2978,6 +2981,10 @@ impl App {
             }
             A::ToggleGoalInstructions => {
                 state.goal_instructions_open = !state.goal_instructions_open;
+                return Task::none();
+            }
+            A::ToggleGoalDropdown => {
+                state.goal_dropdown_open = !state.goal_dropdown_open;
                 return Task::none();
             }
             A::ToggleThinking(turn) => {

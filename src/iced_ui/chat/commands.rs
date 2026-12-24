@@ -827,12 +827,6 @@ impl Session {
         panel(form.push(primary(caption, start))).into()
     }
 
-    pub(super) fn goal_strip(
-        &self,
-        cfg: &kibo::agents::orchestrator::ProviderOrchestratorConfig,
-    ) -> Option<View<'_>> {
-        self.agent_activity_card(cfg, true)
-    }
 }
 
 impl State {

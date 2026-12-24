@@ -3,12 +3,12 @@
 //! `Chat / Orchestrator` settings page.
 
 use super::super::{View, widgets::*};
-use super::view::{MUTED, detail_page, panel, quiet};
+use super::view::{MUTED, detail_page, panel, quiet, quiet_dyn};
 use super::*;
 use Action as A;
 use iced::{
     Center, Color, Fill,
-    widget::{checkbox, column, pick_list, row, space},
+    widget::{checkbox, column, pick_list, row, scrollable, space},
 };
 use kibo::agents::orchestrator::{
     self, ExecutionStatus, ModelPricing, ModelRole, OrchestratorStore, ProviderOrchestratorConfig,
@@ -572,6 +572,92 @@ impl Session {
             base_complexity,
             prior_attempts,
         )
+    }
+
+    /// Compact clickable `{icon} Goal >` bar with collapsible goal content above the composer.
+    pub(super) fn goal_dropdown(
+        &self,
+        cfg: &ProviderOrchestratorConfig,
+        open: bool,
+    ) -> Option<View<'_>> {
+        let snap = self.activity_snapshot(cfg)?;
+        let arrow = if open { "⌄" } else { ">" };
+        let trigger_label = format!(
+            "◎ Goal {}  {} ({}/{})",
+            arrow,
+            snap.status.short_label(),
+            snap.done,
+            snap.total
+        );
+
+        let mut col = column![
+            row![
+                quiet_dyn(trigger_label, msg(A::ToggleGoalDropdown)),
+                space().width(Fill),
+                label(format!("{}%", snap.percent)).size(11).tone(MUTED),
+            ]
+            .spacing(8)
+            .align_y(Center),
+        ]
+        .spacing(4);
+
+        if open {
+            let mut body = column![bold(snap.goal_title.clone()).size(12)].spacing(4);
+
+            if !snap.reason.trim().is_empty() {
+                body = body.push(label(snap.reason.clone()).size(11).tone(MUTED));
+            }
+
+            if !snap.tasks.is_empty() {
+                let mut task_list = column![].spacing(3).width(Fill);
+                for task in &snap.tasks {
+                    task_list = task_list.push(
+                        row![
+                            label(format!("{} {}", task.state.icon(), task.title))
+                                .size(12)
+                                .width(Fill),
+                            label(task.state.label()).size(11).tone(MUTED),
+                        ]
+                        .spacing(6)
+                        .align_y(Center),
+                    );
+                }
+                if snap.tasks.len() > 6 {
+                    body = body.push(scrollable(task_list).height(160));
+                } else {
+                    body = body.push(task_list);
+                }
+            }
+
+            let mut controls = row![].spacing(6).align_y(Center);
+            if snap.can_pause {
+                controls = controls.push(quiet(
+                    "Pause",
+                    msg(A::Command(commands::Command::Run("/goal pause".into()))),
+                ));
+            } else if snap.can_resume {
+                controls = controls.push(quiet(
+                    "Resume",
+                    msg(A::Command(commands::Command::Run("/goal resume".into()))),
+                ));
+            }
+            if snap.can_cancel {
+                controls = controls.push(quiet(
+                    "Cancel",
+                    msg(A::Command(commands::Command::Run("/goal cancel".into()))),
+                ));
+            }
+            if snap.goal_ended {
+                controls = controls.push(quiet("Dismiss", msg(A::ActivityDismiss(snap.goal_index))));
+            }
+            controls = controls.push(quiet("Goals", msg(A::Page(Page::Goals))));
+            controls = controls.push(quiet("Orchestrator", msg(A::Page(Page::Orchestrator))));
+            body = body.push(controls);
+
+            col = col.push(panel(body).padding(8).width(Fill));
+        }
+
+        Some(col.width(Fill).into())
     }
 
     /// Compact/expanded Agent Activity monitoring panel.

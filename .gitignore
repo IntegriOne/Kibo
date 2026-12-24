@@ -17,3 +17,5 @@ web-memory/
 .env.local
 *.log
 *.tmp
+/website/
++*.json text eol=lf

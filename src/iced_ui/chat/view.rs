@@ -2025,9 +2025,6 @@ impl Session {
         let orch_cfg = state
             .orchestrator
             .for_provider_endpoint(self.profile.provider, &self.profile.url);
-        if let Some(strip) = self.goal_strip(&orch_cfg) {
-            col = col.push(strip)
-        }
         // Keep the composer in the same widget slot as command suggestions open and close.
         let mut messages = column![self.transcript(theme)].height(Fill);
         if let Some(menu) = self.suggestions() {
@@ -2036,6 +2033,9 @@ impl Session {
         col = col.push(messages);
         if !self.queue.is_empty() {
             col = col.push(self.queue_strip());
+        }
+        if let Some(goal_bar) = self.goal_dropdown(&orch_cfg, state.goal_dropdown_open) {
+            col = col.push(goal_bar);
         }
         col = col.push(self.composer_model_bar(compact, &state.custom_endpoints));
         col = col.push(self.composer(compact));

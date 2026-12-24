@@ -6480,13 +6480,13 @@ impl App {
         }))
     }
 
+    /// Permissive like `is_sensitive_memory_value`: only the session's own
+    /// provider credential is refused.
     fn is_sensitive_memory_text(&self, text: &str) -> bool {
-        super::library::sensitive(text)
-            || self
-                .chat
-                .sessions
-                .get(self.chat.index)
-                .is_some_and(|sess| sess.contains_key(text))
+        self.chat
+            .sessions
+            .get(self.chat.index)
+            .is_some_and(|sess| sess.contains_key(text))
     }
 
     /// Rejects raw HTML documents or multi-kilobyte JS/HTML body dumps pasted into
@@ -8304,9 +8304,12 @@ fn search_target_memory_in_dir(dir: &std::path::Path, args: &Value) -> Result<Va
     }
 }
 
+/// Target memory is intentionally permissive: pentest observations freely name
+/// credential fields (user_id, api_key, password) and carry token-shaped
+/// values. Only the Kibo process's own provider API key is refused so the CLI
+/// credential can never be copied into a memory file.
 fn is_sensitive_memory_value(text: &str, api_key: Option<&str>) -> bool {
-    super::library::sensitive(text)
-        || api_key.is_some_and(|k| !k.trim().is_empty() && text.contains(k.trim()))
+    api_key.is_some_and(|k| !k.trim().is_empty() && text.contains(k.trim()))
 }
 
 fn looks_like_raw_body_dump(text: &str) -> bool {

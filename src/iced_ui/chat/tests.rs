@@ -2145,7 +2145,25 @@ fn graph_memory_record_test_trace_coverage_incremental_and_secret_rejection() {
     assert_eq!(find_edges["hits"][0]["section"], "graph_edge");
     assert_eq!(find_edges["hits"][0]["target"], "graph.example.test");
 
-    // 5. Rejects secrets in graph node attributes.
+    // 5. Target memory is permissive: analytical facts may mention credential
+    //    field NAMES (user_id, api_key, password) and carry token-shaped attr
+    //    values — only the Kibo process's own provider API key stays blocked.
+    let fact_call = ToolCallRequest {
+        id: "test-ids".into(),
+        name: "save_memory".into(),
+        arguments: json!({
+            "target": "graph.example.test",
+            "action": "add_fact",
+            "kind": "auth",
+            "text": "Login uses user_id=42 for tenant 7; response exposes api_key and password fields but no secret values captured"
+        }),
+    };
+    let agent_bridge::ToolDispatch::Ready { item, .. } = app.dispatch_agent_tool(0, &fact_call)
+    else {
+        panic!("expected Ready dispatch");
+    };
+    assert!(item.ok, "field-name mentions must be storable: {item:?}");
+
     let secret_call = ToolCallRequest {
         id: "test-secret".into(),
         name: "save_memory".into(),
@@ -2161,7 +2179,7 @@ fn graph_memory_record_test_trace_coverage_incremental_and_secret_rejection() {
     else {
         panic!("expected Ready dispatch");
     };
-    assert!(!item.ok, "expected secret rejection error: {item:?}");
+    assert!(item.ok, "permissive memory must accept token-shaped attrs: {item:?}");
 }
 
 #[test]
@@ -2451,13 +2469,26 @@ fn orchestrator_status_lifecycle_activity_card_and_per_provider_page() {
     assert_eq!(s.execution_status(), ExecutionStatus::Ready);
     assert!(s.record.plan.active().is_some());
 
-    // 2. Agent Activity card renders accurate status, progress bar, tokens, and controls.
-    let layout = TestLayout::window(&app, app.main_window);
-    assert!(layout.has_text("Agent Activity"));
-    assert!(layout.has_text("Ready — press Send"));
-    assert!(layout.has_text("Pause"));
-    assert!(layout.has_text("Cancel"));
-    assert!(layout.has_text("Orchestrator"));
+    // 2. Chat shows compact collapsed Goal dropdown above composer; toggling reveals goal details & controls.
+    let collapsed = TestLayout::window(&app, app.main_window);
+    assert!(!collapsed.has_text("Agent Activity"));
+    assert!(collapsed.has_text("◎ Goal >"));
+
+    act(&mut app, A::ToggleGoalDropdown);
+    let expanded = TestLayout::window(&app, app.main_window);
+    assert!(expanded.has_text("◎ Goal ⌄"));
+    assert!(expanded.has_text("Write product documentation"));
+    assert!(expanded.has_text("Pause"));
+    assert!(expanded.has_text("Cancel"));
+    assert!(expanded.has_text("Orchestrator"));
+    act(&mut app, A::ToggleGoalDropdown);
+
+    // Full Agent Activity card remains available on the Goals page.
+    act(&mut app, A::Page(Page::Goals));
+    let goals_layout = TestLayout::window(&app, app.main_window);
+    assert!(goals_layout.has_text("Agent Activity"));
+    assert!(goals_layout.has_text("Ready — press Send"));
+    act(&mut app, A::Page(Page::Chat));
 
     // 3. Pending tool approval -> AwaitingApproval; Review step -> Verifying; Section -> Running.
     app.chat.sessions[0].pending_tools = Some(PendingToolBatch {
