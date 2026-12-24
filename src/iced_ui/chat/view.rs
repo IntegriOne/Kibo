@@ -694,7 +694,7 @@ impl App {
                     .into()
             }
             Page::History => state.history(false, &theme),
-            Page::Library => s.library_view(),
+            Page::Library => s.library_view(&state.memory_console),
             Page::Notes => state.notes.view(),
             Page::Permissions => s.permissions_view(),
             Page::Orchestrator => s.orchestrator_view(state),

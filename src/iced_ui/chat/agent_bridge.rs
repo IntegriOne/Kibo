@@ -693,7 +693,7 @@ impl App {
         (item, ui_task)
     }
 
-    fn execute_sync_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+    pub(super) fn execute_sync_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
             "save_memory" => {
                 let mut patched = args.clone();
@@ -5753,7 +5753,7 @@ impl App {
         Ok(home.web_memory_root(self.project_file.as_deref()))
     }
 
-    fn tool_save_web_memory_async(
+    pub(super) fn tool_save_web_memory_async(
         &mut self,
         session_idx: usize,
         call: &ToolCallRequest,

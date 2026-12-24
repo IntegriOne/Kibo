@@ -5336,3 +5336,109 @@ fn goal_auto_completes_when_all_tasks_checked_and_reply_finishes() {
         plan::Phase::Completed
     );
 }
+
+#[test]
+fn memory_console_saves_manual_skill_directly_into_active_skills() {
+    let mut app = App::default();
+    app.go(Tab::Chat, 0);
+    act(&mut app, A::Page(Page::Library));
+    act(
+        &mut app,
+        A::MemoryConsole(memory_console::Action::SkillName("idor-audit".into())),
+    );
+    act(
+        &mut app,
+        A::MemoryConsole(memory_console::Action::SkillBody(
+            text_editor::Action::Edit(text_editor::Edit::Paste(std::sync::Arc::new(
+                "# IDOR Audit\nReplay every endpoint with User B token.".into(),
+            ))),
+        )),
+    );
+    act(&mut app, A::MemoryConsole(memory_console::Action::SaveSkill));
+    let layout = TestLayout::window(&app, app.main_window);
+    assert!(layout.has_text("/idor-audit"));
+    assert!(layout.has_text("Edit"));
+    assert!(layout.has_text("Delete"));
+
+    // Pick existing skill from Available skills dropdown to review & edit in-place.
+    act(
+        &mut app,
+        A::MemoryConsole(memory_console::Action::SelectSkill(
+            memory_console::SkillChoice::Existing("idor-audit".into()),
+        )),
+    );
+    assert_eq!(app.chat.memory_console.skill_name, "idor-audit");
+    assert!(app.chat.memory_console.skill_body.text().contains("# IDOR Audit"));
+
+    act(
+        &mut app,
+        A::MemoryConsole(memory_console::Action::EditSkill {
+            name: "idor-audit".into(),
+            body: "# IDOR Audit v2\nCheck horizontal and vertical access control.".into(),
+        }),
+    );
+    act(&mut app, A::MemoryConsole(memory_console::Action::SaveSkill));
+    let edited = TestLayout::window(&app, app.main_window);
+    assert!(edited.has_text("/idor-audit"));
+    assert!(!edited.has_text("previous version"));
+    assert!(!edited.has_text("Rollback"));
+
+    // Delete skill directly from view.
+    act(&mut app, A::Library(library::Action::Delete(0)));
+    let after_del = TestLayout::window(&app, app.main_window);
+    assert!(!after_del.has_text("/idor-audit"));
+}
+
+#[test]
+fn memory_console_dynamic_target_dropdown_ends_with_new_target_and_runs_pretty_json() {
+    let mut app = App::default();
+    app.go(Tab::Chat, 0);
+    act(&mut app, A::Page(Page::Library));
+
+    // Output box is hidden before clicking Run.
+    assert!(app.chat.memory_console.last_output.is_none());
+
+    // Target dropdown always ends with "+ New target...".
+    app.chat
+        .memory_console
+        .set_known_targets(vec!["alpha.test".into(), "beta.test".into()]);
+    let opts = app.chat.memory_console.target_options();
+    assert_eq!(opts.len(), 3);
+    assert_eq!(opts.last(), Some(&memory_console::TargetChoice::NewTarget));
+
+    // Select "+ New target..." and run save_memory + read_memory -> pretty-printed JSON appears.
+    act(
+        &mut app,
+        A::MemoryConsole(memory_console::Action::SelectTool(
+            memory_console::MemoryToolKind::SaveMemory,
+        )),
+    );
+    act(
+        &mut app,
+        A::MemoryConsole(memory_console::Action::SelectTarget(
+            memory_console::TargetChoice::NewTarget,
+        )),
+    );
+    act(
+        &mut app,
+        A::MemoryConsole(memory_console::Action::NewTargetInput(
+            "manual-ui.example.test".into(),
+        )),
+    );
+    act(
+        &mut app,
+        A::MemoryConsole(memory_console::Action::SetField(
+            "text",
+            "Uses JWT auth".into(),
+        )),
+    );
+    act(&mut app, A::MemoryConsole(memory_console::Action::Run));
+    let out = app
+        .chat
+        .memory_console
+        .last_output
+        .as_ref()
+        .expect("output should appear after clicking Run");
+    assert_eq!(out.tool_name, "save_memory");
+    assert!(out.pretty_json.contains('\n'), "JSON output should be pretty-printed");
+}

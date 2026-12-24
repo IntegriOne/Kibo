@@ -94,9 +94,13 @@ fn save_skill(path: &Path, skill: &Skill) -> Result<()> {
     let dir = path.join(&skill.name);
     home::directory(&dir).map_err(|_| SAVE)?;
     let versions = dir.join("versions");
-    home::directory(&versions).map_err(|_| SAVE)?;
     let mut meta = skill.clone();
     meta.versions.clear();
+    if old.is_empty() {
+        let _ = fs::remove_dir_all(&versions);
+    } else {
+        home::directory(&versions).map_err(|_| SAVE)?;
+    }
     for text in old {
         check(&skill.name, text)?;
         let key = hash(text);

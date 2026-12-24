@@ -652,6 +652,60 @@ impl Library {
         self.pending.push(proposal);
         Ok(())
     }
+    pub(super) fn skill_body(&self, name: &str) -> Option<String> {
+        self.skills
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.versions.last().cloned())
+    }
+
+    pub(super) fn delete_skill_by_name(&mut self, name: &str) -> bool {
+        let before = self.skills.len();
+        self.skills.retain(|s| s.name != name || s.locked);
+        self.skills.len() != before
+    }
+
+    pub(super) fn save_manual_skill(
+        &mut self,
+        original_name: Option<&str>,
+        name: &str,
+        body: &str,
+    ) -> Result<String, &'static str> {
+        let trimmed_name = name.trim();
+        let trimmed_body = body.trim();
+        if trimmed_name.is_empty() {
+            return Err("Enter a skill name.");
+        }
+        if trimmed_body.is_empty() {
+            return Err("Enter SKILL.md content.");
+        }
+        self.propose(trimmed_name, trimmed_body, false)?;
+        let pos = self
+            .pending
+            .iter()
+            .rposition(|c| c.name.eq_ignore_ascii_case(trimmed_name) || c.body == trimmed_body)
+            .unwrap_or_else(|| self.pending.len().saturating_sub(1));
+        let saved_name = self
+            .pending
+            .get(pos)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| trimmed_name.to_owned());
+        if pos < self.pending.len() {
+            self.approve(pos);
+        }
+        // Keep only the latest body (no version history for manually saved/edited skills).
+        if let Some(s) = self.skills.iter_mut().find(|s| s.name == saved_name) {
+            s.versions = vec![trimmed_body.to_owned()];
+        }
+        // If renamed during edit, remove the previous skill entry.
+        if let Some(orig) = original_name
+            && orig != saved_name
+        {
+            self.skills.retain(|s| s.name != orig);
+        }
+        Ok(saved_name)
+    }
+
     fn approve(&mut self, i: usize) {
         if self.disabled || i >= self.pending.len() {
             return;
@@ -1002,23 +1056,40 @@ impl State {
 }
 
 impl Session {
-    pub fn library_view(&self) -> View<'_> {
+    pub fn library_view<'a>(
+        &'a self,
+        console: &'a super::memory_console::MemoryConsole,
+    ) -> View<'a> {
         use Action::*;
         let l = &self.record.library;
         let mut view = column![
-            btn("Back to chat", msg(A::Page(Page::Chat))),
-            title("Memory and skills").size(20),
-            super::notes::scope_tabs(None),
             row![
+                title("Memory and skills").size(18).width(Fill),
+                btn("Back to chat", msg(A::Page(Page::Chat))),
+            ]
+            .align_y(iced::Center),
+            row![
+                super::notes::scope_tabs(None),
+                iced::widget::space().width(Fill),
                 checkbox(!l.disabled)
                     .label("Enable memory & skills")
+                    .text_size(12)
                     .on_toggle(|v| send(Toggle(v))),
                 checkbox(l.review)
                     .label("Auto-suggest skills locally")
+                    .text_size(12)
                     .on_toggle(|v| send(Review(v))),
             ]
-            .spacing(16)
+            .spacing(12)
+            .align_y(iced::Center)
             .wrap(),
+            console.manual_skill_panel(
+                &l.skills
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect::<Vec<_>>(),
+            ),
+            console.tools_panel(),
         ]
         .spacing(10);
         if l.notes.is_empty() && l.pending.is_empty() && l.skills.is_empty() {
@@ -1146,15 +1217,21 @@ impl Session {
                     label(body)
                 };
                 let mut card = column![header.wrap(), content.size(13)].spacing(6);
-                if !s.locked && !collapsed {
-                    let mut actions = row![].spacing(6);
+                if !s.locked {
+                    let mut actions = row![
+                        btn(
+                            "Edit",
+                            msg(A::MemoryConsole(super::memory_console::Action::EditSkill {
+                                name: s.name.clone(),
+                                body: body.to_owned(),
+                            }))
+                        ),
+                        btn("Delete", send(Delete(i))),
+                    ]
+                    .spacing(6);
                     if s.archived {
                         actions = actions.push(btn("Restore", send(Archive(i))));
                     }
-                    if s.versions.len() > 1 {
-                        actions = actions.push(btn("Rollback", send(Rollback(i))));
-                    }
-                    actions = actions.push(btn("Delete", send(Delete(i))));
                     card = card.push(actions.wrap());
                 }
                 view = view.push(super::view::panel(card));

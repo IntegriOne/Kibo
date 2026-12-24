@@ -41,6 +41,7 @@ mod compact;
 mod home;
 mod journal;
 mod library;
+mod memory_console;
 mod notes;
 mod orchestrator;
 mod pentest;
@@ -229,6 +230,7 @@ pub(super) enum Action {
     Journal(journal::Event),
     Command(commands::Command),
     Library(library::Action),
+    MemoryConsole(memory_console::Action),
     Notes(notes::Event),
     DraftDocument,
     NoticeTick,
@@ -415,6 +417,7 @@ pub(super) struct State {
     page: Page,
     workflow: pentest::WorkflowStorage,
     orchestrator: orchestrator::ConfigState,
+    memory_console: memory_console::MemoryConsole,
     engine_waits: Vec<agent_bridge::EngineWait>,
     blueprint_tracker: BlueprintTriggerTracker,
     seen_in_scope_hosts: BTreeSet<String>,
@@ -457,6 +460,7 @@ impl Default for State {
             page: Page::Chat,
             workflow: Default::default(),
             orchestrator: Default::default(),
+            memory_console: Default::default(),
             engine_waits: Vec::new(),
             blueprint_tracker: BlueprintTriggerTracker::new(180),
             seen_in_scope_hosts: BTreeSet::new(),
@@ -2777,7 +2781,14 @@ impl App {
             _ if state.notice_remaining > 0 && !matches!(event, A::Dock) => return Task::none(),
             A::DraftDocument => return state.draft_document(&self.project),
             A::Command(cmd) => return state.command_with_project(cmd, &self.project),
-            A::Library(cmd) => return state.library_action(cmd),
+            A::Library(cmd) => {
+                if matches!(cmd, library::Action::Delete(_)) {
+                    state.memory_console.skill_status = None;
+                    state.memory_console.editing_skill = None;
+                }
+                return state.library_action(cmd);
+            }
+            A::MemoryConsole(ev) => return self.handle_memory_console(ev),
             A::Notes(cmd) => return state.notes_event(cmd, self.project_file.as_deref()),
             A::Send
                 if state.sessions[state.index]
@@ -2996,6 +3007,9 @@ impl App {
                 return Task::none();
             }
             A::ToolDone(outcome) => {
+                if outcome.call_id.starts_with(memory_console::MANUAL_CALL_PREFIX) {
+                    return self.finish_manual_memory_tool(outcome);
+                }
                 let target_call = outcome.call_id.clone();
                 let Some(si) = self.chat.sessions.iter().position(|s| {
                     s.pending_tools
@@ -3251,6 +3265,9 @@ impl App {
                     state.show_writing_goal = false;
                 }
                 state.page = page;
+                if page == Page::Library {
+                    self.refresh_memory_console_targets();
+                }
                 return Task::none();
             }
             A::New => {
