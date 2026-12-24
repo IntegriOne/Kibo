@@ -332,6 +332,7 @@ impl Results {
         window.finished = true;
         window.status = "Archive (.otattack)".to_owned();
         window.rows = saved.results;
+        window.recorded = window.rows.len();
         for row in &window.rows {
             if !row.comment.is_empty() {
                 window.annotations.entry(row.number).or_default().comment = row.comment.clone();
@@ -345,6 +346,23 @@ impl Results {
             window.sync_panes(560.);
         }
         window
+    }
+
+    /// Snapshot this attack window's current rows, comments, and extra columns
+    /// for persistence inside a `.osrust` project.
+    pub fn to_saved_attack(&self) -> attack_file::SavedAttack {
+        let mut results = self.rows.clone();
+        for row in &mut results {
+            if let Some(ann) = self.annotations.get(&row.number) {
+                row.comment = ann.comment.clone();
+            }
+        }
+        attack_file::SavedAttack {
+            title: self.title.clone(),
+            extra_columns: self.extra_names.clone(),
+            extra_types: self.extra_types.clone(),
+            results,
+        }
     }
 
     pub fn reset_columns(&mut self) {
@@ -797,6 +815,37 @@ impl App {
             }
         }
         iced::Task::batch(tasks)
+    }
+
+    /// Snapshot all open and retained Intruder attack results for saving into a `.osrust` project.
+    pub(crate) fn snapshot_intruder_results(&self) -> Vec<attack_file::SavedAttack> {
+        let mut open: Vec<&Results> = self.attack_runs.windows.values().collect();
+        open.sort_by_key(|w| w.number);
+        let mut out = Vec::new();
+        for window in open.into_iter().chain(self.attack_runs.retained.iter()) {
+            if !window.rows.is_empty() {
+                out.push(window.to_saved_attack());
+            }
+        }
+        out
+    }
+
+    /// Restore saved Intruder attack results from `self.project.intruder_results`
+    /// into `self.attack_runs.retained` so they can be reopened from Intruder.
+    pub(crate) fn restore_intruder_results(&mut self) {
+        self.attack_runs.retained.clear();
+        for saved in self.project.intruder_results.clone() {
+            let number = self.attack_runs.next_number();
+            let title = if saved.title.trim().is_empty() {
+                format!("Intruder attack {number}")
+            } else {
+                saved.title.clone()
+            };
+            let mut window = Results::from_saved(number, title, saved, &self.settings.store.current);
+            window.status = "Saved in project".to_owned();
+            window.kept_with_project = true;
+            self.attack_runs.retained.push(window);
+        }
     }
 
     /// Reopen a closed attack (background or kept in memory) into its own results window.

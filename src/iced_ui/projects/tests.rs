@@ -976,3 +976,125 @@ async fn opening_same_named_projects_checks_metadata_safely_and_never_executes_a
             .ends_with(".sqlite3"))
     );
 }
+
+
+#[tokio::test]
+async fn autosave_and_exit_persist_proxy_intruder_collaborator_organizer_and_tools() {
+    use kibo::intruder::attack_file::{ColumnType, SavedAttack, SavedResult};
+    use kibo::oast::interaction::Interaction as LiveInteraction;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("full-engagement.osrust");
+
+    let mut app = App::default();
+    Project::default().create(&path).unwrap();
+    app.project_file = Some(path.clone());
+    app.projects.record(&path);
+
+    // 1. Proxy HTTP history + Organizer collection & copy
+    let har = Project::from_har(
+        br#"{"log":{"entries":[{"request":{"method":"POST","url":"https://target.example/api/login"},"response":{"status":200}}]}}"#,
+    )
+    .unwrap();
+    let entry = har.entries[0].clone();
+    app.project.entries.push(entry.clone());
+    app.project.organizer_collections.push("Auth flows".into());
+    app.project.organizer_copies.push(entry);
+
+    // 2. Repeater draft
+    app.project.drafts.push("GET /admin HTTP/1.1\r\nHost: target.example\r\n\r\n".into());
+
+    // 3. Collaborator live interaction (polled during session)
+    app.tools.collaborator.seed_live(vec![LiveInteraction::new(
+        "dns",
+        "abc123.oast.example",
+        "203.0.113.10",
+        "2026-12-25T03:00:00Z",
+        "QUERY A abc123.oast.example",
+        "NOERROR",
+        "A",
+    )]);
+
+    // 4. Intruder retained attack result
+    let saved_attack = SavedAttack {
+        title: "Login fuzz".into(),
+        extra_columns: vec!["Token".into()],
+        extra_types: vec![ColumnType::String],
+        results: vec![SavedResult {
+            number: 1,
+            payload: Some("admin".into()),
+            service: None,
+            request: None,
+            response: None,
+            status: 200,
+            length: 42,
+            millis: 15,
+            sent_at: 1000,
+            first_byte: 5,
+            error: String::new(),
+            extra: vec![],
+            comment: "interesting".into(),
+        }],
+    };
+    let retained = crate::tools::attack_results::Results::from_saved(
+        1,
+        "Login fuzz".into(),
+        saved_attack,
+        &app.settings.store.current,
+    );
+    app.attack_runs.retained.push(retained);
+    app.mark_dirty();
+
+    // Auto-save tick writes everything to disk and clears dirty
+    let task = app.update(M::AutoSaveTick);
+    complete_file_task(&mut app, task).await;
+    assert!(!app.dirty, "auto-save must clear dirty when revision matches");
+
+    // Reopen into a fresh App and verify all tool data is restored
+    let reloaded = Project::load(&path).unwrap();
+    let mut restored = App::default();
+    restored.replace(reloaded, "full-engagement".into());
+    assert_eq!(restored.project.entries.len(), 1);
+    assert_eq!(restored.project.entries[0].url.as_str(), "https://target.example/api/login");
+    assert_eq!(restored.project.organizer_collections, vec!["Auth flows"]);
+    assert_eq!(restored.project.organizer_copies.len(), 1);
+    assert_eq!(restored.project.drafts.len(), 1);
+    assert_eq!(restored.project.interactions.len(), 1);
+    assert_eq!(restored.project.interactions[0].full_id, "abc123.oast.example");
+    assert_eq!(restored.attack_runs.retained.len(), 1);
+    assert_eq!(restored.attack_runs.retained[0].title, "Login fuzz");
+    assert_eq!(restored.attack_runs.retained[0].rows.len(), 1);
+    assert_eq!(restored.attack_runs.retained[0].rows[0].comment, "interesting");
+
+    // Second auto-save must not duplicate live Collaborator interactions
+    app.project.drafts.push("GET /v2 HTTP/1.1\r\nHost: target.example\r\n\r\n".into());
+    app.mark_dirty();
+    let exit_task = app.finish_session();
+    complete_file_task(&mut app, exit_task).await;
+    let after_exit = Project::load(&path).unwrap();
+    assert_eq!(after_exit.drafts.len(), 2, "finish_session must flush dirty disk project before exit");
+    assert_eq!(after_exit.interactions.len(), 1, "live Collaborator interactions must not duplicate");
+}
+
+#[tokio::test]
+async fn direct_save_writes_active_osrust_without_opening_picker() {
+    use crate::files::{FileAction, ProjectFilePhase};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("direct.osrust");
+    Project::default().create(&path).unwrap();
+
+    let mut app = App::default();
+    app.project_file = Some(path.clone());
+    app.projects.record(&path);
+    app.project.drafts.push("Direct save draft".into());
+    app.mark_dirty();
+
+    let task = app.update(M::File(FileAction::Save));
+    assert_eq!(app.project_file_phase, ProjectFilePhase::Writing);
+    complete_file_task(&mut app, task).await;
+
+    assert!(!app.dirty);
+    let saved = Project::load(&path).unwrap();
+    assert_eq!(saved.drafts, vec!["Direct save draft"]);
+}

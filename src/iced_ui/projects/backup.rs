@@ -218,13 +218,22 @@ impl App {
             Event::Tick(t) if !b.due(*opts, t) => (),
             Event::Now | Event::Tick(_) => {
                 let scoped = opts.scoped;
-                let mut snapshot = manage::Options::backup(&self.project, scoped);
                 let prior = b.owned.clone();
                 let source = path.clone();
                 b.started = Instant::now();
                 b.running = true;
                 b.changed = false;
+                if !scoped && self.dirty {
+                    self.sync_intruder_project();
+                }
+                let mut snapshot = manage::Options::backup(&self.project, scoped);
                 if !scoped {
+                    if self.dirty {
+                        snapshot.proxy_history = self.traffic.proxy_history.clone();
+                        snapshot.tasks.clone_from(&self.tasks);
+                    }
+                    snapshot.intruder_results = self.snapshot_intruder_results();
+                    self.merge_live_collaborator_into(&mut snapshot);
                     self.capture_dashboard_view(&mut snapshot);
                 }
                 return Task::perform(
@@ -250,6 +259,16 @@ impl App {
     pub(crate) fn finish_session(&mut self) -> Task<M> {
         self.stop_auto_scan();
         self.settings.close_engine_status();
+        if self.auto_saving {
+            self.auto_save_exiting = true;
+            return Task::none();
+        }
+        if self.auto_save_target().is_some() {
+            let _ = self.collect_listener_history();
+            if self.dirty {
+                return self.run_auto_save(true);
+            }
+        }
         let b = &mut self.projects.backup;
         if b.running {
             b.exiting = true;

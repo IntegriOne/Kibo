@@ -316,12 +316,18 @@ impl Tree {
             } else if let Some((method, query)) = &row.node.variant {
                 content = content.push(method_pill(method, muted));
                 let suffix = query.as_ref().map_or_else(String::new, |q| format!("?{q}"));
-                let detail = if self.flat {
+                let raw_detail = if self.flat {
                     format!("{}{suffix}", row.node.path)
                 } else if suffix.is_empty() {
                     "/".to_owned()
                 } else {
                     suffix
+                };
+                let detail = if raw_detail.chars().count() > 36 {
+                    let short: String = raw_detail.chars().take(35).collect();
+                    format!("{short}…")
+                } else {
+                    raw_detail
                 };
                 let caption = label(detail).size(12.5).wrapping(text::Wrapping::None);
                 let caption = if muted {
@@ -636,7 +642,7 @@ impl App {
     }
     pub(super) fn site_widths(&self) -> (f32, Option<f32>) {
         let w = self.width / self.zoom;
-        let issues = self.traffic.tree.show_issues.unwrap_or(w >= 1150.);
+        let issues = self.traffic.tree.show_issues.unwrap_or(w >= 1600.);
         self.traffic.sizes.sites(w, issues)
     }
 

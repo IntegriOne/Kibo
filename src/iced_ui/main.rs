@@ -542,6 +542,12 @@ enum Message {
     RefreshSearch,
     File(FileAction),
     ProjectSave(files::SaveEvent),
+    AutoSaveTick,
+    AutoSaveFinished {
+        path: std::path::PathBuf,
+        revision: u64,
+        result: std::result::Result<(), String>,
+    },
     ProjectSettingsSaved(String),
     ProjectSettingsLoaded(settings::ProjectSettingsLoadResult),
     ProjectOpen(files::OpenEvent),
@@ -959,6 +965,8 @@ struct App {
     map_windows: std::collections::HashMap<window::Id, map_compare::Window>,
     projects: projects::State,
     project_file_phase: files::ProjectFilePhase,
+    auto_saving: bool,
+    auto_save_exiting: bool,
     report: Option<Box<report::Wizard>>,
     project: Project,
     name: String,
@@ -1050,6 +1058,8 @@ impl Default for App {
             map_windows: Default::default(),
             projects: Default::default(),
             project_file_phase: Default::default(),
+            auto_saving: false,
+            auto_save_exiting: false,
             report: None,
             project: Project::default(),
             name: "Temporary Project".into(),
@@ -1254,6 +1264,7 @@ impl App {
             },
             self.attack_runs.subscription(),
             self.footer_subscription(),
+            self.auto_save_timer(),
             self.backup_timer(),
             freeze,
             window::close_requests().map(Message::Close),
@@ -1412,6 +1423,7 @@ impl App {
             && !matches!(
                 message,
                 Message::ProjectSave(_)
+                    | Message::AutoSaveFinished { .. }
                     | Message::ProjectOpen(_)
                     | Message::TrafficImport(_)
                     | Message::Project(projects::Event::Browsed(..))
@@ -2133,6 +2145,12 @@ impl App {
                 }
             }
             M::ProjectSave(event) => return self.project_save_event(event),
+            M::AutoSaveTick => return self.run_auto_save(false),
+            M::AutoSaveFinished {
+                path,
+                revision,
+                result,
+            } => return self.auto_save_finished(path, revision, result),
             M::ProjectOpen(event) => return self.project_open_event(event),
             M::TrafficImport(result) => self.traffic_import_finished(result),
             M::File(FileAction::Open) => {
@@ -2145,6 +2163,16 @@ impl App {
                 });
             }
             M::File(FileAction::Save) => {
+                self.popup = None;
+                if let Some(path) = self.auto_save_target() {
+                    return self.save_direct_or_confirm(path);
+                }
+                let dialog = self.projects.save_dialog();
+                return self.pick_project_save(async move {
+                    dialog.save_file().await.map(|file| file.path().to_owned())
+                });
+            }
+            M::File(FileAction::SaveAs) => {
                 self.popup = None;
                 let dialog = self.projects.save_dialog();
                 return self.pick_project_save(async move {

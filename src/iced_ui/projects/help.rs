@@ -231,7 +231,7 @@ impl App {
                             row![
                                 space().width(Fill),
                                 btn("Cancel", M::Dismiss),
-                                primary("Save as…", M::File(FileAction::Save))
+                                primary("Save as…", M::File(FileAction::SaveAs))
                             ]
                             .spacing(8),
                         );

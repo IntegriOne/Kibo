@@ -184,10 +184,12 @@ impl canvas::Program<M> for Divider {
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let hot = drag.is_some() || cursor.is_over(bounds);
+        let thick = if hot { 2. } else { 1. };
+        let offset = if hot { 1.5 } else { 2. };
         let (origin, size) = if self.horizontal {
-            (Point::new(0., 2.), Size::new(bounds.width, 1.))
+            (Point::new(0., offset), Size::new(bounds.width, thick))
         } else {
-            (Point::new(2., 0.), Size::new(1., bounds.height))
+            (Point::new(offset, 0.), Size::new(thick, bounds.height))
         };
         frame.fill_rectangle(origin, size, surface(theme, if hot { ACCENT } else { LINE }));
         vec![frame.into_geometry()]

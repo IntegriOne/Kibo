@@ -1052,7 +1052,7 @@ impl App {
                 .push(label(
                     "This project is in memory. Save it to disk to enable backups.",
                 ))
-                .push(btn("Save project as…", M::File(FileAction::Save)));
+                .push(btn("Save project as…", M::File(FileAction::SaveAs)));
         } else {
             if state.invalid_minutes.is_some() {
                 form = form.push(

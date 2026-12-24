@@ -111,6 +111,7 @@ pub enum FileAction {
     New,
     Open,
     Save,
+    SaveAs,
     Traffic,
     Issues,
     Interactions,
@@ -171,6 +172,7 @@ impl App {
         next.settings.close_project_settings();
         next.projects.clear_form();
         next.restore_intruder();
+        next.restore_intruder_results();
         if !next.project.tasks.is_empty() {
             next.tasks.clone_from(&next.project.tasks);
         } else if next.project.task_counter == 0 {
@@ -490,10 +492,56 @@ impl App {
         }
     }
 
+    /// Merge live Collaborator session interactions into `project.interactions`
+    /// without duplicating entries already archived in the project.
+    pub(crate) fn merge_live_collaborator_into(&self, project: &mut Project) {
+        let live = self.tools.collaborator.live();
+        if live.is_empty() {
+            return;
+        }
+        let mut seen: std::collections::HashSet<(String, String, String, String, String)> = project
+            .interactions
+            .iter()
+            .map(|i| {
+                (
+                    i.protocol.clone(),
+                    i.full_id.clone(),
+                    i.remote_address.clone(),
+                    i.timestamp.clone(),
+                    i.raw_request.clone(),
+                )
+            })
+            .collect();
+        for item in live {
+            let key = (
+                item.protocol.clone(),
+                item.full_id.clone(),
+                item.remote_address.clone(),
+                item.timestamp.clone(),
+                item.raw_request.clone(),
+            );
+            if seen.insert(key) {
+                project.interactions.push(kibo::collaborator::Interaction {
+                    protocol: item.protocol.clone(),
+                    full_id: item.full_id.clone(),
+                    remote_address: item.remote_address.clone(),
+                    timestamp: item.timestamp.clone(),
+                    raw_request: item.raw_request.clone(),
+                    raw_response: item.raw_response.clone(),
+                    query_type: item.query_type.clone(),
+                });
+            }
+        }
+    }
+
     fn prepare_save_snapshot(&mut self, include: bool) -> SaveSnapshot {
         self.sync_intruder_project();
         let revision = self.project_revision;
         let mut project = self.project.clone();
+        project.proxy_history = self.traffic.proxy_history.clone();
+        project.tasks.clone_from(&self.tasks);
+        project.intruder_results = self.snapshot_intruder_results();
+        self.merge_live_collaborator_into(&mut project);
         self.settings.capture_interception(&mut project);
         self.capture_dashboard_view(&mut project);
         let copies = Arc::new(if include {
@@ -506,6 +554,116 @@ impl App {
             project,
             copies,
         }
+    }
+
+    /// Active `.osrust` disk project path eligible for direct save and auto-save.
+    /// Excludes Temporary Projects (`None`) and recovered `.bak` files.
+    pub(crate) fn auto_save_target(&self) -> Option<PathBuf> {
+        self.project_file.as_ref().and_then(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("osrust"))
+                .then(|| path.clone())
+        })
+    }
+
+    pub(crate) fn auto_save_timer(&self) -> iced::Subscription<Message> {
+        if self.auto_save_target().is_some()
+            && self.dirty
+            && !self.auto_saving
+            && self.project_file_phase == ProjectFilePhase::Idle
+        {
+            iced::time::every(std::time::Duration::from_secs(10)).map(|_| Message::AutoSaveTick)
+        } else {
+            iced::Subscription::none()
+        }
+    }
+
+    pub(crate) fn run_auto_save(&mut self, exiting: bool) -> Task<Message> {
+        let Some(path) = self.auto_save_target() else {
+            return Task::none();
+        };
+        if self.auto_saving || self.project_file_phase != ProjectFilePhase::Idle {
+            if exiting && self.auto_saving {
+                self.auto_save_exiting = true;
+            }
+            return Task::none();
+        }
+        if !self.dirty {
+            return Task::none();
+        }
+        let history = self.collect_listener_history();
+        let snapshot = self.prepare_save_snapshot(false);
+        let revision = snapshot.revision;
+        self.auto_saving = true;
+        if exiting {
+            self.auto_save_exiting = true;
+        }
+        let save_path = path.clone();
+        let save = Task::perform(
+            async move {
+                kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "ui-project-autosave",
+                    move || {
+                        snapshot
+                            .project
+                            .save(&save_path)
+                            .map_err(|err| err.to_string())
+                    },
+                )
+                .await
+                .map_err(|err| format!("Could not auto-save project: {err}"))?
+            },
+            move |result| Message::AutoSaveFinished {
+                path: path.clone(),
+                revision,
+                result,
+            },
+        );
+        Task::batch([save, history])
+    }
+
+    pub(crate) fn auto_save_finished(
+        &mut self,
+        path: PathBuf,
+        revision: u64,
+        result: std::result::Result<(), String>,
+    ) -> Task<Message> {
+        self.auto_saving = false;
+        let same_project = self.project_file.as_deref() == Some(path.as_path());
+        let ok = result.is_ok();
+        if same_project {
+            match result {
+                Ok(()) => {
+                    if self.project_revision == revision {
+                        self.dirty = false;
+                    }
+                }
+                Err(err) => {
+                    self.events.record(Activity::FileActionFailed);
+                    self.status = format!("Auto-save failed: {err}");
+                }
+            }
+        }
+        if self.auto_save_exiting {
+            self.auto_save_exiting = false;
+            if ok || !same_project {
+                return self.finish_session();
+            }
+        }
+        Task::none()
+    }
+
+    pub(super) fn save_direct_or_confirm(&mut self, path: PathBuf) -> Task<Message> {
+        if self.project_file_phase != ProjectFilePhase::Idle {
+            return Task::none();
+        }
+        if self.has_archived_intercept_edits() {
+            self.project_file_phase = ProjectFilePhase::ConfirmEdits(path);
+            self.popup = Some(Popup::Intercept(traffic::intercept::Menu::SaveEdits));
+            return Task::none();
+        }
+        self.write_project(path, false)
     }
 
     fn write_project(&mut self, path: PathBuf, include: bool) -> Task<Message> {
@@ -742,8 +900,10 @@ impl App {
                 .save_file()
         };
         let path = match act {
-            New | Open | Save | Traffic | AttackOpenSaved | Csv | SelectedCsv | HistoryItem(_)
-            | Xml | SelectedXml | HistoryXml(_) | Har | SelectedHar => unreachable!(),
+            New | Open | Save | SaveAs | Traffic | AttackOpenSaved | Csv | SelectedCsv
+            | HistoryItem(_) | Xml | SelectedXml | HistoryXml(_) | Har | SelectedHar => {
+                unreachable!()
+            }
             AttackSaveConfig => save("intruder-attack-config.properties"),
             AttackLoadConfig => dlg
                 .add_filter("Intruder attack config", &["properties", "json"])
@@ -758,8 +918,10 @@ impl App {
         };
         let Some(path) = path else { return Ok(()) };
         let activity = match act {
-            New | Open | Save | Traffic | AttackOpenSaved | Csv | SelectedCsv | HistoryItem(_)
-            | Xml | SelectedXml | HistoryXml(_) | Har | SelectedHar => unreachable!(),
+            New | Open | Save | SaveAs | Traffic | AttackOpenSaved | Csv | SelectedCsv
+            | HistoryItem(_) | Xml | SelectedXml | HistoryXml(_) | Har | SelectedHar => {
+                unreachable!()
+            }
             AttackSaveConfig => {
                 let text = self.tools.workspace.config_text();
                 kibo::save_local(&path, text.as_bytes())?;

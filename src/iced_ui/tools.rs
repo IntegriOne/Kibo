@@ -154,8 +154,12 @@ impl App {
             E::Collab(event) => {
                 let refilter = matches!(event, collaborator::Event::Protocol(_));
                 let reset_rows = matches!(event, collaborator::Event::Clear);
+                let live_before = self.tools.collaborator.live_len();
                 let options = self.settings.store.current.collaborator_options();
                 let task = self.tools.collaborator.update(event, options);
+                if self.tools.collaborator.live_len() > live_before {
+                    self.mark_dirty();
+                }
                 if reset_rows {
                     self.tools.interaction_rows = InteractionRows::default();
                 }

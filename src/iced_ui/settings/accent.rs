@@ -272,7 +272,7 @@ impl canvas::Program<M> for Area<'_> {
 
 fn sample(color: Color, dark: bool) -> View<'static> {
     let (bg, ink, line) = if dark {
-        (DARK_BG, DARK_INK, Color::from_rgb8(0x43, 0x3C, 0x35))
+        (DARK_BG, DARK_INK, Color::from_rgb8(0x35, 0x30, 0x2B))
     } else {
         (BG, INK, LINE)
     };

@@ -20,28 +20,28 @@ const ACCENT_DARK_HOVER: Color = Color::from_rgb8(0xF6, 0xEC, 0xDC);
 pub const BG: Color = Color::from_rgb8(0xFA, 0xF8, 0xF4);
 /// Structural light-mode chrome (`#EDE8DF`, warm linen).
 pub const HEAD: Color = Color::from_rgb8(0xED, 0xE8, 0xDF);
-/// Warm hairline border/divider (`#D6CEC2`).
-pub const LINE: Color = Color::from_rgb8(0xD6, 0xCE, 0xC2);
+/// Warm hairline border/divider (`#DFD8CD`).
+pub const LINE: Color = Color::from_rgb8(0xDF, 0xD8, 0xCD);
 /// Subtle sand-stone row selection/hover (`#E6DDD0`).
 pub const SELECTED: Color = Color::from_rgb8(0xE6, 0xDD, 0xD0);
 /// Elevated card/input surface in light mode (`#FFFFFF`).
 pub const WHITE: Color = Color::WHITE;
 pub const CLEAR: Color = Color::TRANSPARENT;
-/// Deep warm charcoal reading canvas (`#1F1C19`) in dark mode.
-pub const DARK_BG: Color = Color::from_rgb8(0x1F, 0x1C, 0x19);
-/// Elevated dark card/input surface (`#27231F`).
-const DARK_CARD: Color = Color::from_rgb8(0x27, 0x23, 0x1F);
-/// Structural dark-mode chrome (`#2F2A25`, warm slate).
-const DARK_HEAD: Color = Color::from_rgb8(0x2F, 0x2A, 0x25);
-/// Dark-mode hairline border (`#433C35`).
-const DARK_LINE: Color = Color::from_rgb8(0x43, 0x3C, 0x35);
-/// Dark-mode selection/hover (`#3B332A`, warm umber).
-const DARK_SELECTED: Color = Color::from_rgb8(0x3B, 0x33, 0x2A);
+/// Deep warm obsidian reading canvas (`#1A1816`) in dark mode.
+pub const DARK_BG: Color = Color::from_rgb8(0x1A, 0x18, 0x16);
+/// Elevated dark card/input surface (`#221F1C`).
+const DARK_CARD: Color = Color::from_rgb8(0x22, 0x1F, 0x1C);
+/// Structural dark-mode chrome (`#2A2622`, warm slate).
+const DARK_HEAD: Color = Color::from_rgb8(0x2A, 0x26, 0x22);
+/// Soft dark-mode hairline border (`#35302B`).
+const DARK_LINE: Color = Color::from_rgb8(0x35, 0x30, 0x2B);
+/// Dark-mode selection/hover (`#342E27`, warm umber).
+const DARK_SELECTED: Color = Color::from_rgb8(0x34, 0x2E, 0x27);
 /// Primary dark-mode reading ink (`#E8E2D8`).
 pub const DARK_INK: Color = Color::from_rgb8(0xE8, 0xE2, 0xD8);
 /// Secondary muted ink matched to the warm palette.
 const MUTED_LIGHT: Color = Color::from_rgb8(0x5E, 0x53, 0x48);
-const MUTED_DARK: Color = Color::from_rgb8(0xA6, 0x9D, 0x91);
+const MUTED_DARK: Color = Color::from_rgb8(0x9E, 0x95, 0x8A);
 
 fn logo_handle(size: u32) -> image::Handle {
     use std::sync::LazyLock;
@@ -69,8 +69,12 @@ fn logo_handle(size: u32) -> image::Handle {
 pub(super) fn app_logo(size: u32) -> View<'static> {
     // The supplied Kibo mark is black with a transparent background.
     container(image(logo_handle(size)).width(size).height(size))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(WHITE)),
+        .style(move |theme: &iced::Theme| container::Style {
+            background: Some(Background::Color(if theme.extended_palette().is_dark {
+                DARK_INK
+            } else {
+                WHITE
+            })),
             border: Border::default().rounded(size as f32 * 0.14),
             ..Default::default()
         })

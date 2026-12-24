@@ -1446,19 +1446,15 @@ impl Pane {
                                 .size(self.style.number_size(self.prefs.editor_size as f32))
                                 .line_height(text::LineHeight::Absolute(self.row_height().into()))
                                 .color(if self.prefs.dark {
-                                    Color::from_rgb8(138, 138, 138)
+                                    Color::from_rgb8(126, 119, 110)
                                 } else {
-                                    Color::from_rgb8(120, 120, 120)
+                                    Color::from_rgb8(140, 132, 122)
                                 }),
                         )
                         .align_right(rule_x)
-                        .padding(iced::Padding::ZERO.right(4)),
+                        .padding(iced::Padding::ZERO.right(6)),
                     )
-                    .push(if wrap {
-                        space().width(1).into()
-                    } else {
-                        vline()
-                    })
+                    .push(vline())
                     .push(space().width(self.style.gap()));
             }
             let text = rich_text(self.spans(line.range.clone()))

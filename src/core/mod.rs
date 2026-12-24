@@ -229,6 +229,9 @@ pub struct Project {
     /// Keep Intruder tab numbering above any restored numeric title.
     #[serde(default)]
     pub intruder_counter: usize,
+    /// Open and retained Intruder attack results saved with the project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intruder_results: Vec<crate::intruder::attack_file::SavedAttack>,
     /// Dashboard tasks persisted with this project, each keyed by its monotonic ID.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<crate::core::scan_task::DashboardTask>,

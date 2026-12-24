@@ -96,6 +96,14 @@ impl Options {
                 result
                     .organizer_collections
                     .clone_from(&p.organizer_collections);
+                result.organizer_copies.clone_from(&p.organizer_copies);
+            }
+            if self.history {
+                result.intruder_tabs.clone_from(&p.intruder_tabs);
+                result.intruder_counter = p.intruder_counter;
+                result.intruder_results.clone_from(&p.intruder_results);
+                result.tasks.clone_from(&p.tasks);
+                result.task_counter = p.task_counter;
             }
             if self.findings {
                 result.issues.clone_from(&p.issues);
@@ -302,7 +310,7 @@ impl App {
                     row![
                         space().width(Fill),
                         btn("Cancel", M::Dismiss),
-                        primary("Save as...", M::File(FileAction::Save))
+                        primary("Save as...", M::File(FileAction::SaveAs))
                     ]
                     .spacing(8)
                 ]

@@ -56,7 +56,7 @@ const MAX_ROWS: usize = 5_000_000;
 const MAX_BLOB: usize = 256 * 1024 * 1024;
 const MAX_TEXT: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColumnType {
     String,
     Integer,
@@ -85,7 +85,7 @@ impl ColumnType {
 }
 
 /// Deserialized `.otattack` archive.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedAttack {
     pub title: String,
     pub extra_columns: Vec<String>,
