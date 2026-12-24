@@ -1,30 +1,18 @@
 diff --git a/src/iced_ui/chat/tests.rs b/src/iced_ui/chat/tests.rs
-index 2f19187..cedbb4b 100644
+index cedbb4b..1c111d7 100644
 --- a/src/iced_ui/chat/tests.rs
 +++ b/src/iced_ui/chat/tests.rs
-@@ -429,7 +429,15 @@ fn chat_layout_responsive_pages() {
-             let mut layout = TestLayout::default();
-             ui.operate(&renderer, &mut layout);
-             let bounds = iced::Rectangle::with_size(size);
--            for name in ["Chat", "Provider", "+ New", anchor] {
-+            let compact = dock || width < 730;
-+            let expected: &[&str] = if compact {
-+                &["+ New", anchor]
-+            } else if width >= 950 {
-+                &["Chat", "Provider", "Prompts", "Memory & skills", "+ New", anchor]
-+            } else {
-+                &["Chat", "Provider", "+ New", anchor]
-+            };
-+            for &name in expected {
-                 let point = layout.point(name, 0);
-                 assert!(
-                     bounds.contains(point),
-@@ -3000,7 +3008,7 @@ fn set_http_and_websocket_to_repeater_dock_agent_chat_on_left() {
-         "docked chat Send button should sit on the right, got x={}",
-         layout.point("Send", 1).x
-     );
--    assert!(layout.has_text("Provider"));
-+    assert!(layout.has_text("Expand"));
+@@ -2499,7 +2499,11 @@ fn orchestrator_status_lifecycle_activity_card_and_per_provider_page() {
  
-     // Verify Intruder and Dashboard also keep docked chat on the right.
-     app.go(Tab::Intruder, 0);
+     // Full Agent Activity card remains available on the Goals page.
+     act(&mut app, A::Page(Page::Goals));
+-    let goals_layout = TestLayout::window(&app, app.main_window);
++    let goals_layout = TestLayout::window_sized(
++        &app,
++        app.main_window,
++        iced::Size::new(1280., 1200.),
++    );
+     assert!(goals_layout.has_text("Agent Activity"));
+     assert!(goals_layout.has_text("Ready — press Send"));
+     act(&mut app, A::Page(Page::Chat));
+     

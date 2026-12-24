@@ -2499,7 +2499,11 @@ fn orchestrator_status_lifecycle_activity_card_and_per_provider_page() {
 
     // Full Agent Activity card remains available on the Goals page.
     act(&mut app, A::Page(Page::Goals));
-    let goals_layout = TestLayout::window(&app, app.main_window);
+    let goals_layout = TestLayout::window_sized(
+        &app,
+        app.main_window,
+        iced::Size::new(1280., 1200.),
+    );
     assert!(goals_layout.has_text("Agent Activity"));
     assert!(goals_layout.has_text("Ready — press Send"));
     act(&mut app, A::Page(Page::Chat));
