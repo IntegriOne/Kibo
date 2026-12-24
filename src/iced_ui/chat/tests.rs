@@ -429,7 +429,15 @@ fn chat_layout_responsive_pages() {
             let mut layout = TestLayout::default();
             ui.operate(&renderer, &mut layout);
             let bounds = iced::Rectangle::with_size(size);
-            for name in ["Chat", "Provider", "+ New", anchor] {
+            let compact = dock || width < 730;
+            let expected: &[&str] = if compact {
+                &["+ New", anchor]
+            } else if width >= 950 {
+                &["Chat", "Provider", "Prompts", "Memory & skills", "+ New", anchor]
+            } else {
+                &["Chat", "Provider", "+ New", anchor]
+            };
+            for &name in expected {
                 let point = layout.point(name, 0);
                 assert!(
                     bounds.contains(point),
@@ -3000,7 +3008,7 @@ fn set_http_and_websocket_to_repeater_dock_agent_chat_on_left() {
         "docked chat Send button should sit on the right, got x={}",
         layout.point("Send", 1).x
     );
-    assert!(layout.has_text("Provider"));
+    assert!(layout.has_text("Expand"));
 
     // Verify Intruder and Dashboard also keep docked chat on the right.
     app.go(Tab::Intruder, 0);
