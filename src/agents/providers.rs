@@ -164,6 +164,14 @@ pub enum StreamDelta {
 /// Provider refused the request because the account hit its rate limit
 /// (per-minute, per-5-hour or weekly windows). Retried with backoff.
 pub const RATE_LIMITED: &str = "Provider rate limit reached. Try again later.";
+/// Provider returned a transient server overload/gateway error (502/503/504/529).
+pub const TRANSIENT_ERROR: &str = "Provider temporarily unavailable. Try again later.";
+/// Timeout for establishing TCP/TLS and receiving initial HTTP response headers.
+const CONNECT_HEADERS_TIMEOUT: Duration = Duration::from_secs(90);
+/// Idle timeout between consecutive SSE frames during streaming replies.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Timeout for reading a non-streaming response body.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(180);
 /// Backoff schedule (seconds) between rate-limit retry attempts.
 pub const RATE_LIMIT_DELAYS: &[u64] = &[5, 15, 45];
 /// Upper bound accepted for `max_output_tokens` across modern long-output models.
@@ -528,14 +536,12 @@ impl Call {
         mut delta: impl FnMut(StreamDelta),
     ) -> Result<Reply> {
         pace_request(&self.pacing_key(), REQUEST_PACING).await;
-        tokio::time::timeout(Duration::from_secs(180), self.connect(&mut delta, meter))
-            .await
-            .map_err(|_| "Request timed out.")?
+        self.connect(&mut delta, meter).await
     }
 
     /// Like [`Call::run_metered`], but retries the same request with backoff
-    /// when the provider answers 429, instead of failing the turn. `delays`
-    /// lists the wait seconds before each retry attempt.
+    /// when the provider answers 429 or transient 5xx before streaming starts.
+    /// `delays` lists the wait seconds before each retry attempt.
     pub async fn run_metered_retrying(
         self,
         meter: &mut Usage,
@@ -544,9 +550,20 @@ impl Call {
         mut on_retry: impl FnMut(usize, u64),
     ) -> Result<Reply> {
         for attempt in 0..=delays.len() {
-            let outcome = self.clone().run_metered(meter, &mut delta).await;
+            let mut emitted_delta = false;
+            let outcome = self
+                .clone()
+                .run_metered(meter, |ev| {
+                    emitted_delta = true;
+                    delta(ev);
+                })
+                .await;
             match outcome {
-                Err(e) if e == RATE_LIMITED && attempt < delays.len() => {
+                Err(e)
+                    if (e == RATE_LIMITED || e == TRANSIENT_ERROR)
+                        && !emitted_delta
+                        && attempt < delays.len() =>
+                {
                     let wait = delays[attempt];
                     on_retry(attempt + 1, wait);
                     tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -568,16 +585,21 @@ impl Call {
             .ok_or("Missing host.")?
             .trim_matches(['[', ']']);
         let port = self.url.port_or_known_default().ok_or("Missing port.")?;
-        let tcp = self.route.connect(host, port).await?;
+        let tcp = tokio::time::timeout(CONNECT_HEADERS_TIMEOUT, self.route.connect(host, port))
+            .await
+            .map_err(|_| "Request timed out.")??;
         if self.url.scheme() == "http" {
             return self.exchange(tcp, delta, meter).await;
         }
         let name = ServerName::try_from(host.to_owned()).map_err(|_| "Invalid TLS host.")?;
         let config = shared_tls_config()?;
-        let tls = TlsConnector::from(config)
-            .connect(name, tcp)
-            .await
-            .map_err(|_| "TLS verification failed.")?;
+        let tls = tokio::time::timeout(
+            CONNECT_HEADERS_TIMEOUT,
+            TlsConnector::from(config).connect(name, tcp),
+        )
+        .await
+        .map_err(|_| "Request timed out.")?
+        .map_err(|_| "TLS verification failed.")?;
         self.exchange(tls, delta, meter).await
     }
 
@@ -624,9 +646,9 @@ impl Call {
             .map_err(|_| "HTTP handshake failed.")?;
         // Drive the connection in this future so cancellation cannot leave a detached sender.
         let exchange = async {
-            let response = writer
-                .send_request(request)
+            let response = tokio::time::timeout(CONNECT_HEADERS_TIMEOUT, writer.send_request(request))
                 .await
+                .map_err(|_| "Request timed out.")?
                 .map_err(|_| "HTTP request failed.")?;
             let status = response.status();
             if status.is_redirection() {
@@ -645,16 +667,20 @@ impl Call {
                     }
                     401 | 403 => "Provider denied access. Check your account or API key.",
                     404 | 405 if self.method == "GET" => "Model discovery unavailable.",
+                    502 | 503 | 504 | 529 => TRANSIENT_ERROR,
                     _ => "Provider declined the request.",
                 });
             }
             // Only catalog requests have both a provider format and a GET method.
             if self.method == "GET" {
-                let bytes = Limited::new(response.into_body(), 2 * 1024 * 1024)
-                    .collect()
-                    .await
-                    .map_err(|_| "Invalid or oversized model list.")?
-                    .to_bytes();
+                let bytes = tokio::time::timeout(
+                    BODY_READ_TIMEOUT,
+                    Limited::new(response.into_body(), 4 * 1024 * 1024).collect(),
+                )
+                .await
+                .map_err(|_| "Request timed out.")?
+                .map_err(|_| "Invalid or oversized model list.")?
+                .to_bytes();
                 return String::from_utf8(bytes.to_vec())
                     .map(Reply::Text)
                     .map_err(|_| "Invalid model list.");
@@ -668,9 +694,12 @@ impl Call {
                     media.trim().eq_ignore_ascii_case("text/event-stream")
                 })
             {
-                let mut body = Limited::new(response.into_body(), 4 * 1024 * 1024);
+                let mut body = Limited::new(response.into_body(), 32 * 1024 * 1024);
                 let mut parser = Events::default();
-                while let Some(frame) = body.frame().await {
+                while let Some(frame) = tokio::time::timeout(STREAM_IDLE_TIMEOUT, body.frame())
+                    .await
+                    .map_err(|_| "Request timed out.")?
+                {
                     let frame = frame.map_err(|_| "Interrupted or oversized stream.")?;
                     if let Some(bytes) = frame.data_ref() {
                         parser.push(bytes, format, &self.key, delta)?;
@@ -690,11 +719,14 @@ impl Call {
                 *meter = parser.meter;
                 return parser.into_reply(&self.key);
             }
-            let bytes = Limited::new(response.into_body(), 2 * 1024 * 1024)
-                .collect()
-                .await
-                .map_err(|_| "Invalid or oversized reply.")?
-                .to_bytes();
+            let bytes = tokio::time::timeout(
+                BODY_READ_TIMEOUT,
+                Limited::new(response.into_body(), 8 * 1024 * 1024).collect(),
+            )
+            .await
+            .map_err(|_| "Request timed out.")?
+            .map_err(|_| "Invalid or oversized reply.")?
+            .to_bytes();
             let doc: Value =
                 serde_json::from_slice(&bytes).map_err(|_| "Invalid provider JSON.")?;
             meter.observe(&doc);

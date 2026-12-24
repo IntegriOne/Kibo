@@ -2486,11 +2486,11 @@ fn orchestrator_status_lifecycle_activity_card_and_per_provider_page() {
     // 2. Chat shows compact collapsed Goal dropdown above composer; toggling reveals goal details & controls.
     let collapsed = TestLayout::window(&app, app.main_window);
     assert!(!collapsed.has_text("Agent Activity"));
-    assert!(collapsed.has_text("◎ Goal >"));
+    assert!(collapsed.has_text("◎ Goal ▸"));
 
     act(&mut app, A::ToggleGoalDropdown);
     let expanded = TestLayout::window(&app, app.main_window);
-    assert!(expanded.has_text("◎ Goal ⌄"));
+    assert!(expanded.has_text("◎ Goal ▾"));
     assert!(expanded.has_text("Write product documentation"));
     assert!(expanded.has_text("Pause"));
     assert!(expanded.has_text("Cancel"));

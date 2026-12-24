@@ -133,8 +133,14 @@ fn navigation(current: Page, compact: bool, sidebar: bool, plain: bool) -> View<
                 style
             });
         tabs = tabs.push(picker);
+        return tabs.into();
     }
-    tabs.into()
+    scrollable(tabs)
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(2).scroller_width(2),
+        ))
+        .width(Fill)
+        .into()
 }
 
 struct TypingDots(iced::time::Instant);
@@ -358,7 +364,16 @@ fn thinking_block<'a>(
     let mut col =
         column![quiet_dyn(format!("{marker} {header}"), msg(A::ToggleThinking(turn)))].spacing(4);
     if open {
-        let body = paper(blocks.plain(thinking, 12.into(), Default::default()), BG)
+        let display_text = if live && thinking.len() > 4096 {
+            let mut start = thinking.len() - 4096;
+            while start < thinking.len() && !thinking.is_char_boundary(start) {
+                start += 1;
+            }
+            &thinking[start..]
+        } else {
+            thinking
+        };
+        let body = paper(blocks.plain(display_text, 12.into(), Default::default()), BG)
             .width(Fill)
             .padding([8, 10]);
         let content: View<'a> = if live {
@@ -1881,6 +1896,7 @@ impl Session {
             let mut reply = column![
                 row![
                     bold("Assistant").tone(ACCENT),
+                    space().width(Fill),
                     quiet("Copy", M::Copy(turn.output.clone()))
                 ]
                 .align_y(Center)

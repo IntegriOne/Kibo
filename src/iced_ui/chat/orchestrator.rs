@@ -581,16 +581,28 @@ impl Session {
         open: bool,
     ) -> Option<View<'_>> {
         let snap = self.activity_snapshot(cfg)?;
-        let arrow = if open { "⌄" } else { ">" };
-        let trigger_label = format!(
-            "◎ Goal {}  {} ({}/{})",
-            arrow,
-            snap.status.short_label(),
-            snap.done,
-            snap.total
-        );
+        let arrow = if open { "▾" } else { "▸" };
+        let short_title: String = snap.goal_title.chars().take(36).collect();
+        let trigger_label = if short_title.is_empty() {
+            format!(
+                "◎ Goal {}  {} ({}/{})",
+                arrow,
+                snap.status.short_label(),
+                snap.done,
+                snap.total
+            )
+        } else {
+            format!(
+                "◎ Goal {}  {} · {} ({}/{})",
+                arrow,
+                short_title,
+                snap.status.short_label(),
+                snap.done,
+                snap.total
+            )
+        };
 
-        let mut col = column![
+        let header = paper(
             row![
                 quiet_dyn(trigger_label, msg(A::ToggleGoalDropdown)),
                 space().width(Fill),
@@ -598,8 +610,12 @@ impl Session {
             ]
             .spacing(8)
             .align_y(Center),
-        ]
-        .spacing(4);
+            BG,
+        )
+        .padding([3, 8])
+        .width(Fill);
+
+        let mut col = column![header].spacing(4);
 
         if open {
             let mut body = column![bold(snap.goal_title.clone()).size(12)].spacing(4);

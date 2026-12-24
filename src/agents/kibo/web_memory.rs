@@ -3131,9 +3131,9 @@ pub fn fetch_web_assets_blocking(root: &Path, params: FetchAssetsParams) -> Resu
                     .min(wave.len());
                 let slots: Vec<Mutex<Option<FetchedOutcome>>> =
                     (0..wave.len()).map(|_| Mutex::new(None)).collect();
-                let pending: Mutex<VecDeque<usize>> =
-                    Mutex::new((0..wave.len()).collect());
-                let in_flight_host: Mutex<HashMap<String, usize>> = Mutex::new(HashMap::new());
+                let sched: Mutex<(VecDeque<usize>, HashMap<String, usize>)> =
+                    Mutex::new(((0..wave.len()).collect(), HashMap::new()));
+                let slot_ready = std::sync::Condvar::new();
                 let wave_ref = &wave;
                 let host_of = |i: usize| -> String {
                     Url::parse(&wave_ref[i].url)
@@ -3142,33 +3142,35 @@ pub fn fetch_web_assets_blocking(root: &Path, params: FetchAssetsParams) -> Resu
                         .unwrap_or_default()
                 };
                 let run_worker = || loop {
-                    let mut picked: Option<(usize, String)> = None;
-                    {
-                        let mut q = pending.lock().unwrap_or_else(|e| e.into_inner());
-                        if q.is_empty() {
-                            break;
+                    let (idx_i, host_key) = {
+                        let mut guard = sched.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if guard.0.is_empty() {
+                                return;
+                            }
+                            let next_pos = guard.0.iter().position(|&idx_i| {
+                                let h = host_of(idx_i);
+                                guard.1.get(&h).copied().unwrap_or(0) < MAX_WEB_FETCH_PER_HOST
+                            });
+                            if let Some(pos) = next_pos {
+                                let idx_i = guard.0.remove(pos).unwrap();
+                                let h = host_of(idx_i);
+                                *guard.1.entry(h.clone()).or_insert(0) += 1;
+                                break (idx_i, h);
+                            }
+                            let (g, _) = slot_ready
+                                .wait_timeout(guard, Duration::from_millis(50))
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = g;
                         }
-                        let mut hosts = in_flight_host.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(pos) = q.iter().position(|&idx_i| {
-                            let h = host_of(idx_i);
-                            hosts.get(&h).copied().unwrap_or(0) < MAX_WEB_FETCH_PER_HOST
-                        }) {
-                            let idx_i = q.remove(pos).unwrap();
-                            let h = host_of(idx_i);
-                            *hosts.entry(h.clone()).or_insert(0) += 1;
-                            picked = Some((idx_i, h));
-                        }
-                    }
-                    let Some((idx_i, host_key)) = picked else {
-                        std::thread::sleep(Duration::from_millis(5));
-                        continue;
                     };
                     let outcome = process_one(&wave_ref[idx_i]);
                     {
-                        let mut hosts = in_flight_host.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(c) = hosts.get_mut(&host_key) {
+                        let mut guard = sched.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(c) = guard.1.get_mut(&host_key) {
                             *c = c.saturating_sub(1);
                         }
+                        slot_ready.notify_all();
                     }
                     *slots[idx_i].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
                 };

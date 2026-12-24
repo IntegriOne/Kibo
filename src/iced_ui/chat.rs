@@ -869,6 +869,7 @@ impl State {
     fn show_chat(&mut self, index: usize) -> Task<M> {
         self.index = index;
         self.journal.renaming = None;
+        self.goal_dropdown_open = false;
         self.page = Page::Chat;
         self.attach_library();
         iced::widget::operation::snap_to(
@@ -2124,6 +2125,18 @@ impl Session {
 
     fn start(&mut self, job: Job) -> Task<M> {
         self.partial.clear();
+        if !matches!(
+            job,
+            Job::Models(_)
+                | Job::LocalModels(_)
+                | Job::Connect(..)
+                | Job::SignIn(..)
+                | Job::Export(_)
+                | Job::ExportNamed(..)
+        ) {
+            self.live_thinking_open = true;
+            self.live_tools_open = true;
+        }
         self.meter = Usage::default();
         self.status = match &job {
             Job::Models(_) | Job::LocalModels(_) => "Loading models...",
@@ -3136,6 +3149,7 @@ impl App {
             }
             A::New => {
                 state.journal.renaming = None;
+                state.goal_dropdown_open = false;
                 let prev = &state.sessions[state.index];
                 let profile = prev.profile.clone();
                 let mut next = Session::new(profile);

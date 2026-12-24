@@ -1,18 +1,410 @@
+
+diff --git a/src/agents/kibo/web_memory.rs b/src/agents/kibo/web_memory.rs
+index ffc2a60..ab720b8 100644
+--- a/src/agents/kibo/web_memory.rs
++++ b/src/agents/kibo/web_memory.rs
+@@ -3131,9 +3131,9 @@ pub fn fetch_web_assets_blocking(root: &Path, params: FetchAssetsParams) -> Resu
+                     .min(wave.len());
+                 let slots: Vec<Mutex<Option<FetchedOutcome>>> =
+                     (0..wave.len()).map(|_| Mutex::new(None)).collect();
+-                let pending: Mutex<VecDeque<usize>> =
+-                    Mutex::new((0..wave.len()).collect());
+-                let in_flight_host: Mutex<HashMap<String, usize>> = Mutex::new(HashMap::new());
++                let sched: Mutex<(VecDeque<usize>, HashMap<String, usize>)> =
++                    Mutex::new(((0..wave.len()).collect(), HashMap::new()));
++                let slot_ready = std::sync::Condvar::new();
+                 let wave_ref = &wave;
+                 let host_of = |i: usize| -> String {
+                     Url::parse(&wave_ref[i].url)
+@@ -3142,33 +3142,35 @@ pub fn fetch_web_assets_blocking(root: &Path, params: FetchAssetsParams) -> Resu
+                         .unwrap_or_default()
+                 };
+                 let run_worker = || loop {
+-                    let mut picked: Option<(usize, String)> = None;
+-                    {
+-                        let mut q = pending.lock().unwrap_or_else(|e| e.into_inner());
+-                        if q.is_empty() {
+-                            break;
+-                        }
+-                        let mut hosts = in_flight_host.lock().unwrap_or_else(|e| e.into_inner());
+-                        if let Some(pos) = q.iter().position(|&idx_i| {
+-                            let h = host_of(idx_i);
+-                            hosts.get(&h).copied().unwrap_or(0) < MAX_WEB_FETCH_PER_HOST
+-                        }) {
+-                            let idx_i = q.remove(pos).unwrap();
+-                            let h = host_of(idx_i);
+-                            *hosts.entry(h.clone()).or_insert(0) += 1;
+-                            picked = Some((idx_i, h));
++                    let (idx_i, host_key) = {
++                        let mut guard = sched.lock().unwrap_or_else(|e| e.into_inner());
++                        loop {
++                            if guard.0.is_empty() {
++                                return;
++                            }
++                            let next_pos = guard.0.iter().position(|&idx_i| {
++                                let h = host_of(idx_i);
++                                guard.1.get(&h).copied().unwrap_or(0) < MAX_WEB_FETCH_PER_HOST
++                            });
++                            if let Some(pos) = next_pos {
++                                let idx_i = guard.0.remove(pos).unwrap();
++                                let h = host_of(idx_i);
++                                *guard.1.entry(h.clone()).or_insert(0) += 1;
++                                break (idx_i, h);
++                            }
++                            let (g, _) = slot_ready
++                                .wait_timeout(guard, Duration::from_millis(50))
++                                .unwrap_or_else(|e| e.into_inner());
++                            guard = g;
+                         }
+-                    }
+-                    let Some((idx_i, host_key)) = picked else {
+-                        std::thread::sleep(Duration::from_millis(5));
+-                        continue;
+                     };
+                     let outcome = process_one(&wave_ref[idx_i]);
+                     {
+-                        let mut hosts = in_flight_host.lock().unwrap_or_else(|e| e.into_inner());
+-                        if let Some(c) = hosts.get_mut(&host_key) {
++                        let mut guard = sched.lock().unwrap_or_else(|e| e.into_inner());
++                        if let Some(c) = guard.1.get_mut(&host_key) {
+                             *c = c.saturating_sub(1);
+                         }
++                        slot_ready.notify_all();
+                     }
+                     *slots[idx_i].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                 };
+diff --git a/src/agents/providers.rs b/src/agents/providers.rs
+index a4cdbb1..4790358 100644
+--- a/src/agents/providers.rs
++++ b/src/agents/providers.rs
+@@ -164,6 +164,14 @@ pub enum StreamDelta {
+ /// Provider refused the request because the account hit its rate limit
+ /// (per-minute, per-5-hour or weekly windows). Retried with backoff.
+ pub const RATE_LIMITED: &str = "Provider rate limit reached. Try again later.";
++/// Provider returned a transient server overload/gateway error (502/503/504/529).
++pub const TRANSIENT_ERROR: &str = "Provider temporarily unavailable. Try again later.";
++/// Timeout for establishing TCP/TLS and receiving initial HTTP response headers.
++const CONNECT_HEADERS_TIMEOUT: Duration = Duration::from_secs(90);
++/// Idle timeout between consecutive SSE frames during streaming replies.
++const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
++/// Timeout for reading a non-streaming response body.
++const BODY_READ_TIMEOUT: Duration = Duration::from_secs(180);
+ /// Backoff schedule (seconds) between rate-limit retry attempts.
+ pub const RATE_LIMIT_DELAYS: &[u64] = &[5, 15, 45];
+ /// Upper bound accepted for `max_output_tokens` across modern long-output models.
+@@ -528,14 +536,12 @@ impl Call {
+         mut delta: impl FnMut(StreamDelta),
+     ) -> Result<Reply> {
+         pace_request(&self.pacing_key(), REQUEST_PACING).await;
+-        tokio::time::timeout(Duration::from_secs(180), self.connect(&mut delta, meter))
+-            .await
+-            .map_err(|_| "Request timed out.")?
++        self.connect(&mut delta, meter).await
+     }
+ 
+     /// Like [`Call::run_metered`], but retries the same request with backoff
+-    /// when the provider answers 429, instead of failing the turn. `delays`
+-    /// lists the wait seconds before each retry attempt.
++    /// when the provider answers 429 or transient 5xx before streaming starts.
++    /// `delays` lists the wait seconds before each retry attempt.
+     pub async fn run_metered_retrying(
+         self,
+         meter: &mut Usage,
+@@ -544,9 +550,20 @@ impl Call {
+         mut on_retry: impl FnMut(usize, u64),
+     ) -> Result<Reply> {
+         for attempt in 0..=delays.len() {
+-            let outcome = self.clone().run_metered(meter, &mut delta).await;
++            let mut emitted_delta = false;
++            let outcome = self
++                .clone()
++                .run_metered(meter, |ev| {
++                    emitted_delta = true;
++                    delta(ev);
++                })
++                .await;
+             match outcome {
+-                Err(e) if e == RATE_LIMITED && attempt < delays.len() => {
++                Err(e)
++                    if (e == RATE_LIMITED || e == TRANSIENT_ERROR)
++                        && !emitted_delta
++                        && attempt < delays.len() =>
++                {
+                     let wait = delays[attempt];
+                     on_retry(attempt + 1, wait);
+                     tokio::time::sleep(Duration::from_secs(wait)).await;
+@@ -568,16 +585,21 @@ impl Call {
+             .ok_or("Missing host.")?
+             .trim_matches(['[', ']']);
+         let port = self.url.port_or_known_default().ok_or("Missing port.")?;
+-        let tcp = self.route.connect(host, port).await?;
++        let tcp = tokio::time::timeout(CONNECT_HEADERS_TIMEOUT, self.route.connect(host, port))
++            .await
++            .map_err(|_| "Request timed out.")??;
+         if self.url.scheme() == "http" {
+             return self.exchange(tcp, delta, meter).await;
+         }
+         let name = ServerName::try_from(host.to_owned()).map_err(|_| "Invalid TLS host.")?;
+         let config = shared_tls_config()?;
+-        let tls = TlsConnector::from(config)
+-            .connect(name, tcp)
+-            .await
+-            .map_err(|_| "TLS verification failed.")?;
++        let tls = tokio::time::timeout(
++            CONNECT_HEADERS_TIMEOUT,
++            TlsConnector::from(config).connect(name, tcp),
++        )
++        .await
++        .map_err(|_| "Request timed out.")?
++        .map_err(|_| "TLS verification failed.")?;
+         self.exchange(tls, delta, meter).await
+     }
+ 
+@@ -624,9 +646,9 @@ impl Call {
+             .map_err(|_| "HTTP handshake failed.")?;
+         // Drive the connection in this future so cancellation cannot leave a detached sender.
+         let exchange = async {
+-            let response = writer
+-                .send_request(request)
++            let response = tokio::time::timeout(CONNECT_HEADERS_TIMEOUT, writer.send_request(request))
+                 .await
++                .map_err(|_| "Request timed out.")?
+                 .map_err(|_| "HTTP request failed.")?;
+             let status = response.status();
+             if status.is_redirection() {
+@@ -645,16 +667,20 @@ impl Call {
+                     }
+                     401 | 403 => "Provider denied access. Check your account or API key.",
+                     404 | 405 if self.method == "GET" => "Model discovery unavailable.",
++                    502 | 503 | 504 | 529 => TRANSIENT_ERROR,
+                     _ => "Provider declined the request.",
+                 });
+             }
+             // Only catalog requests have both a provider format and a GET method.
+             if self.method == "GET" {
+-                let bytes = Limited::new(response.into_body(), 2 * 1024 * 1024)
+-                    .collect()
+-                    .await
+-                    .map_err(|_| "Invalid or oversized model list.")?
+-                    .to_bytes();
++                let bytes = tokio::time::timeout(
++                    BODY_READ_TIMEOUT,
++                    Limited::new(response.into_body(), 4 * 1024 * 1024).collect(),
++                )
++                .await
++                .map_err(|_| "Request timed out.")?
++                .map_err(|_| "Invalid or oversized model list.")?
++                .to_bytes();
+                 return String::from_utf8(bytes.to_vec())
+                     .map(Reply::Text)
+                     .map_err(|_| "Invalid model list.");
+@@ -668,9 +694,12 @@ impl Call {
+                     media.trim().eq_ignore_ascii_case("text/event-stream")
+                 })
+             {
+-                let mut body = Limited::new(response.into_body(), 4 * 1024 * 1024);
++                let mut body = Limited::new(response.into_body(), 32 * 1024 * 1024);
+                 let mut parser = Events::default();
+-                while let Some(frame) = body.frame().await {
++                while let Some(frame) = tokio::time::timeout(STREAM_IDLE_TIMEOUT, body.frame())
++                    .await
++                    .map_err(|_| "Request timed out.")?
++                {
+                     let frame = frame.map_err(|_| "Interrupted or oversized stream.")?;
+                     if let Some(bytes) = frame.data_ref() {
+                         parser.push(bytes, format, &self.key, delta)?;
+@@ -690,11 +719,14 @@ impl Call {
+                 *meter = parser.meter;
+                 return parser.into_reply(&self.key);
+             }
+-            let bytes = Limited::new(response.into_body(), 2 * 1024 * 1024)
+-                .collect()
+-                .await
+-                .map_err(|_| "Invalid or oversized reply.")?
+-                .to_bytes();
++            let bytes = tokio::time::timeout(
++                BODY_READ_TIMEOUT,
++                Limited::new(response.into_body(), 8 * 1024 * 1024).collect(),
++            )
++            .await
++            .map_err(|_| "Request timed out.")?
++            .map_err(|_| "Invalid or oversized reply.")?
++            .to_bytes();
+             let doc: Value =
+                 serde_json::from_slice(&bytes).map_err(|_| "Invalid provider JSON.")?;
+             meter.observe(&doc);
+diff --git a/src/iced_ui/chat.rs b/src/iced_ui/chat.rs
+index d72c02a..c1a24bc 100644
+--- a/src/iced_ui/chat.rs
++++ b/src/iced_ui/chat.rs
+@@ -869,6 +869,7 @@ impl State {
+     fn show_chat(&mut self, index: usize) -> Task<M> {
+         self.index = index;
+         self.journal.renaming = None;
++        self.goal_dropdown_open = false;
+         self.page = Page::Chat;
+         self.attach_library();
+         iced::widget::operation::snap_to(
+@@ -2124,6 +2125,18 @@ impl Session {
+ 
+     fn start(&mut self, job: Job) -> Task<M> {
+         self.partial.clear();
++        if !matches!(
++            job,
++            Job::Models(_)
++                | Job::LocalModels(_)
++                | Job::Connect(..)
++                | Job::SignIn(..)
++                | Job::Export(_)
++                | Job::ExportNamed(..)
++        ) {
++            self.live_thinking_open = true;
++            self.live_tools_open = true;
++        }
+         self.meter = Usage::default();
+         self.status = match &job {
+             Job::Models(_) | Job::LocalModels(_) => "Loading models...",
+@@ -3136,6 +3149,7 @@ impl App {
+             }
+             A::New => {
+                 state.journal.renaming = None;
++                state.goal_dropdown_open = false;
+                 let prev = &state.sessions[state.index];
+                 let profile = prev.profile.clone();
+                 let mut next = Session::new(profile);
+diff --git a/src/iced_ui/chat/orchestrator.rs b/src/iced_ui/chat/orchestrator.rs
+index d29fc57..d6d8abe 100644
+--- a/src/iced_ui/chat/orchestrator.rs
++++ b/src/iced_ui/chat/orchestrator.rs
+@@ -581,16 +581,28 @@ impl Session {
+         open: bool,
+     ) -> Option<View<'_>> {
+         let snap = self.activity_snapshot(cfg)?;
+-        let arrow = if open { "⌄" } else { ">" };
+-        let trigger_label = format!(
+-            "◎ Goal {}  {} ({}/{})",
+-            arrow,
+-            snap.status.short_label(),
+-            snap.done,
+-            snap.total
+-        );
++        let arrow = if open { "▾" } else { "▸" };
++        let short_title: String = snap.goal_title.chars().take(36).collect();
++        let trigger_label = if short_title.is_empty() {
++            format!(
++                "◎ Goal {}  {} ({}/{})",
++                arrow,
++                snap.status.short_label(),
++                snap.done,
++                snap.total
++            )
++        } else {
++            format!(
++                "◎ Goal {}  {} · {} ({}/{})",
++                arrow,
++                short_title,
++                snap.status.short_label(),
++                snap.done,
++                snap.total
++            )
++        };
+ 
+-        let mut col = column![
++        let header = paper(
+             row![
+                 quiet_dyn(trigger_label, msg(A::ToggleGoalDropdown)),
+                 space().width(Fill),
+@@ -598,8 +610,12 @@ impl Session {
+             ]
+             .spacing(8)
+             .align_y(Center),
+-        ]
+-        .spacing(4);
++            BG,
++        )
++        .padding([3, 8])
++        .width(Fill);
++
++        let mut col = column![header].spacing(4);
+ 
+         if open {
+             let mut body = column![bold(snap.goal_title.clone()).size(12)].spacing(4);
+diff --git a/src/iced_ui/chat/pentest.rs b/src/iced_ui/chat/pentest.rs
+index 3a0abbd..c9e3b75 100644
+--- a/src/iced_ui/chat/pentest.rs
++++ b/src/iced_ui/chat/pentest.rs
+@@ -210,7 +210,9 @@ impl WorkflowStateStore {
+     pub(super) fn summary_line(&self) -> String {
+         let mut parts = Vec::new();
+         parts.push(format!("Phase: {}", self.phase.short_label()));
+-        if self.max_rounds > 0 {
++        if self.max_rounds == usize::MAX {
++            parts.push(format!("Round {}/∞", self.rounds_completed));
++        } else if self.max_rounds > 0 {
+             parts.push(format!("Round {}/{}", self.rounds_completed, self.max_rounds));
+         }
+         if self.tools_succeeded > 0 || self.tools_failed > 0 {
 diff --git a/src/iced_ui/chat/tests.rs b/src/iced_ui/chat/tests.rs
-index cedbb4b..1c111d7 100644
+index 1c111d7..c06b928 100644
 --- a/src/iced_ui/chat/tests.rs
 +++ b/src/iced_ui/chat/tests.rs
-@@ -2499,7 +2499,11 @@ fn orchestrator_status_lifecycle_activity_card_and_per_provider_page() {
+@@ -2486,11 +2486,11 @@ fn orchestrator_status_lifecycle_activity_card_and_per_provider_page() {
+     // 2. Chat shows compact collapsed Goal dropdown above composer; toggling reveals goal details & controls.
+     let collapsed = TestLayout::window(&app, app.main_window);
+     assert!(!collapsed.has_text("Agent Activity"));
+-    assert!(collapsed.has_text("◎ Goal >"));
++    assert!(collapsed.has_text("◎ Goal ▸"));
  
-     // Full Agent Activity card remains available on the Goals page.
-     act(&mut app, A::Page(Page::Goals));
--    let goals_layout = TestLayout::window(&app, app.main_window);
-+    let goals_layout = TestLayout::window_sized(
-+        &app,
-+        app.main_window,
-+        iced::Size::new(1280., 1200.),
-+    );
-     assert!(goals_layout.has_text("Agent Activity"));
-     assert!(goals_layout.has_text("Ready — press Send"));
-     act(&mut app, A::Page(Page::Chat));
-     
+     act(&mut app, A::ToggleGoalDropdown);
+     let expanded = TestLayout::window(&app, app.main_window);
+-    assert!(expanded.has_text("◎ Goal ⌄"));
++    assert!(expanded.has_text("◎ Goal ▾"));
+     assert!(expanded.has_text("Write product documentation"));
+     assert!(expanded.has_text("Pause"));
+     assert!(expanded.has_text("Cancel"));
+diff --git a/src/iced_ui/chat/view.rs b/src/iced_ui/chat/view.rs
+index f632a8a..91c1d2c 100644
+--- a/src/iced_ui/chat/view.rs
++++ b/src/iced_ui/chat/view.rs
+@@ -133,8 +133,14 @@ fn navigation(current: Page, compact: bool, sidebar: bool, plain: bool) -> View<
+                 style
+             });
+         tabs = tabs.push(picker);
++        return tabs.into();
+     }
+-    tabs.into()
++    scrollable(tabs)
++        .direction(scrollable::Direction::Horizontal(
++            scrollable::Scrollbar::new().width(2).scroller_width(2),
++        ))
++        .width(Fill)
++        .into()
+ }
+ 
+ struct TypingDots(iced::time::Instant);
+@@ -358,7 +364,16 @@ fn thinking_block<'a>(
+     let mut col =
+         column![quiet_dyn(format!("{marker} {header}"), msg(A::ToggleThinking(turn)))].spacing(4);
+     if open {
+-        let body = paper(blocks.plain(thinking, 12.into(), Default::default()), BG)
++        let display_text = if live && thinking.len() > 4096 {
++            let mut start = thinking.len() - 4096;
++            while start < thinking.len() && !thinking.is_char_boundary(start) {
++                start += 1;
++            }
++            &thinking[start..]
++        } else {
++            thinking
++        };
++        let body = paper(blocks.plain(display_text, 12.into(), Default::default()), BG)
+             .width(Fill)
+             .padding([8, 10]);
+         let content: View<'a> = if live {
+@@ -1881,6 +1896,7 @@ impl Session {
+             let mut reply = column![
+                 row![
+                     bold("Assistant").tone(ACCENT),
++                    space().width(Fill),
+                     quiet("Copy", M::Copy(turn.output.clone()))
+                 ]
+                 .align_y(Center)
