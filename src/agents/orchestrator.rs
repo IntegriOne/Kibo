@@ -1422,7 +1422,7 @@ pub fn filter_tools_for_phase(
 }
 
 /// Structured dead-end reasons surfaced when the autonomous loop truly stalls
-/// ("buntu") and must ask the user instead of spinning or guessing.
+/// and must ask the user instead of spinning or guessing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeadEndReason {
@@ -1445,22 +1445,22 @@ impl DeadEndReason {
     pub fn user_message(&self) -> String {
         match self {
             Self::NeedsClickCrawl { target_hint } => format!(
-                "Buntu: butuh click-crawling manual di browser (melalui Proxy Kibo) untuk '{target_hint}'. Setelah selesai, kirim pesan untuk auto-resume."
+                "Blocked: manual browser click-crawling (through the Kibo Proxy) is required for '{target_hint}'. Send a message when finished to auto-resume."
             ),
             Self::NeedsComparisonContext { endpoint } => format!(
-                "Buntu: butuh konteks/akun pembanding kedua sebelum menguji otorisasi pada '{endpoint}'."
+                "Blocked: a second comparison account or session context is required before testing authorization on '{endpoint}'."
             ),
             Self::NeedsScopeExpansion { host } => format!(
-                "Buntu: menemukan host '{host}' di luar Target Scope. Konfirmasi perluasan scope sebelum diuji aktif."
+                "Blocked: discovered host '{host}' outside Target Scope. Confirm scope expansion before running active tests."
             ),
             Self::NeedsApproval { action } => {
-                format!("Menunggu persetujuan user untuk aksi: {action}.")
+                format!("Awaiting user approval for action: {action}.")
             }
             Self::GuardLimitReached { guard } => {
-                format!("Loop dihentikan oleh guard '{guard}'. Progres sudah disimpan dan siap dilanjutkan.")
+                format!("Loop stopped by guard '{guard}'. Progress has been saved and is ready to resume.")
             }
             Self::RepeatedErrors { detail } => {
-                format!("Buntu setelah error berulang: {detail}.")
+                format!("Blocked after repeated errors: {detail}.")
             }
         }
     }
@@ -2690,7 +2690,7 @@ impl PhaseLoopGuard {
 
     /// Evaluates Section 6 Stop Conditions for Recon phases before accepting a
     /// final text response. Allows stopping immediately when the agent reports a
-    /// genuine dead-end ("buntu": click-crawl, login/OTP/CAPTCHA, empty proxy,
+    /// genuine dead-end (click-crawl, login/OTP/CAPTCHA, empty proxy,
     /// or scope expansion), and otherwise nudges completion of missing Stage 1–6 steps.
     #[must_use]
     pub fn evaluate_recon_stop_gate(&self, assistant_text: &str) -> Option<String> {
@@ -2740,7 +2740,7 @@ impl PhaseLoopGuard {
 
     /// Evaluates Section 8 Stop Conditions for `OrchestratorPhase::Testing` before
     /// accepting a final text response. Allows stopping on genuine dead-ends
-    /// ("buntu": click-crawl, second account / comparison context, OTP/CAPTCHA,
+    /// (click-crawl, second account / comparison context, OTP/CAPTCHA,
     /// scope expansion), and otherwise nudges settlement of any hanging cell and
     /// final `read_memory(action="coverage")`.
     #[must_use]
