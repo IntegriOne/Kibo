@@ -394,9 +394,9 @@ mod tests {
     #[test]
     fn parses_the_review_counter_example() {
         let bytes = include_bytes!("../../examples/extensions/review-counter/manifest.json");
-+        let lf_len = bytes.iter().filter(|&&b| b != b'\r').count();
-+        assert_eq!(lf_len, 388);
-         let manifest = Manifest::parse(bytes).unwrap();
+        let lf_len = bytes.iter().filter(|&&b| b != b'\r').count();
+        assert_eq!(lf_len, 388);
+        let manifest = Manifest::parse(bytes).unwrap();
         assert_eq!(manifest.id, "local.counter");
         assert_eq!(manifest.api, NUMBER_PANEL_API);
         assert_eq!(manifest.version, "1.0.0");
