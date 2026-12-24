@@ -2072,11 +2072,11 @@ impl PhaseLoopGuard {
     pub fn new(phase: OrchestratorPhase) -> Self {
         Self {
             phase,
-            max_total_rounds: 40,
-            max_no_progress_rounds: 2,
-            max_fetch_passes: 5,
-            max_bootloader_passes: 5,
-            max_expansion_rounds: 2,
+            max_total_rounds: 2048,
+            max_no_progress_rounds: 5,
+            max_fetch_passes: 512,
+            max_bootloader_passes: 128,
+            max_expansion_rounds: 128,
             max_pages_per_query: default_max_pages_per_query(),
             max_retries_per_tool: default_max_retries_per_tool(),
             total_rounds: 0,

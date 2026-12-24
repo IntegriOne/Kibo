@@ -67,7 +67,7 @@ impl Page {
 
 pub(super) fn navigation_pages(compact: bool, sidebar: bool) -> (Vec<Page>, Vec<Page>) {
     use Page::*;
-    [
+    let pages: Vec<Page> = [
         Chat,
         History,
         Orchestrator,
@@ -81,11 +81,12 @@ pub(super) fn navigation_pages(compact: bool, sidebar: bool) -> (Vec<Page>, Vec<
     ]
     .into_iter()
     .filter(|&page| page != History || !sidebar)
-    .partition(|page| match page {
-        Chat | History | Provider => true,
-        Context | Settings => !compact,
-        _ => false,
-    })
+    .collect();
+    if compact {
+        (Vec::new(), pages)
+    } else {
+        (pages, Vec::new())
+    }
 }
 
 fn navigation(current: Page, compact: bool, sidebar: bool, plain: bool) -> View<'static> {
@@ -110,18 +111,16 @@ fn navigation(current: Page, compact: bool, sidebar: bool, plain: bool) -> View<
                 msg(A::Page(page)),
                 if active { SELECTED } else { CLEAR },
             )
-            .padding([7, if compact { 6 } else { 9 }]),
+            .padding([6, 8]),
         );
     }
-    let selected = more.contains(&section).then_some(section);
-    if compact {
-        tabs = tabs.push(space().width(Fill));
-    }
-    tabs.push(
-        pick_list(more, selected, |page| msg(A::Page(page)))
-            .placeholder("More")
+    if !more.is_empty() {
+        let selected = more.contains(&section).then_some(section);
+        let picker = pick_list(more, selected, |page| msg(A::Page(page)))
+            .placeholder("Menu")
             .text_size(13)
             .padding([6, 8])
+            .width(Fill)
             .style(move |theme: &Theme, status| {
                 let mut style = pick_list::default(theme, status);
                 style.background =
@@ -132,9 +131,10 @@ fn navigation(current: Page, compact: bool, sidebar: bool, plain: bool) -> View<
                     .width(1)
                     .color(surface(theme, LINE));
                 style
-            }),
-    )
-    .into()
+            });
+        tabs = tabs.push(picker);
+    }
+    tabs.into()
 }
 
 struct TypingDots(iced::time::Instant);
@@ -152,7 +152,7 @@ impl canvas::Program<M> for TypingDots {
         // Only the mounted indicator requests frames. No chat-wide timer.
         if let iced::Event::Window(iced::window::Event::RedrawRequested(now)) = event {
             return Some(canvas::Action::request_redraw_at(
-                *now + iced::time::Duration::from_millis(50),
+                *now + iced::time::Duration::from_millis(16),
             ));
         }
         None
@@ -169,12 +169,14 @@ impl canvas::Program<M> for TypingDots {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let t = self.0.elapsed().as_secs_f32();
         for i in 0..3 {
-            let phase = (t - i as f32 * 0.14) * std::f32::consts::TAU / 1.2;
-            let lift = phase.sin().max(0.0).powi(2);
-            let center = iced::Point::new(5.0 + 10.0 * i as f32, 12.0 - 4.0 * lift);
+            let phase = (t - i as f32 * 0.16) * std::f32::consts::TAU / 1.35;
+            let wave = 0.5 + 0.5 * phase.sin();
+            let ease = wave * wave * (3.0 - 2.0 * wave);
+            let center = iced::Point::new(6.0 + 10.0 * i as f32, 11.5 - 2.6 * ease);
+            let radius = 2.3 + 0.65 * ease;
             frame.fill(
-                &canvas::Path::circle(center, 2.8),
-                theme.palette().text.scale_alpha(0.35 + lift * 0.55),
+                &canvas::Path::circle(center, radius),
+                theme.palette().text.scale_alpha(0.28 + ease * 0.60),
             );
         }
         vec![frame.into_geometry()]
@@ -342,8 +344,8 @@ fn muted_color(theme: &Theme) -> Color {
     }
 }
 
-/// Collapsible agent-reasoning block: collapsed to `> Thinking` by default,
-/// auto-expanded (live) while the reasoning is still streaming.
+/// Collapsible agent-reasoning block: collapsed to `▸ Thinking` when done,
+/// toggleable even while streaming.
 fn thinking_block<'a>(
     blocks: &selection::Blocks<'a>,
     turn: usize,
@@ -351,68 +353,112 @@ fn thinking_block<'a>(
     open: bool,
     live: bool,
 ) -> View<'a> {
-    let header = if live {
-        "Thinking (streaming…)"
-    } else {
-        "Thinking"
-    };
-    let marker = if open || live { "▾" } else { "▸" };
+    let header = if live { "Thinking…" } else { "Thinking" };
+    let marker = if open { "▾" } else { "▸" };
     let mut col =
         column![quiet_dyn(format!("{marker} {header}"), msg(A::ToggleThinking(turn)))].spacing(4);
-    if open || live {
+    if open {
         let body = paper(blocks.plain(thinking, 12.into(), Default::default()), BG)
             .width(Fill)
-            .padding(8);
-        if live {
-            col = col.push(
-                container(scrollable(body).anchor_bottom().width(Fill))
-                    .max_height(160)
-                    .width(Fill),
-            );
+            .padding([8, 10]);
+        let content: View<'a> = if live {
+            container(scrollable(body).anchor_bottom().width(Fill))
+                .max_height(150)
+                .width(Fill)
+                .into()
         } else {
-            col = col.push(body);
-        }
+            container(scrollable(body).width(Fill))
+                .max_height(240)
+                .width(Fill)
+                .into()
+        };
+        col = col.push(container(content).padding(iced::Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 14.0,
+        }));
     }
-    col.into()
+    col.width(Fill).into()
 }
 
-/// Collapsible tool-call trace: `> {tool_name}` collapsed, arguments and the
-/// returned payload revealed on click.
+/// Nested collapsible tool-call trace:
+/// `▸ Tools (N)` -> indented `▸ tool_a (ok)` -> `Arguments / Return`.
 fn tools_block<'a>(
     blocks: &selection::Blocks<'a>,
     turn: usize,
     calls: &'a [super::TraceCall],
     notes: &'a [String],
+    open: bool,
 ) -> View<'a> {
-    let mut col = column![bold("Tools")].spacing(4);
-    for (i, call) in calls.iter().enumerate() {
-        let state = if call.result.is_none() {
-            "running…"
-        } else if call.ok {
-            "ok"
-        } else {
-            "failed"
-        };
-        let marker = if call.open { "▾" } else { "▸" };
-        col = col.push(quiet_dyn(
-            format!("{marker} {} ({state})", call.name),
-            msg(A::ToggleTrace(turn, i)),
-        ));
-        if call.open {
-            let mut detail =
-                column![label("Arguments").size(12).tone(MUTED)].spacing(2).width(Fill);
-            detail = detail.push(blocks.plain(&call.args, 12.into(), Default::default()));
-            if let Some(result) = &call.result {
-                detail = detail.push(label("Return").size(12).tone(MUTED));
-                detail = detail.push(blocks.plain(result, 12.into(), Default::default()));
+    let running = calls.iter().filter(|c| c.result.is_none()).count();
+    let failed = calls
+        .iter()
+        .filter(|c| c.result.is_some() && !c.ok)
+        .count();
+    let count_label = if running > 0 {
+        format!("{} · {} running…", calls.len(), running)
+    } else if failed > 0 {
+        format!("{} · {} failed", calls.len(), failed)
+    } else {
+        calls.len().to_string()
+    };
+    let group_marker = if open { "▾" } else { "▸" };
+    let mut col = column![quiet_dyn(
+        format!("{group_marker} Tools ({count_label})"),
+        msg(A::ToggleToolsGroup(turn)),
+    )]
+    .spacing(3);
+
+    if open {
+        let mut children = column![].spacing(3).width(Fill);
+        for (i, call) in calls.iter().enumerate() {
+            let state = if call.result.is_none() {
+                "running…"
+            } else if call.ok {
+                "ok"
+            } else {
+                "failed"
+            };
+            let marker = if call.open { "▾" } else { "▸" };
+            children = children.push(quiet_dyn(
+                format!("{marker} {} ({state})", call.name),
+                msg(A::ToggleTrace(turn, i)),
+            ));
+            if call.open {
+                let mut detail = column![label("Arguments").size(11).tone(MUTED)]
+                    .spacing(3)
+                    .width(Fill);
+                detail = detail.push(blocks.plain(&call.args, 12.into(), Default::default()));
+                if let Some(result) = &call.result {
+                    detail = detail.push(label("Return").size(11).tone(MUTED));
+                    detail = detail.push(blocks.plain(result, 12.into(), Default::default()));
+                }
+                let detail_box = container(
+                    scrollable(paper(detail, BG).width(Fill).padding([6, 8])).width(Fill),
+                )
+                .max_height(220)
+                .width(Fill);
+                children = children.push(container(detail_box).padding(iced::Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 2.0,
+                    left: 14.0,
+                }));
             }
-            col = col.push(paper(detail, BG).width(Fill).padding(6));
         }
+        for line in notes {
+            children = children.push(blocks.plain(line, 12.into(), Default::default()));
+        }
+        col = col.push(container(children).padding(iced::Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 14.0,
+        }));
     }
-    for line in notes {
-        col = col.push(blocks.plain(line, 12.into(), Default::default()));
-    }
-    paper(col, BG).width(Fill).padding(8).into()
+
+    col.width(Fill).into()
 }
 
 /// Wraps the active session entry inside a `SELECTED` box with compact vertical
@@ -637,13 +683,13 @@ impl App {
             .spacing(6)
             .into()
         } else {
-            let mut header = row![tabs, title_widget, space().width(Fill)]
+            let mut top_row = row![title_widget, space().width(Fill)]
                 .align_y(Center)
                 .spacing(6);
             if wide && !sidebar {
-                header = header.push(quiet("Show sessions", msg(A::ToggleSessions)));
+                top_row = top_row.push(quiet("Show sessions", msg(A::ToggleSessions)));
             }
-            header.push(top).into()
+            column![top_row.push(top), tabs].spacing(6).into()
         };
         let body = match state.page {
             Page::Provider => {
@@ -1842,12 +1888,6 @@ impl Session {
             ]
             .spacing(8)
             .width(Fill);
-            reply = reply.push(message_body(
-                &blocks,
-                &turn.output,
-                rendered.map_or(&[], |r| &r.output),
-                markdown,
-            ));
             if !turn.thinking.is_empty() {
                 reply = reply.push(thinking_block(
                     &blocks,
@@ -1858,8 +1898,20 @@ impl Session {
                 ));
             }
             if !turn.tools.is_empty() {
-                reply = reply.push(tools_block(&blocks, index, &turn.tools, &[]));
+                reply = reply.push(tools_block(
+                    &blocks,
+                    index,
+                    &turn.tools,
+                    &[],
+                    turn.tools_open,
+                ));
             }
+            reply = reply.push(message_body(
+                &blocks,
+                &turn.output,
+                rendered.map_or(&[], |r| &r.output),
+                markdown,
+            ));
             if self.plain() && self.pending.is_none() && index + 1 == self.turns.len() {
                 reply = reply.push(link("Regenerate in new chat", book(J::Regenerate(index))));
             }
@@ -1875,36 +1927,47 @@ impl Session {
                 markdown,
             ));
         }
-        if !self.partial.raw.trim().is_empty() {
-            let body = message_body(
-                &blocks,
-                &self.partial.raw,
-                self.partial.content.items(),
-                markdown,
-            );
-            feed = feed.push(column![bold("Assistant").tone(ACCENT), body].spacing(8));
-        } else if let Some(sent) = &self.outgoing
-            && (self.pending.is_some() || self.pending_tools.is_some())
-        {
-            feed = feed.push(
-                column![
-                    bold("Assistant").tone(ACCENT),
-                    canvas(TypingDots(sent.started)).width(30).height(20),
-                ]
-                .spacing(8),
-            );
-        }
-        if !self.thinking_live.trim().is_empty() {
-            feed = feed.push(thinking_block(
-                &blocks,
-                self.turns.len(),
-                &self.thinking_live,
-                true,
-                true,
-            ));
-        }
-        if !self.trace.is_empty() {
-            feed = feed.push(tools_block(&blocks, self.turns.len(), &self.trace, &[]));
+        let has_live_turn = !self.partial.raw.trim().is_empty()
+            || !self.thinking_live.trim().is_empty()
+            || !self.trace.is_empty()
+            || (self.outgoing.is_some()
+                && (self.pending.is_some() || self.pending_tools.is_some()));
+        if has_live_turn {
+            let mut live_reply = column![bold("Assistant").tone(ACCENT)]
+                .spacing(6)
+                .width(Fill);
+            if !self.thinking_live.trim().is_empty() {
+                live_reply = live_reply.push(thinking_block(
+                    &blocks,
+                    self.turns.len(),
+                    &self.thinking_live,
+                    self.live_thinking_open,
+                    true,
+                ));
+            }
+            if !self.trace.is_empty() {
+                live_reply = live_reply.push(tools_block(
+                    &blocks,
+                    self.turns.len(),
+                    &self.trace,
+                    &[],
+                    self.live_tools_open,
+                ));
+            }
+            if !self.partial.raw.trim().is_empty() {
+                live_reply = live_reply.push(message_body(
+                    &blocks,
+                    &self.partial.raw,
+                    self.partial.content.items(),
+                    markdown,
+                ));
+            } else if let Some(sent) = &self.outgoing
+                && (self.pending.is_some() || self.pending_tools.is_some())
+            {
+                live_reply =
+                    live_reply.push(canvas(TypingDots(sent.started)).width(32).height(20));
+            }
+            feed = feed.push(live_reply);
         }
         if let Some(batch) = &self.pending_tools
             && batch.in_flight.is_empty()

@@ -11,12 +11,18 @@ fn chat_layout_navigation_keeps_each_main_destination_once() {
     use Page::*;
     for (compact, sidebar) in [(true, false), (false, false), (false, true)] {
         let (tabs, more) = view::navigation_pages(compact, sidebar);
-        assert!(tabs.contains(&Chat) && tabs.contains(&Provider));
-        assert_eq!(tabs.contains(&History), !sidebar);
-        assert!(more.contains(&Help) && more.contains(&Usage) && more.contains(&Library) && more.contains(&Examples));
+        if compact {
+            assert!(tabs.is_empty());
+            assert!(more.contains(&Chat) && more.contains(&Provider) && more.contains(&Library) && more.contains(&Examples));
+            assert_eq!(more.contains(&History), !sidebar);
+        } else {
+            assert!(more.is_empty());
+            assert!(tabs.contains(&Chat) && tabs.contains(&Provider) && tabs.contains(&Library) && tabs.contains(&Examples) && tabs.contains(&Usage) && tabs.contains(&Help));
+            assert_eq!(tabs.contains(&History), !sidebar);
+        }
         assert!(!tabs.contains(&Goals) && !more.contains(&Goals));
         for page in [
-            Chat, History, Provider, Settings, Context, Examples, Usage, Library, Help,
+            Chat, History, Orchestrator, Provider, Settings, Context, Examples, Usage, Library, Help,
         ] {
             let count = tabs.iter().chain(&more).filter(|&&p| p == page).count();
             assert_eq!(count + usize::from(sidebar && page == History), 1, "{page}");

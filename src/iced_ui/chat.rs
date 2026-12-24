@@ -252,6 +252,7 @@ pub(super) enum Action {
     RefreshModels,
     PickModel(Model),
     ToggleThinking(usize),
+    ToggleToolsGroup(usize),
     ToggleTrace(usize, usize),
     RemoveQueued(usize),
     NewPromptTemplate,
@@ -977,6 +978,7 @@ impl State {
                         thinking,
                         tools,
                         thinking_open: false,
+                        tools_open: false,
                     });
                 }
                 _ => {}
@@ -1283,6 +1285,8 @@ struct Exchange {
     tools: Vec<TraceCall>,
     #[serde(default, skip)]
     thinking_open: bool,
+    #[serde(default, skip)]
+    tools_open: bool,
 }
 
 /// One tool invocation in the collapsible Tools trace.
@@ -1393,6 +1397,8 @@ struct Session {
     /// Live reasoning ("thinking") for the in-flight turn; unbounded by design
     /// so max-effort runs are never truncated.
     thinking_live: String,
+    live_thinking_open: bool,
+    live_tools_open: bool,
     /// Tool calls dispatched during the in-flight turn; moved into the
     /// `Exchange` when the final reply completes.
     trace: Vec<TraceCall>,
@@ -1494,6 +1500,8 @@ impl Session {
             active_user_input: None,
             tool_log: vec![],
             thinking_live: String::new(),
+            live_thinking_open: true,
+            live_tools_open: true,
             trace: vec![],
             queue: vec![],
             handoff_from: None,
@@ -2314,6 +2322,7 @@ impl Session {
                     thinking: std::mem::take(&mut self.thinking_live),
                     tools: std::mem::take(&mut self.trace),
                     thinking_open: false,
+                        tools_open: false,
                 });
                 self.sync_rendered();
                 if let Some(t) = self.turns.last() {
@@ -2988,8 +2997,20 @@ impl App {
                 return Task::none();
             }
             A::ToggleThinking(turn) => {
-                if let Some(exchange) = state.sessions[state.index].turns.get_mut(turn) {
+                let s = &mut state.sessions[state.index];
+                if turn == s.turns.len() {
+                    s.live_thinking_open = !s.live_thinking_open;
+                } else if let Some(exchange) = s.turns.get_mut(turn) {
                     exchange.thinking_open = !exchange.thinking_open;
+                }
+                return Task::none();
+            }
+            A::ToggleToolsGroup(turn) => {
+                let s = &mut state.sessions[state.index];
+                if turn == s.turns.len() {
+                    s.live_tools_open = !s.live_tools_open;
+                } else if let Some(exchange) = s.turns.get_mut(turn) {
+                    exchange.tools_open = !exchange.tools_open;
                 }
                 return Task::none();
             }
@@ -3228,6 +3249,7 @@ impl App {
                     thinking: std::mem::take(&mut s.thinking_live),
                     tools: std::mem::take(&mut s.trace),
                     thinking_open: false,
+                        tools_open: false,
                 });
                 s.sync_rendered();
             } else {
@@ -4194,6 +4216,7 @@ impl App {
                         thinking: std::mem::take(&mut s.thinking_live),
                         tools: std::mem::take(&mut s.trace),
                         thinking_open: false,
+                        tools_open: false,
                     });
                     s.sync_rendered();
                     s.editor = text_editor::Content::new();
