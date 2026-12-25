@@ -184,26 +184,25 @@ fn unsent_goal_draft_can_be_replaced_and_blocked_goal_mentions_cancel() {
     assert!(matches!(app.chat.page, Page::Chat));
     assert!(app.chat.sessions[0].workflow_active);
 
-    // 3. A genuinely active/paused workflow blocks a new /goal with title + /goal cancel, staying on Chat.
+    // 3. A genuinely active/paused workflow is auto-cancelled when a new /goal is started, staying on Chat.
     app.chat.sessions[0]
         .record
         .plan
         .command("pause")
         .expect("pause active workflow");
-    let blocking_title = app.chat.sessions[0]
-        .record
-        .plan
-        .goals
-        .last()
-        .unwrap()
-        .title
-        .clone();
-    send_cmd(&mut app, "/goal Blocked objective");
+    let prev_index = app.chat.sessions[0].record.plan.goals.len() - 1;
+    send_cmd(&mut app, "/goal Renewed objective");
     assert!(matches!(app.chat.page, Page::Chat));
-    assert!(app.chat.sessions[0].status.contains(&blocking_title));
-    assert!(app.chat.sessions[0].status.contains("/goal cancel"));
+    assert_eq!(
+        app.chat.sessions[0].record.plan.goals[prev_index].phase,
+        plan::Phase::Cancelled
+    );
+    assert_eq!(
+        app.chat.sessions[0].record.plan.active().unwrap().title,
+        "Renewed objective"
+    );
 
-    // 4. /goal cancel clears it while staying on Chat.
+    // 4. /goal cancel clears the renewed goal while staying on Chat.
     send_cmd(&mut app, "/goal cancel");
     assert!(matches!(app.chat.page, Page::Chat));
     assert!(app.chat.sessions[0].record.plan.goals.last().unwrap().ended());

@@ -891,7 +891,7 @@ fn proxy_intercept_toolbar_queue_and_history_use_the_same_selected_entry() {
     app.queue_local_history(0..2);
     let _ = app.sync_panes();
     assert_eq!(app.message_selection(), Some(0));
-    ui.click(&mut app, 440., 258., Left);
+    ui.click_label(&mut app, "https://docs.invalid/ab");
     assert_eq!(app.message_selection(), Some(1));
     ui.ctrl(&mut app, "f");
     assert_eq!(app.message_selection(), Some(0));

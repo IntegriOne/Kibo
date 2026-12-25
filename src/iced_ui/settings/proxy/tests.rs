@@ -846,6 +846,11 @@ fn invalid_section_data_or_listener_changes_fail_atomically() {
     state.update(&mut cfg, A::Running(0, false)).unwrap();
 }
 fn proxy_clicker(id: iced::window::Id) -> impl FnMut(&mut App, f32, f32) {
+    let mut runner = proxy_click_runner(id);
+    move |app: &mut App, x: f32, y: f32| runner(app, x, y, 1)
+}
+
+fn proxy_click_runner(id: iced::window::Id) -> impl FnMut(&mut App, f32, f32, usize) {
     use iced::{Point, Size, mouse};
     use iced_runtime::{
         UserInterface,
@@ -854,7 +859,7 @@ fn proxy_clicker(id: iced::window::Id) -> impl FnMut(&mut App, f32, f32) {
     };
     let mut cache = Cache::new();
     let mut renderer = crate::tests::renderer(FACE, iced::Pixels(16.));
-    move |app: &mut App, x: f32, y: f32| {
+    move |app: &mut App, x: f32, y: f32, count: usize| {
         let cursor = mouse::Cursor::Available(Point::new(x, y));
         let mut tree = UserInterface::build(
             app.window_view(id),
@@ -863,14 +868,17 @@ fn proxy_clicker(id: iced::window::Id) -> impl FnMut(&mut App, f32, f32) {
             &mut renderer,
         );
         let mut messages = vec![];
-        let events = [
-            mouse::Event::CursorMoved {
-                position: Point::new(x, y),
-            },
-            mouse::Event::ButtonPressed(mouse::Button::Left),
-            mouse::Event::ButtonReleased(mouse::Button::Left),
-        ]
-        .map(iced::Event::Mouse);
+        let mut events = vec![iced::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(x, y),
+        })];
+        for _ in 0..count {
+            events.push(iced::Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left,
+            )));
+            events.push(iced::Event::Mouse(mouse::Event::ButtonReleased(
+                mouse::Button::Left,
+            )));
+        }
         let _ = tree.update(
             &events,
             cursor,
@@ -956,9 +964,9 @@ fn settings_clicks_toggle_running_and_reach_the_listener_and_certificate_dialogs
         Some(Dialog::Reset(Section::Listeners))
     ));
     update(&mut app, A::Close);
-    let listener = layout.point(&endpoint, 0);
-    click(&mut app, listener.x, listener.y);
-    click(&mut app, listener.x, listener.y);
+    let mut dbl_click = proxy_click_runner(id);
+    let listener = TestLayout::window(&app, id).point(&endpoint, 0);
+    dbl_click(&mut app, listener.x, listener.y, 2);
     assert!(matches!(
         app.settings.proxy.dialog,
         Some(Dialog::Listener { index: Some(0), .. })
@@ -971,9 +979,8 @@ fn settings_clicks_toggle_running_and_reach_the_listener_and_certificate_dialogs
         .after("Match type", if cfg!(windows) { "\u{e76b}" } else { "‹" });
     click(&mut app, collapse.x, collapse.y);
     assert!(!app.settings.proxy.expanded[1]);
-    let rule = layout.point("Contains parameters", 0);
-    click(&mut app, rule.x, rule.y);
-    click(&mut app, rule.x, rule.y);
+    let rule = TestLayout::window(&app, id).point("Contains parameters", 0);
+    dbl_click(&mut app, rule.x, rule.y, 2);
     assert!(matches!(
         app.settings.proxy.dialog,
         Some(Dialog::Rule {
