@@ -455,7 +455,7 @@ impl Settings {
                         A::Test(usize::from(*part == Section::Response)),
                     ));
                 }
-                let menu = opaque(paper(paper(items, WHITE).padding(4), LINE).padding(1));
+                let menu = opaque(rounded_box(items, WHITE).padding(4));
                 let p = self.pointer;
                 let x = p.x.clamp(0., (self.width - 194.).max(0.));
                 let y = p.y.clamp(0., (self.height - 143.).max(0.));

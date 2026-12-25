@@ -173,8 +173,7 @@ impl Window {
                 .into()
         };
         let table = column![paper(heading, HEAD).width(Fill), hline(), body];
-        paper(paper(table, WHITE).width(Fill).height(Fill), LINE)
-            .padding(1)
+        rounded_box(table, WHITE)
             .width(Fill)
             .height(Fill)
             .into()
@@ -297,9 +296,7 @@ impl Window {
         } else {
             menu = menu.push(label("Select a search result to view its message."));
         }
-        paper(paper(menu, WHITE).padding(14), LINE)
-            .padding(1)
-            .into()
+        rounded_box(menu, WHITE).padding(14).into()
     }
 
     pub fn view<'a>(&'a self, project: &'a Project) -> View<'a> {

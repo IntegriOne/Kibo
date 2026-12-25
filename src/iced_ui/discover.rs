@@ -84,7 +84,7 @@ fn hero(compact: bool) -> View<'static> {
     ].spacing(12).width(if compact{500}else{640});
     container(row![logo, text].align_y(Center).spacing(30))
         .center_x(Fill)
-        .center_y(260)
+        .padding([32, 32])
         .style(|_| {
             // Rich dark warm brown backdrop matching the #EEDEC5 accent in both light and dark themes.
             let gradient = gradient::Linear::new(iced::Radians(1.8))
@@ -129,26 +129,45 @@ fn resources(compact: bool) -> View<'static> {
             Contributing,
         ),
     ] {
-        let icon = paper(glyph(code, alt, if compact { 21. } else { 27. }), WHITE)
-            .center(if compact { 31 } else { 55 });
+        let icon = container(glyph(code, alt, if compact { 20. } else { 24. }))
+            .center(if compact { 34 } else { 46 })
+            .style(|theme: &iced::Theme| container::Style {
+                background: Some(surface(theme, WHITE).into()),
+                border: iced::Border::default()
+                    .width(1)
+                    .color(surface(theme, LINE))
+                    .rounded(8),
+                ..Default::default()
+            });
         let caption = column![
             bold(title).size(if compact { 12 } else { 14 }),
             label(detail).size(12)
         ]
         .spacing(3);
         let inner: View = if compact {
-            column![icon, caption].spacing(4).into()
+            column![icon, caption].spacing(6).into()
         } else {
-            row![icon, caption].align_y(Center).spacing(9).into()
+            row![icon, caption].align_y(Center).spacing(10).into()
         };
         strip = strip.push(
-            control(
-                container(inner).center_y(if compact { 100 } else { 74 }),
-                M::Resource(resource),
-                CLEAR,
-            )
-            .padding(0)
-            .width(Fill),
+            button(container(inner).center_y(if compact { 96 } else { 62 }))
+                .on_press(M::Resource(resource))
+                .padding([8, 12])
+                .width(Fill)
+                .style(|theme: &iced::Theme, status| {
+                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: Some(
+                            surface(theme, if hot { SELECTED } else { CLEAR }).into(),
+                        ),
+                        text_color: theme.palette().text,
+                        border: iced::Border::default()
+                            .width(if hot { 1 } else { 0 })
+                            .color(surface(theme, LINE))
+                            .rounded(8),
+                        ..Default::default()
+                    }
+                }),
         );
     }
     container(strip).padding([16, 24]).into()
@@ -185,25 +204,39 @@ fn gallery(compact: bool, keys: &crate::shortcuts::Bindings) -> View<'static> {
             M::Select(Tab::Logger),
         ),
     ] {
-        let sample = paper(mono(sample).size(if compact { 11 } else { 13 }), BG)
-            .padding(8)
+        let sample = container(mono(sample).size(if compact { 11 } else { 13 }))
+            .padding(10)
             .width(Fill)
             .height(100)
-            .clip(true);
-        let tile = column![sample, bold(name), label(description.to_owned()).size(13)].spacing(6);
+            .clip(true)
+            .style(|theme: &iced::Theme| container::Style {
+                background: Some(surface(theme, BG).into()),
+                border: iced::Border::default()
+                    .width(1)
+                    .color(surface(theme, LINE))
+                    .rounded(6),
+                ..Default::default()
+            });
+        let tile = column![sample, bold(name), label(description.to_owned()).size(13)].spacing(8);
         tiles = tiles.push(
-            paper(
-                control(
-                    container(tile).height(if compact { 206 } else { 180 }),
-                    action,
-                    WHITE,
-                )
+            button(container(tile).height(if compact { 206 } else { 180 }))
+                .on_press(action)
                 .width(Fill)
-                .padding([10, 12]),
-                LINE,
-            )
-            .width(Fill)
-            .padding(1),
+                .padding([12, 14])
+                .style(|theme: &iced::Theme, status| {
+                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: Some(
+                            surface(theme, if hot { SELECTED } else { WHITE }).into(),
+                        ),
+                        text_color: theme.palette().text,
+                        border: iced::Border::default()
+                            .width(1)
+                            .color(surface(theme, LINE))
+                            .rounded(8),
+                        ..Default::default()
+                    }
+                }),
         );
     }
     column![
@@ -217,18 +250,24 @@ fn gallery(compact: bool, keys: &crate::shortcuts::Bindings) -> View<'static> {
 
 fn guide() -> View<'static> {
     let step = |title: &'static str, hint: &'static str, action| {
-        paper(
-            control(
-                container(column![bold(title), label(hint)].spacing(7)).height(76),
-                action,
-                WHITE,
-            )
-            .padding(12)
-            .width(Fill),
-            LINE,
-        )
-        .padding(1)
-        .width(Fill)
+        button(container(column![bold(title), label(hint)].spacing(7)).height(76))
+            .on_press(action)
+            .padding(14)
+            .width(Fill)
+            .style(|theme: &iced::Theme, status| {
+                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(
+                        surface(theme, if hot { SELECTED } else { WHITE }).into(),
+                    ),
+                    text_color: theme.palette().text,
+                    border: iced::Border::default()
+                        .width(1)
+                        .color(surface(theme, LINE))
+                        .rounded(8),
+                    ..Default::default()
+                }
+            })
     };
     column![
         title("Getting started").size(19),

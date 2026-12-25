@@ -352,7 +352,7 @@ impl App {
             ]
             .spacing(10)
             .width(335);
-            let panel = paper(paper(progress, WHITE).padding(16), LINE).padding(1);
+            let panel = rounded_box(progress, WHITE).padding(16);
             layers = layers.push(container(opaque(panel)).center(Fill));
         }
         layers.into()

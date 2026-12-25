@@ -209,7 +209,7 @@ impl Shelf {
         .align_y(iced::Center);
         column![
             header,
-            paper(paper(table, WHITE).height(Fill).width(Fill), LINE).padding(1)
+            rounded_box(table, WHITE).height(Fill).width(Fill)
         ]
         .spacing(6)
         .height(Fill)

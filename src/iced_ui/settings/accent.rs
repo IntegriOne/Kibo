@@ -422,7 +422,7 @@ impl Picker {
         .spacing(12)
         .padding(18)
         .width(666);
-        let modal = opaque(paper(paper(dialog, WHITE), LINE).padding(1));
+        let modal = opaque(rounded_box(dialog, WHITE));
         stack![
             opaque(
                 container(space())

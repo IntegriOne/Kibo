@@ -1,67 +1,414 @@
-diff --git a/src/iced_ui/projects.rs b/src/iced_ui/projects.rs
-index cf82b8e..ce50ded 100644
---- a/src/iced_ui/projects.rs
-+++ b/src/iced_ui/projects.rs
-@@ -67,6 +67,7 @@ pub enum Sort {
- pub enum Event {
-     Manage(manage::Action),
-     Select(Mode),
-+    #[cfg_attr(not(test), allow(dead_code))]
-     Profile(kibo::core::ProjectProfile),
-     Name(String),
-     File(Mode, String),
-diff --git a/src/iced_ui/projects/info.rs b/src/iced_ui/projects/info.rs
-index b41c375..e5c04f0 100644
---- a/src/iced_ui/projects/info.rs
-+++ b/src/iced_ui/projects/info.rs
-@@ -112,11 +112,7 @@ impl App {
-             "This session has not been saved as a project.".into()
+diff --git a/src/iced_ui/comparer.rs b/src/iced_ui/comparer.rs
+index ae462f2..4cf54ec 100644
+--- a/src/iced_ui/comparer.rs
++++ b/src/iced_ui/comparer.rs
+@@ -209,7 +209,7 @@ impl Shelf {
+         .align_y(iced::Center);
+         column![
+             header,
+-            paper(paper(table, WHITE).height(Fill).width(Fill), LINE).padding(1)
++            rounded_box(table, WHITE).height(Fill).width(Fill)
+         ]
+         .spacing(6)
+         .height(Fill)
+diff --git a/src/iced_ui/decoder.rs b/src/iced_ui/decoder.rs
+index 38305d2..08c851b 100644
+--- a/src/iced_ui/decoder.rs
++++ b/src/iced_ui/decoder.rs
+@@ -235,7 +235,10 @@ impl Stage {
+             .height(Fill)
+             .style(move |theme, status| text_editor::Style {
+                 background: self.tint(theme).into(),
+-                border: iced::Border::default().width(1).color(surface(theme, LINE)),
++                border: iced::Border::default()
++                    .width(1)
++                    .color(surface(theme, LINE))
++                    .rounded(6),
+                 ..text_editor::default(theme, status)
+             });
+         mouse_area(editor)
+diff --git a/src/iced_ui/discover.rs b/src/iced_ui/discover.rs
+index 17f8a01..bf26c0b 100644
+--- a/src/iced_ui/discover.rs
++++ b/src/iced_ui/discover.rs
+@@ -84,7 +84,7 @@ fn hero(compact: bool) -> View<'static> {
+     ].spacing(12).width(if compact{500}else{640});
+     container(row![logo, text].align_y(Center).spacing(30))
+         .center_x(Fill)
+-        .center_y(260)
++        .padding([32, 32])
+         .style(|_| {
+             // Rich dark warm brown backdrop matching the #EEDEC5 accent in both light and dark themes.
+             let gradient = gradient::Linear::new(iced::Radians(1.8))
+@@ -129,26 +129,45 @@ fn resources(compact: bool) -> View<'static> {
+             Contributing,
+         ),
+     ] {
+-        let icon = paper(glyph(code, alt, if compact { 21. } else { 27. }), WHITE)
+-            .center(if compact { 31 } else { 55 });
++        let icon = container(glyph(code, alt, if compact { 20. } else { 24. }))
++            .center(if compact { 34 } else { 46 })
++            .style(|theme: &iced::Theme| container::Style {
++                background: Some(surface(theme, WHITE).into()),
++                border: iced::Border::default()
++                    .width(1)
++                    .color(surface(theme, LINE))
++                    .rounded(8),
++                ..Default::default()
++            });
+         let caption = column![
+             bold(title).size(if compact { 12 } else { 14 }),
+             label(detail).size(12)
+         ]
+         .spacing(3);
+         let inner: View = if compact {
+-            column![icon, caption].spacing(4).into()
++            column![icon, caption].spacing(6).into()
+         } else {
+-            row![icon, caption].align_y(Center).spacing(9).into()
++            row![icon, caption].align_y(Center).spacing(10).into()
          };
-         column![rows,hline(),
--            label(format!(
--                "Profile: {}. Stored messages: {}. {file}",
--                self.project.profile.label(),
--                human(total)
--            )),
-+            label(format!("Stored messages: {}. {file}", human(total))),
-             label("The table counts UTF-8 bytes in saved HTTP and WebSocket text, plus the original bytes of any messages attached to findings. The project file also stores notes, drafts and other workspace data."),
-             row![space().width(Fill),btn("Close",M::Dismiss)]
-         ].spacing(12).into()
+         strip = strip.push(
+-            control(
+-                container(inner).center_y(if compact { 100 } else { 74 }),
+-                M::Resource(resource),
+-                CLEAR,
+-            )
+-            .padding(0)
+-            .width(Fill),
++            button(container(inner).center_y(if compact { 96 } else { 62 }))
++                .on_press(M::Resource(resource))
++                .padding([8, 12])
++                .width(Fill)
++                .style(|theme: &iced::Theme, status| {
++                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
++                    button::Style {
++                        background: Some(
++                            surface(theme, if hot { SELECTED } else { CLEAR }).into(),
++                        ),
++                        text_color: theme.palette().text,
++                        border: iced::Border::default()
++                            .width(if hot { 1 } else { 0 })
++                            .color(surface(theme, LINE))
++                            .rounded(8),
++                        ..Default::default()
++                    }
++                }),
+         );
+     }
+     container(strip).padding([16, 24]).into()
+@@ -185,25 +204,39 @@ fn gallery(compact: bool, keys: &crate::shortcuts::Bindings) -> View<'static> {
+             M::Select(Tab::Logger),
+         ),
+     ] {
+-        let sample = paper(mono(sample).size(if compact { 11 } else { 13 }), BG)
+-            .padding(8)
++        let sample = container(mono(sample).size(if compact { 11 } else { 13 }))
++            .padding(10)
+             .width(Fill)
+             .height(100)
+-            .clip(true);
+-        let tile = column![sample, bold(name), label(description.to_owned()).size(13)].spacing(6);
++            .clip(true)
++            .style(|theme: &iced::Theme| container::Style {
++                background: Some(surface(theme, BG).into()),
++                border: iced::Border::default()
++                    .width(1)
++                    .color(surface(theme, LINE))
++                    .rounded(6),
++                ..Default::default()
++            });
++        let tile = column![sample, bold(name), label(description.to_owned()).size(13)].spacing(8);
+         tiles = tiles.push(
+-            paper(
+-                control(
+-                    container(tile).height(if compact { 206 } else { 180 }),
+-                    action,
+-                    WHITE,
+-                )
++            button(container(tile).height(if compact { 206 } else { 180 }))
++                .on_press(action)
+                 .width(Fill)
+-                .padding([10, 12]),
+-                LINE,
+-            )
+-            .width(Fill)
+-            .padding(1),
++                .padding([12, 14])
++                .style(|theme: &iced::Theme, status| {
++                    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
++                    button::Style {
++                        background: Some(
++                            surface(theme, if hot { SELECTED } else { WHITE }).into(),
++                        ),
++                        text_color: theme.palette().text,
++                        border: iced::Border::default()
++                            .width(1)
++                            .color(surface(theme, LINE))
++                            .rounded(8),
++                        ..Default::default()
++                    }
++                }),
+         );
+     }
+     column![
+@@ -217,18 +250,24 @@ fn gallery(compact: bool, keys: &crate::shortcuts::Bindings) -> View<'static> {
+ 
+ fn guide() -> View<'static> {
+     let step = |title: &'static str, hint: &'static str, action| {
+-        paper(
+-            control(
+-                container(column![bold(title), label(hint)].spacing(7)).height(76),
+-                action,
+-                WHITE,
+-            )
+-            .padding(12)
+-            .width(Fill),
+-            LINE,
+-        )
+-        .padding(1)
+-        .width(Fill)
++        button(container(column![bold(title), label(hint)].spacing(7)).height(76))
++            .on_press(action)
++            .padding(14)
++            .width(Fill)
++            .style(|theme: &iced::Theme, status| {
++                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
++                button::Style {
++                    background: Some(
++                        surface(theme, if hot { SELECTED } else { WHITE }).into(),
++                    ),
++                    text_color: theme.palette().text,
++                    border: iced::Border::default()
++                        .width(1)
++                        .color(surface(theme, LINE))
++                        .rounded(8),
++                    ..Default::default()
++                }
++            })
+     };
+     column![
+         title("Getting started").size(19),
+diff --git a/src/iced_ui/extensions/installed.rs b/src/iced_ui/extensions/installed.rs
+index f6fe508..b7b2174 100644
+--- a/src/iced_ui/extensions/installed.rs
++++ b/src/iced_ui/extensions/installed.rs
+@@ -466,7 +466,7 @@ impl State {
+                 border: iced::Border {
+                     color: Color::from_rgba8(218, 54, 51, 0.5),
+                     width: 1.0,
+-                    ..Default::default()
++                    radius: 6.0.into(),
+                 },
+                 ..Default::default()
+             });
+diff --git a/src/iced_ui/extensions/renderer.rs b/src/iced_ui/extensions/renderer.rs
+index 9a58c75..4c1b052 100644
+--- a/src/iced_ui/extensions/renderer.rs
++++ b/src/iced_ui/extensions/renderer.rs
+@@ -380,7 +380,7 @@ fn render_table<'a>(
+         border: iced::Border {
+             color: surface(theme, LINE),
+             width: 1.0,
+-            ..Default::default()
++            radius: 6.0.into(),
+         },
+         ..Default::default()
+     })
 diff --git a/src/iced_ui/projects/view.rs b/src/iced_ui/projects/view.rs
-index 00d4265..0f64a22 100644
+index 0f64a22..f676e2a 100644
 --- a/src/iced_ui/projects/view.rs
 +++ b/src/iced_ui/projects/view.rs
-@@ -141,21 +141,6 @@ impl App {
-         ]
-         .spacing(9)
-         .align_y(Center);
--        let profile_buttons = kibo::core::ProjectProfile::ALL.into_iter().fold(
--            row![label("Profile:").width(55).align_x(iced::Right)]
--                .spacing(6)
--                .align_y(Center),
--            |r, profile| {
--                let selected = form.profile == profile;
--                let bg = if selected { SELECTED } else { HEAD };
--                let caption = if selected {
--                    bold(profile.label()).size(12)
--                } else {
--                    label(profile.label()).size(12)
--                };
--                r.push(control(caption, send(E::Profile(profile)), bg).padding([3, 8]))
--            },
--        );
-         let new = row![
-             choice("New project on disk", Mode::New),
-             column![
-@@ -165,10 +150,7 @@ impl App {
-                 ]
-                 .spacing(8)
-                 .align_y(Center),
--                file_row(Mode::New, &form.new_file),
--                profile_buttons,
--                container(label(form.profile.description()).size(12))
--                    .padding(iced::Padding::ZERO.left(63))
-+                file_row(Mode::New, &form.new_file)
+@@ -109,7 +109,12 @@ impl State {
+         .style(|theme| {
+             container::Style::default()
+                 .background(surface(theme, WHITE))
+-                .border(iced::Border::default().width(1).color(surface(theme, LINE)))
++                .border(
++                    iced::Border::default()
++                        .width(1)
++                        .color(surface(theme, LINE))
++                        .rounded(6),
++                )
+         })
+         .into()
+     }
+diff --git a/src/iced_ui/search/view.rs b/src/iced_ui/search/view.rs
+index 0083dfd..e2d791d 100644
+--- a/src/iced_ui/search/view.rs
++++ b/src/iced_ui/search/view.rs
+@@ -173,8 +173,7 @@ impl Window {
+                 .into()
+         };
+         let table = column![paper(heading, HEAD).width(Fill), hline(), body];
+-        paper(paper(table, WHITE).width(Fill).height(Fill), LINE)
+-            .padding(1)
++        rounded_box(table, WHITE)
+             .width(Fill)
+             .height(Fill)
+             .into()
+@@ -297,9 +296,7 @@ impl Window {
+         } else {
+             menu = menu.push(label("Select a search result to view its message."));
+         }
+-        paper(paper(menu, WHITE).padding(14), LINE)
+-            .padding(1)
+-            .into()
++        rounded_box(menu, WHITE).padding(14).into()
+     }
+ 
+     pub fn view<'a>(&'a self, project: &'a Project) -> View<'a> {
+diff --git a/src/iced_ui/settings/accent.rs b/src/iced_ui/settings/accent.rs
+index 14ca54c..172af21 100644
+--- a/src/iced_ui/settings/accent.rs
++++ b/src/iced_ui/settings/accent.rs
+@@ -422,7 +422,7 @@ impl Picker {
+         .spacing(12)
+         .padding(18)
+         .width(666);
+-        let modal = opaque(paper(paper(dialog, WHITE), LINE).padding(1));
++        let modal = opaque(rounded_box(dialog, WHITE));
+         stack![
+             opaque(
+                 container(space())
+diff --git a/src/iced_ui/settings/matching/view.rs b/src/iced_ui/settings/matching/view.rs
+index 0db2480..8ada1f0 100644
+--- a/src/iced_ui/settings/matching/view.rs
++++ b/src/iced_ui/settings/matching/view.rs
+@@ -275,9 +275,7 @@ impl Settings {
+         } else {
+             590
+         };
+-        let modal = paper(paper(panel, WHITE).padding(16), LINE)
+-            .padding(1)
+-            .width(width);
++        let modal = rounded_box(panel, WHITE).padding(16).width(width);
+         Some(opaque(container(opaque(modal)).center(Fill).style(|_| {
+             container::Style::default().background(Color::BLACK.scale_alpha(0.26))
+         })))
+diff --git a/src/iced_ui/settings/proxy/view.rs b/src/iced_ui/settings/proxy/view.rs
+index 20a6493..aee692b 100644
+--- a/src/iced_ui/settings/proxy/view.rs
++++ b/src/iced_ui/settings/proxy/view.rs
+@@ -455,7 +455,7 @@ impl Settings {
+                         A::Test(usize::from(*part == Section::Response)),
+                     ));
+                 }
+-                let menu = opaque(paper(paper(items, WHITE).padding(4), LINE).padding(1));
++                let menu = opaque(rounded_box(items, WHITE).padding(4));
+                 let p = self.pointer;
+                 let x = p.x.clamp(0., (self.width - 194.).max(0.));
+                 let y = p.y.clamp(0., (self.height - 143.).max(0.));
+diff --git a/src/iced_ui/settings/view.rs b/src/iced_ui/settings/view.rs
+index de6b817..3c845f4 100644
+--- a/src/iced_ui/settings/view.rs
++++ b/src/iced_ui/settings/view.rs
+@@ -35,10 +35,7 @@ fn section<'a>(
+     let content = column![title(heading).size(17), label(summary), body]
+         .spacing(10)
+         .width(Fill);
+-    paper(paper(content, WHITE).padding(17).width(Fill), LINE)
+-        .padding(1)
+-        .width(Fill)
+-        .into()
++    rounded_box(content, WHITE).padding(17).width(Fill).into()
+ }
+ 
+ fn section_reset<'a>(
+@@ -59,10 +56,7 @@ fn section_reset<'a>(
+     ]
+     .align_y(Center);
+     let content = column![head, label(summary), body].spacing(10).width(Fill);
+-    paper(paper(content, WHITE).padding(17).width(Fill), LINE)
+-        .padding(1)
+-        .width(Fill)
+-        .into()
++    rounded_box(content, WHITE).padding(17).width(Fill).into()
+ }
+ 
+ fn table_preview(striped: bool, current: bool) -> View<'static> {
+@@ -2761,7 +2755,7 @@ impl App {
+                     .width(Fill),
+             );
+         }
+-        let menu = opaque(paper(paper(menu, WHITE).padding(4), LINE).padding(1));
++        let menu = opaque(rounded_box(menu, WHITE).padding(4));
+         stack![
+             base,
+             mouse_area(space().width(Fill).height(Fill)).on_press(send(Event::Select(s.page))),
+diff --git a/src/iced_ui/shell.rs b/src/iced_ui/shell.rs
+index 7586a0f..2666db3 100644
+--- a/src/iced_ui/shell.rs
++++ b/src/iced_ui/shell.rs
+@@ -352,7 +352,7 @@ impl App {
              ]
-             .spacing(6)
-         ]
+             .spacing(10)
+             .width(335);
+-            let panel = paper(paper(progress, WHITE).padding(16), LINE).padding(1);
++            let panel = rounded_box(progress, WHITE).padding(16);
+             layers = layers.push(container(opaque(panel)).center(Fill));
+         }
+         layers.into()
+diff --git a/src/iced_ui/tools/attack_results.rs b/src/iced_ui/tools/attack_results.rs
+index 9b6246b..0951de2 100644
+--- a/src/iced_ui/tools/attack_results.rs
++++ b/src/iced_ui/tools/attack_results.rs
+@@ -2329,7 +2329,10 @@ impl App {
+             ])
+             .style(|theme: &Theme| container::Style {
+                 background: Some(surface(theme, WHITE).into()),
+-                border: iced::Border::default().width(1).color(surface(theme, LINE)),
++                border: iced::Border::default()
++                    .width(1)
++                    .color(surface(theme, LINE))
++                    .rounded(6),
+                 ..Default::default()
+             })
+             .height(table_h)
+diff --git a/src/iced_ui/widgets.rs b/src/iced_ui/widgets.rs
+index b4e1f6d..86ceb44 100644
+--- a/src/iced_ui/widgets.rs
++++ b/src/iced_ui/widgets.rs
+@@ -211,13 +211,23 @@ pub fn bar<'a>(c: Color, w: impl Into<Length>, h: impl Into<Length>) -> View<'a>
+ pub fn paper<'a>(content: impl Into<View<'a>>, bg: Color) -> Container<'a, Message> {
+     container(content).style(move |theme| container::background(surface(theme, bg)))
+ }
++pub fn rounded_box<'a>(content: impl Into<View<'a>>, bg: Color) -> Container<'a, Message> {
++    container(content).style(move |theme| container::Style {
++        background: Some(surface(theme, bg).into()),
++        border: Border::default()
++            .width(1)
++            .color(surface(theme, LINE))
++            .rounded(8),
++        ..Default::default()
++    })
++}
+ pub fn card<'a>(content: impl Into<View<'a>>) -> Container<'a, Message> {
+     container(content)
+         .width(Fill)
+         .padding(20)
+         .style(|theme| container::Style {
+             background: Some(surface(theme, BG).into()),
+-            border: Border::default().rounded(5),
++            border: Border::default().rounded(8),
+             ..Default::default()
+         })
+ }
+@@ -246,7 +256,7 @@ pub fn control<'a>(content: impl Into<View<'a>>, msg: Message, base: Color) -> B
+             button::Style {
+                 background: Some(Background::Color(surface(theme, bg))),
+                 text_color: theme.palette().text,
+-                border: Border::default().rounded(3),
++                border: Border::default().rounded(6),
+                 ..Default::default()
+             }
+         })
+@@ -405,7 +415,7 @@ pub fn field<'a>(
+                 border: Border::default()
+                     .width(1)
+                     .color(surface(theme, color))
+-                    .rounded(3),
++                    .rounded(6),
+                 icon: theme.palette().text,
+                 placeholder: Color::from_rgb8(126, 126, 126),
+                 value: theme.palette().text,

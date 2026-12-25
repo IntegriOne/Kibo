@@ -211,13 +211,23 @@ pub fn bar<'a>(c: Color, w: impl Into<Length>, h: impl Into<Length>) -> View<'a>
 pub fn paper<'a>(content: impl Into<View<'a>>, bg: Color) -> Container<'a, Message> {
     container(content).style(move |theme| container::background(surface(theme, bg)))
 }
+pub fn rounded_box<'a>(content: impl Into<View<'a>>, bg: Color) -> Container<'a, Message> {
+    container(content).style(move |theme| container::Style {
+        background: Some(surface(theme, bg).into()),
+        border: Border::default()
+            .width(1)
+            .color(surface(theme, LINE))
+            .rounded(8),
+        ..Default::default()
+    })
+}
 pub fn card<'a>(content: impl Into<View<'a>>) -> Container<'a, Message> {
     container(content)
         .width(Fill)
         .padding(20)
         .style(|theme| container::Style {
             background: Some(surface(theme, BG).into()),
-            border: Border::default().rounded(5),
+            border: Border::default().rounded(8),
             ..Default::default()
         })
 }
@@ -246,7 +256,7 @@ pub fn control<'a>(content: impl Into<View<'a>>, msg: Message, base: Color) -> B
             button::Style {
                 background: Some(Background::Color(surface(theme, bg))),
                 text_color: theme.palette().text,
-                border: Border::default().rounded(3),
+                border: Border::default().rounded(6),
                 ..Default::default()
             }
         })
@@ -405,7 +415,7 @@ pub fn field<'a>(
                 border: Border::default()
                     .width(1)
                     .color(surface(theme, color))
-                    .rounded(3),
+                    .rounded(6),
                 icon: theme.palette().text,
                 placeholder: Color::from_rgb8(126, 126, 126),
                 value: theme.palette().text,

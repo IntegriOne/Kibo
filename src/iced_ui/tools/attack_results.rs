@@ -2329,7 +2329,10 @@ impl App {
             ])
             .style(|theme: &Theme| container::Style {
                 background: Some(surface(theme, WHITE).into()),
-                border: iced::Border::default().width(1).color(surface(theme, LINE)),
+                border: iced::Border::default()
+                    .width(1)
+                    .color(surface(theme, LINE))
+                    .rounded(6),
                 ..Default::default()
             })
             .height(table_h)

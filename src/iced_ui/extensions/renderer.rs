@@ -380,7 +380,7 @@ fn render_table<'a>(
         border: iced::Border {
             color: surface(theme, LINE),
             width: 1.0,
-            ..Default::default()
+            radius: 6.0.into(),
         },
         ..Default::default()
     })

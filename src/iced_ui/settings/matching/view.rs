@@ -275,9 +275,7 @@ impl Settings {
         } else {
             590
         };
-        let modal = paper(paper(panel, WHITE).padding(16), LINE)
-            .padding(1)
-            .width(width);
+        let modal = rounded_box(panel, WHITE).padding(16).width(width);
         Some(opaque(container(opaque(modal)).center(Fill).style(|_| {
             container::Style::default().background(Color::BLACK.scale_alpha(0.26))
         })))

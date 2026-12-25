@@ -109,7 +109,12 @@ impl State {
         .style(|theme| {
             container::Style::default()
                 .background(surface(theme, WHITE))
-                .border(iced::Border::default().width(1).color(surface(theme, LINE)))
+                .border(
+                    iced::Border::default()
+                        .width(1)
+                        .color(surface(theme, LINE))
+                        .rounded(6),
+                )
         })
         .into()
     }

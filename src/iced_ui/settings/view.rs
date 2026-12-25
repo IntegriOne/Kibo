@@ -35,10 +35,7 @@ fn section<'a>(
     let content = column![title(heading).size(17), label(summary), body]
         .spacing(10)
         .width(Fill);
-    paper(paper(content, WHITE).padding(17).width(Fill), LINE)
-        .padding(1)
-        .width(Fill)
-        .into()
+    rounded_box(content, WHITE).padding(17).width(Fill).into()
 }
 
 fn section_reset<'a>(
@@ -59,10 +56,7 @@ fn section_reset<'a>(
     ]
     .align_y(Center);
     let content = column![head, label(summary), body].spacing(10).width(Fill);
-    paper(paper(content, WHITE).padding(17).width(Fill), LINE)
-        .padding(1)
-        .width(Fill)
-        .into()
+    rounded_box(content, WHITE).padding(17).width(Fill).into()
 }
 
 fn table_preview(striped: bool, current: bool) -> View<'static> {
@@ -2761,7 +2755,7 @@ impl App {
                     .width(Fill),
             );
         }
-        let menu = opaque(paper(paper(menu, WHITE).padding(4), LINE).padding(1));
+        let menu = opaque(rounded_box(menu, WHITE).padding(4));
         stack![
             base,
             mouse_area(space().width(Fill).height(Fill)).on_press(send(Event::Select(s.page))),

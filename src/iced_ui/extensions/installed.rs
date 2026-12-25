@@ -466,7 +466,7 @@ impl State {
                 border: iced::Border {
                     color: Color::from_rgba8(218, 54, 51, 0.5),
                     width: 1.0,
-                    ..Default::default()
+                    radius: 6.0.into(),
                 },
                 ..Default::default()
             });

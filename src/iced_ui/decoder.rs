@@ -235,7 +235,10 @@ impl Stage {
             .height(Fill)
             .style(move |theme, status| text_editor::Style {
                 background: self.tint(theme).into(),
-                border: iced::Border::default().width(1).color(surface(theme, LINE)),
+                border: iced::Border::default()
+                    .width(1)
+                    .color(surface(theme, LINE))
+                    .rounded(6),
                 ..text_editor::default(theme, status)
             });
         mouse_area(editor)
