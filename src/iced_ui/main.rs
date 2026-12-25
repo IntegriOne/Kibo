@@ -178,6 +178,20 @@ fn main() -> iced::Result {
         })
         .subscription(App::subscription)
         .theme(|app: &App, _| app.settings.store.current.theme())
+        .style(|app: &App, theme: &iced::Theme| {
+            let palette = theme.palette();
+            iced::theme::Style {
+                background_color: if app.settings.merged_title()
+                    && !app.projects.welcome
+                    && !app.maximized
+                {
+                    iced::Color::TRANSPARENT
+                } else {
+                    palette.background
+                },
+                text_color: palette.text,
+            }
+        })
         .default_font(FACE)
         .scale_factor(|app, id| {
             if id == app.main_window && !app.projects.welcome {
@@ -272,12 +286,17 @@ impl App {
                 )
             }),
             icon: icon(),
+            resizable: true,
             decorations: !self.settings.merged_title(),
+            transparent: self.settings.merged_title(),
             exit_on_close_request: false,
             ..Default::default()
         });
         self.main_window = main_window;
-        open.map(|_| Message::Ignore).chain(self.reveal_tool_tab())
+        self.maximized = false;
+        open.map(|_| Message::Ignore)
+            .chain(window::is_maximized(main_window).map(|m| Message::Window(Window::Maximized(m))))
+            .chain(self.reveal_tool_tab())
     }
     fn window_view(&self, id: window::Id) -> View<'_> {
         let start = std::time::Instant::now();
@@ -506,6 +525,7 @@ enum Popup {
 enum Window {
     Minimize,
     Maximize,
+    Maximized(bool),
     Exit,
     Drag,
     Resize(window::Direction),
@@ -1003,6 +1023,7 @@ struct App {
     suite: Option<std::sync::Arc<kibo::core::suite_context::SuiteContext>>,
     sessions: Option<std::sync::Arc<kibo::session::session_manager::SharedSessionManager>>,
     main_window: window::Id,
+    maximized: bool,
     comparer: comparer::Shelf,
     extensions: extensions::State,
     decoder: decoder::Pipeline,
@@ -1097,6 +1118,7 @@ impl Default for App {
             suite: None,
             sessions: None,
             main_window: window::Id::unique(),
+            maximized: false,
             comparer: Default::default(),
             extensions: Default::default(),
             decoder: Default::default(),
@@ -1790,7 +1812,12 @@ impl App {
                 let id = self.main_window;
                 return match action {
                     Window::Minimize => window::minimize(id, true),
-                    Window::Maximize => window::toggle_maximize(id),
+                    Window::Maximize => window::toggle_maximize(id)
+                        .chain(window::is_maximized(id).map(|m| M::Window(Window::Maximized(m)))),
+                    Window::Maximized(max) => {
+                        self.maximized = max;
+                        Task::none()
+                    }
                     Window::Drag => window::drag(id),
                     Window::Resize(dir) => window::drag_resize(id, dir),
                     Window::Exit => Task::none(),
@@ -2003,6 +2030,8 @@ impl App {
                 self.width = (size.width * self.zoom).round();
                 self.height = (size.height * self.zoom).round();
                 self.fit_scale();
+                return window::is_maximized(self.main_window)
+                    .map(|m| M::Window(Window::Maximized(m)));
             }
             M::OpenListener(port) | M::OpenListenerCertificate(port) => {
                 self.popup = None;

@@ -119,40 +119,61 @@ impl App {
         )
         .width(Fill)
         .height(Fill);
+        let frameless = self.settings.merged_title();
+        let rounded = !self.maximized;
+        let corner_radius = if !rounded {
+            iced::border::Radius::from(0.0)
+        } else if frameless {
+            iced::border::Radius::from(10.0)
+        } else {
+            iced::border::Radius::new(0.0).bottom(8.0)
+        };
         let main: View = container(main)
-            .padding(1)
+            .padding(if rounded { 1 } else { 0 })
             .width(Fill)
             .height(Fill)
-            .style(|theme: &iced::Theme| {
+            .clip(true)
+            .style(move |theme: &iced::Theme| {
                 let dark = theme.extended_palette().is_dark;
                 let stroke = if dark {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
                 } else {
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.22)
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.18)
                 };
-                let rim = if dark {
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.40)
+                let rim = if frameless {
+                    Color::TRANSPARENT
+                } else if dark {
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.35)
                 } else {
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.08)
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.06)
                 };
                 container::Style {
                     background: Some(rim.into()),
                     border: iced::Border {
-                        color: stroke,
-                        width: 1.0,
-                        radius: 0.0.into(),
+                        color: if rounded { stroke } else { Color::TRANSPARENT },
+                        width: if rounded { 1.0 } else { 0.0 },
+                        radius: corner_radius,
                     },
-                    shadow: iced::Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.45 } else { 0.18 }),
-                        offset: iced::Vector::new(0.0, 0.0),
-                        blur_radius: 4.0,
+                    shadow: if rounded {
+                        iced::Shadow {
+                            color: Color::from_rgba(
+                                0.0,
+                                0.0,
+                                0.0,
+                                if dark { 0.42 } else { 0.16 },
+                            ),
+                            offset: iced::Vector::new(0.0, 2.0),
+                            blur_radius: 8.0,
+                        }
+                    } else {
+                        iced::Shadow::default()
                     },
                     ..Default::default()
                 }
             })
             .into();
         let mut layers = stack![main];
-        {
+        if !self.maximized {
             use mouse::Interaction as Cursor;
             use window::Direction::*;
             const EDGE: f32 = 6.;
