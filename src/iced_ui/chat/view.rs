@@ -476,32 +476,291 @@ fn tools_block<'a>(
     col.width(Fill).into()
 }
 
-/// Wraps the active session entry inside a `SELECTED` box with compact vertical
-/// icon-only actions (`Edit`, `Archive`/`Restore`, `Delete`) and hover tooltips.
-fn session_box_with_actions<'a>(entry: View<'a>, archived: bool) -> View<'a> {
-    let icon_btn = |glyph: &'static str, tip: &'static str, action: M| -> View<'a> {
-        iced::widget::tooltip(
-            control(label(glyph).size(12).tone(MUTED), action, CLEAR).padding([1, 4]),
-            paper(label(tip).size(12), HEAD).padding([4, 8]),
-            iced::widget::tooltip::Position::Right,
-        )
-        .into()
+fn session_shadow(theme: &Theme, elevated: bool, hovered: bool) -> iced::Shadow {
+    let dark = theme.extended_palette().is_dark;
+    let base = if dark {
+        Color::BLACK
+    } else {
+        Color::from_rgb8(0x24, 0x1C, 0x16)
     };
+    let (alpha, blur, y) = match (elevated, hovered) {
+        (true, true) => (if dark { 0.48 } else { 0.14 }, 13.0, 3.0),
+        (true, false) => (if dark { 0.38 } else { 0.10 }, 10.0, 2.0),
+        (false, true) => (if dark { 0.36 } else { 0.10 }, 7.0, 2.0),
+        (false, false) => (if dark { 0.24 } else { 0.06 }, 4.0, 1.0),
+    };
+    iced::Shadow {
+        color: base.scale_alpha(alpha),
+        offset: iced::Vector::new(0.0, y),
+        blur_radius: blur,
+    }
+}
+
+fn session_pill_btn<'a>(caption: &'static str, action: M) -> iced::widget::Button<'a, M> {
+    iced::widget::button(label(caption).size(12.5))
+        .on_press(action)
+        .padding([5, 10])
+        .style(|theme: &Theme, status| {
+            let hot = matches!(
+                status,
+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+            );
+            iced::widget::button::Style {
+                background: Some(surface(theme, if hot { SELECTED } else { WHITE }).into()),
+                text_color: theme.palette().text,
+                border: Border::default()
+                    .rounded(7)
+                    .width(1)
+                    .color(surface(theme, LINE)),
+                shadow: session_shadow(theme, false, hot),
+                ..Default::default()
+            }
+        })
+}
+
+fn session_icon_btn<'a>(
+    glyph_str: &'static str,
+    tip: &'static str,
+    action: M,
+    danger: bool,
+) -> View<'a> {
+    let btn_widget = iced::widget::button(
+        container(label(glyph_str).size(12).tone(if danger { MUTED } else { INK }))
+            .width(24)
+            .height(22)
+            .center_x(24)
+            .center_y(22),
+    )
+    .on_press(action)
+    .padding(0)
+    .style(move |theme: &Theme, status| {
+        let hot = matches!(
+            status,
+            iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+        );
+        let dark = theme.extended_palette().is_dark;
+        let (bg, border_color) = if hot && danger {
+            let tint = if dark {
+                Color::from_rgb8(0x4A, 0x24, 0x22)
+            } else {
+                Color::from_rgb8(0xFA, 0xE6, 0xE4)
+            };
+            let edge = Color::from_rgb8(0xC8, 0x4B, 0x3E).scale_alpha(if dark { 0.65 } else { 0.55 });
+            (tint, edge)
+        } else if hot {
+            (surface(theme, SELECTED), surface(theme, LINE))
+        } else {
+            (surface(theme, BG), surface(theme, LINE))
+        };
+        iced::widget::button::Style {
+            background: Some(bg.into()),
+            text_color: theme.palette().text,
+            border: Border::default().rounded(6).width(1).color(border_color),
+            shadow: session_shadow(theme, false, hot),
+            ..Default::default()
+        }
+    });
+    let tooltip_card = container(label(tip).size(11.5))
+        .padding([4, 8])
+        .style(|theme: &Theme| container::Style {
+            background: Some(surface(theme, WHITE).into()),
+            border: Border::default()
+                .rounded(6)
+                .width(1)
+                .color(surface(theme, LINE)),
+            shadow: session_shadow(theme, true, false),
+            ..Default::default()
+        });
+    iced::widget::tooltip(
+        btn_widget,
+        tooltip_card,
+        iced::widget::tooltip::Position::Top,
+    )
+    .into()
+}
+
+fn session_filter_tab<'a>(
+    name: &'static str,
+    filter: sessions_db::SessionFilter,
+    active: bool,
+) -> iced::widget::Button<'a, M> {
+    let caption = if active {
+        bold(name).size(12).tone(ACCENT)
+    } else {
+        label(name).size(12).tone(MUTED)
+    };
+    iced::widget::button(container(caption).center_x(Fill))
+        .on_press(msg(A::SessionFilter(filter)))
+        .padding([5, 6])
+        .width(Fill)
+        .style(move |theme: &Theme, status| {
+            let hot = matches!(
+                status,
+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+            );
+            if active {
+                iced::widget::button::Style {
+                    background: Some(surface(theme, WHITE).into()),
+                    text_color: theme.palette().text,
+                    border: Border::default()
+                        .rounded(6.5)
+                        .width(1)
+                        .color(surface(theme, LINE)),
+                    shadow: session_shadow(theme, false, hot),
+                    ..Default::default()
+                }
+            } else {
+                iced::widget::button::Style {
+                    background: Some(
+                        if hot {
+                            surface(theme, SELECTED).scale_alpha(0.65)
+                        } else {
+                            CLEAR
+                        }
+                        .into(),
+                    ),
+                    text_color: theme.palette().text,
+                    border: Border::default().rounded(6.5),
+                    ..Default::default()
+                }
+            }
+        })
+}
+
+fn session_entry_btn<'a>(
+    content: View<'a>,
+    action: M,
+    selected: bool,
+) -> iced::widget::Button<'a, M> {
+    iced::widget::button(content)
+        .on_press(action)
+        .padding(if selected { [2, 2] } else { [9, 11] })
+        .width(Fill)
+        .style(move |theme: &Theme, status| {
+            let hot = matches!(
+                status,
+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+            );
+            if selected {
+                iced::widget::button::Style {
+                    background: Some(CLEAR.into()),
+                    text_color: theme.palette().text,
+                    ..Default::default()
+                }
+            } else if hot {
+                iced::widget::button::Style {
+                    background: Some(surface(theme, WHITE).into()),
+                    text_color: theme.palette().text,
+                    border: Border::default()
+                        .rounded(9)
+                        .width(1)
+                        .color(surface(theme, LINE)),
+                    shadow: session_shadow(theme, false, true),
+                    ..Default::default()
+                }
+            } else {
+                iced::widget::button::Style {
+                    background: Some(CLEAR.into()),
+                    text_color: theme.palette().text,
+                    border: Border::default()
+                        .rounded(9)
+                        .width(1)
+                        .color(CLEAR),
+                    ..Default::default()
+                }
+            }
+        })
+}
+
+fn session_footer_btn<'a>(caption: &'static str, action: M) -> iced::widget::Button<'a, M> {
+    iced::widget::button(container(bold(caption).size(13)).center_x(Fill))
+        .on_press(action)
+        .padding([8, 12])
+        .width(Fill)
+        .style(|theme: &Theme, status| {
+            let hot = matches!(
+                status,
+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+            );
+            iced::widget::button::Style {
+                background: Some(surface(theme, if hot { SELECTED } else { WHITE }).into()),
+                text_color: theme.palette().text,
+                border: Border::default()
+                    .rounded(9)
+                    .width(1)
+                    .color(surface(theme, LINE)),
+                shadow: session_shadow(theme, true, hot),
+                ..Default::default()
+            }
+        })
+}
+
+fn session_rename_box<'a>(text: &'a str) -> View<'a> {
+    container(
+        row![
+            field("Chat title", text, |v| book(J::Title(v)))
+                .width(Fill)
+                .on_submit(book(J::CommitTitle)),
+            session_pill_btn("Save", book(J::CommitTitle)),
+        ]
+        .spacing(6)
+        .align_y(Center),
+    )
+    .padding([8, 10])
+    .width(Fill)
+    .style(|theme: &Theme| container::Style {
+        background: Some(surface(theme, WHITE).into()),
+        border: Border::default()
+            .rounded(10)
+            .width(1)
+            .color(surface(theme, ACCENT).scale_alpha(0.45)),
+        shadow: session_shadow(theme, true, false),
+        ..Default::default()
+    })
+    .into()
+}
+
+/// Wraps the active session entry inside an elevated card with a subtle accent
+/// indicator and boxed icon-only actions (`Edit`, `Archive`/`Restore`, `Delete`).
+fn session_box_with_actions<'a>(entry: View<'a>, archived: bool) -> View<'a> {
     let (arc_icon, arc_tip) = if archived {
         ("↺", "Restore")
     } else {
         ("◫", "Archive")
     };
-    let actions = column![
-        icon_btn("✎", "Edit", book(J::Rename)),
-        icon_btn(arc_icon, arc_tip, book(J::Archive)),
-        icon_btn("×", "Delete", msg(A::Delete)),
+    let actions = row![
+        space().width(Fill),
+        session_icon_btn("✎", "Edit", book(J::Rename), false),
+        session_icon_btn(arc_icon, arc_tip, book(J::Archive), false),
+        session_icon_btn("×", "Delete", msg(A::Delete), true),
     ]
-    .spacing(1)
-    .align_x(Center);
-    paper(row![entry, actions].spacing(4).align_y(Center), SELECTED)
-        .padding([4, 6])
+    .spacing(5)
+    .align_y(Center);
+    let accent_bar = container(space().width(3).height(32)).style(|theme: &Theme| {
+        container::Style {
+            background: Some(surface(theme, ACCENT).into()),
+            border: Border::default().rounded(2),
+            ..Default::default()
+        }
+    });
+    let card_body = column![
+        row![accent_bar, entry].spacing(8).align_y(Center),
+        actions,
+    ]
+    .spacing(6)
+    .width(Fill);
+    container(card_body)
+        .padding([10, 11])
         .width(Fill)
+        .style(|theme: &Theme| container::Style {
+            background: Some(surface(theme, WHITE).into()),
+            border: Border::default()
+                .rounded(10)
+                .width(1)
+                .color(surface(theme, LINE)),
+            shadow: session_shadow(theme, true, false),
+            ..Default::default()
+        })
         .into()
 }
 
@@ -799,60 +1058,82 @@ impl State {
         let j = &self.journal;
         let current = &self.sessions[self.index];
         let mut heading = row![
-            title(if sidebar { "Sessions" } else { "Chat history" }),
+            title(if sidebar { "Sessions" } else { "Chat history" }).size(15.5),
             space().width(Fill),
-            quiet("+ Text chat", book(J::NewText)),
+            session_pill_btn("+ Text chat", book(J::NewText)),
         ]
+        .spacing(6)
         .align_y(Center);
         if sidebar {
-            heading = heading.push(quiet("Hide", msg(A::ToggleSessions)));
+            heading = heading.push(session_pill_btn("Hide", msg(A::ToggleSessions)));
         }
-        let mut search = row![field("Search chats", &j.search, |v| book(J::Filter(v))).width(Fill)]
-            .align_y(Center);
+        let search_input = field("Search chats", &j.search, |v| book(J::Filter(v)))
+            .width(Fill)
+            .padding([7, 10])
+            .style(|theme: &Theme, _| {
+                let ink = theme.palette().text;
+                text_input::Style {
+                    background: CLEAR.into(),
+                    border: Border::default(),
+                    icon: surface(theme, MUTED),
+                    placeholder: surface(theme, MUTED),
+                    value: ink,
+                    selection: surface(theme, ACCENT).scale_alpha(0.25),
+                }
+            });
+        let mut search_inner = row![search_input].spacing(4).align_y(Center);
         if !j.search.is_empty() {
-            search = search.push(quiet("Clear", book(J::Filter(String::new()))));
+            search_inner = search_inner.push(session_pill_btn("Clear", book(J::Filter(String::new()))));
         }
-        let filter_row = row![
-            control(
-                label("All").size(12),
-                msg(A::SessionFilter(sessions_db::SessionFilter::All)),
-                if self.session_filter == sessions_db::SessionFilter::All {
-                    SELECTED
-                } else {
-                    CLEAR
-                },
-            ),
-            control(
-                label("Agent").size(12),
-                msg(A::SessionFilter(sessions_db::SessionFilter::Agent)),
-                if self.session_filter == sessions_db::SessionFilter::Agent {
-                    SELECTED
-                } else {
-                    CLEAR
-                },
-            ),
-            control(
-                label("Text").size(12),
-                msg(A::SessionFilter(sessions_db::SessionFilter::Text)),
-                if self.session_filter == sessions_db::SessionFilter::Text {
-                    SELECTED
-                } else {
-                    CLEAR
-                },
-            ),
-            control(
-                label("Archived").size(12),
-                msg(A::SessionFilter(sessions_db::SessionFilter::Archived)),
-                if self.session_filter == sessions_db::SessionFilter::Archived {
-                    SELECTED
-                } else {
-                    CLEAR
-                },
-            ),
-        ]
-        .spacing(4);
-        let filters = column![heading, search, filter_row].spacing(8);
-        let mut sessions = column![].spacing(3).width(Fill);
+        let search = container(search_inner)
+            .padding([1, 4])
+            .width(Fill)
+            .style(|theme: &Theme| container::Style {
+                background: Some(surface(theme, WHITE).into()),
+                border: Border::default()
+                    .rounded(9)
+                    .width(1)
+                    .color(surface(theme, LINE)),
+                shadow: session_shadow(theme, false, false),
+                ..Default::default()
+            });
+        let filter_row = container(
+            row![
+                session_filter_tab(
+                    "All",
+                    sessions_db::SessionFilter::All,
+                    self.session_filter == sessions_db::SessionFilter::All,
+                ),
+                session_filter_tab(
+                    "Agent",
+                    sessions_db::SessionFilter::Agent,
+                    self.session_filter == sessions_db::SessionFilter::Agent,
+                ),
+                session_filter_tab(
+                    "Text",
+                    sessions_db::SessionFilter::Text,
+                    self.session_filter == sessions_db::SessionFilter::Text,
+                ),
+                session_filter_tab(
+                    "Archived",
+                    sessions_db::SessionFilter::Archived,
+                    self.session_filter == sessions_db::SessionFilter::Archived,
+                ),
+            ]
+            .spacing(3),
+        )
+        .padding(3)
+        .width(Fill)
+        .style(|theme: &Theme| container::Style {
+            background: Some(surface(theme, HEAD).into()),
+            border: Border::default()
+                .rounded(9)
+                .width(1)
+                .color(surface(theme, LINE)),
+            ..Default::default()
+        });
+        let filters = column![heading, search, filter_row].spacing(10);
+        let mut sessions = column![].spacing(6).width(Fill).padding([2, 2]);
         let mut has_sessions = false;
         let filter = j.search.trim().to_lowercase();
         let ascii_filter = filter.is_ascii();
@@ -891,7 +1172,7 @@ impl State {
             })
             .clip(true)
             .width(Fill);
-            let entry = control(
+            let entry = session_entry_btn(
                 column![
                     title,
                     row![
@@ -899,34 +1180,19 @@ impl State {
                             .size(12)
                             .tone(MUTED)
                             .width(Fill),
-                        label(age).size(12).tone(MUTED),
+                        label(age).size(11.5).tone(MUTED),
                     ]
                     .spacing(4)
                     .align_y(Center)
                 ]
-                .spacing(3),
+                .spacing(3)
+                .into(),
                 msg(A::OpenSavedSession(saved.id)),
-                CLEAR,
-            )
-            .padding(if selected { [4, 4] } else { [8, 10] })
-            .width(Fill);
+                selected,
+            );
             if selected {
                 if let Some(text) = &j.renaming {
-                    sessions = sessions.push(
-                        paper(
-                            row![
-                                field("Chat title", text, |v| book(J::Title(v)))
-                                    .width(Fill)
-                                    .on_submit(book(J::CommitTitle)),
-                                quiet("Save", book(J::CommitTitle)),
-                            ]
-                            .spacing(4)
-                            .align_y(Center),
-                            SELECTED,
-                        )
-                        .padding([6, 8])
-                        .width(Fill),
-                    );
+                    sessions = sessions.push(session_rename_box(text));
                 } else {
                     sessions = sessions.push(session_box_with_actions(
                         entry.into(),
@@ -934,9 +1200,14 @@ impl State {
                     ));
                 }
             } else {
-                let mut item = row![entry].spacing(2).align_y(Center);
+                let mut item = row![entry].spacing(5).align_y(Center);
                 if !self.sessions.iter().any(|s| s.db_id == Some(saved.id)) {
-                    item = item.push(quiet("×", msg(A::DeleteSavedSession(saved.id))));
+                    item = item.push(session_icon_btn(
+                        "×",
+                        "Delete",
+                        msg(A::DeleteSavedSession(saved.id)),
+                        true,
+                    ));
                 }
                 sessions = sessions.push(item);
             }
@@ -962,9 +1233,10 @@ impl State {
             }
             has_sessions = true;
             let kind = if s.tools_enabled { "Agent" } else { "Text" };
-            let entry = control(
+            let selected = i == self.index;
+            let entry = session_entry_btn(
                 column![
-                    container(if i == self.index {
+                    container(if selected {
                         bold(name).tone(ACCENT)
                     } else {
                         label(name)
@@ -975,29 +1247,14 @@ impl State {
                         .size(12)
                         .tone(MUTED),
                 ]
-                .spacing(3),
+                .spacing(3)
+                .into(),
                 msg(A::Open(i)),
-                CLEAR,
-            )
-            .padding(if i == self.index { [4, 4] } else { [8, 10] })
-            .width(Fill);
-            if i == self.index {
+                selected,
+            );
+            if selected {
                 if let Some(text) = &j.renaming {
-                    sessions = sessions.push(
-                        paper(
-                            row![
-                                field("Chat title", text, |v| book(J::Title(v)))
-                                    .width(Fill)
-                                    .on_submit(book(J::CommitTitle)),
-                                quiet("Save", book(J::CommitTitle)),
-                            ]
-                            .spacing(4)
-                            .align_y(Center),
-                            SELECTED,
-                        )
-                        .padding([6, 8])
-                        .width(Fill),
-                    );
+                    sessions = sessions.push(session_rename_box(text));
                 } else {
                     sessions = sessions.push(session_box_with_actions(
                         entry.into(),
@@ -1048,27 +1305,40 @@ impl State {
             .height(Fill)
             .into();
         }
-        let storage = if current.tools_enabled {
+        let (storage, persisted) = if current.tools_enabled {
             if current.save_sqlite {
-                "Local saving enabled (redacted SQLite)"
+                ("Local saving enabled (redacted SQLite)", true)
             } else {
-                "Conversation in memory only"
+                ("Conversation in memory only", false)
             }
         } else if current.record.keep && !current.private_history {
-            "Local saving enabled (plain text)"
+            ("Local saving enabled (plain text)", true)
         } else {
-            "Conversation in memory only"
+            ("Conversation in memory only", false)
         };
-        let body = column![
-            label(storage).size(12).tone(MUTED),
-            if self.page == Page::History {
-                btn("Back to chat", msg(A::Page(Page::Chat)))
+        let status_dot = container(space().width(7).height(7)).style(move |theme: &Theme| {
+            let dot_color = if persisted {
+                Color::from_rgb8(0x3D, 0x99, 0x70)
             } else {
-                btn("Manage chat", msg(A::Page(Page::History)))
+                surface(theme, MUTED).scale_alpha(0.55)
+            };
+            container::Style {
+                background: Some(dot_color.into()),
+                border: Border::default().rounded(4),
+                ..Default::default()
             }
-            .width(Fill)
+        });
+        let body = column![
+            row![status_dot, label(storage).size(11.5).tone(MUTED)]
+                .spacing(6)
+                .align_y(Center),
+            if self.page == Page::History {
+                session_footer_btn("Back to chat", msg(A::Page(Page::Chat)))
+            } else {
+                session_footer_btn("Manage chat", msg(A::Page(Page::History)))
+            }
         ]
-        .spacing(8);
+        .spacing(10);
         column![filters, history, hline(), body]
             .spacing(12)
             .height(Fill)
@@ -1084,7 +1354,7 @@ impl State {
                 field("Chat name", text, |v| book(J::Title(v)))
                     .width(Fill)
                     .on_submit(book(J::CommitTitle)),
-                btn("Save name", book(J::CommitTitle)),
+                session_pill_btn("Save name", book(J::CommitTitle)),
             ]
         } else {
             let archive = if current.record.archived {
@@ -1094,8 +1364,8 @@ impl State {
             };
             row![
                 bold("Current session").size(12).tone(MUTED).width(Fill),
-                btn("Rename", book(J::Rename)),
-                btn(archive, book(J::Archive)),
+                session_pill_btn("Rename", book(J::Rename)),
+                session_pill_btn(archive, book(J::Archive)),
             ]
         };
         let mut actions = column![
