@@ -1425,7 +1425,11 @@ pub fn evaluate_tool_policy(
                 }
             }
         },
-        RiskTier::DestructiveOrDisk => unreachable!("handled above"),
+        RiskTier::DestructiveOrDisk => SafetyDecision::RequireApproval(format!(
+            "Approval required to run tool '{}' ({}).",
+            call.name,
+            risk.label()
+        )),
     }
 }
 

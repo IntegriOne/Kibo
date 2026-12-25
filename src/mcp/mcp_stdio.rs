@@ -14,6 +14,9 @@ use std::{
 };
 use url::Url;
 
+const MAX_STDIO_HEADERS: usize = 128;
+const MAX_STDIO_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 pub struct StdioHttpResponse {
     pub status: u16,
     pub content_type: String,
@@ -66,8 +69,10 @@ pub fn build_headers(line: &str, token: &str) -> Vec<(String, String)> {
                 .get("method")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            headers.push(("MCP-Protocol-Version".to_string(), version.to_string()));
-            headers.push(("Mcp-Method".to_string(), method.to_string()));
+            if !version.contains(['\r', '\n']) && !method.contains(['\r', '\n']) {
+                headers.push(("MCP-Protocol-Version".to_string(), version.to_string()));
+                headers.push(("Mcp-Method".to_string(), method.to_string()));
+            }
             if requires_name(method) {
                 if let Some(name) = routed_name(&message) {
                     let encoded = STANDARD.encode(name.as_bytes());
@@ -173,6 +178,7 @@ fn post_loopback(
 
     let mut content_type = String::new();
     let mut content_len: Option<usize> = None;
+    let mut header_count = 0usize;
     loop {
         let mut line = String::new();
         if buf.read_line(&mut line)? == 0 {
@@ -181,6 +187,13 @@ fn post_loopback(
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_STDIO_HEADERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many HTTP response headers",
+            ));
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("content-type") {
@@ -193,10 +206,23 @@ fn post_loopback(
 
     let mut raw_body = Vec::new();
     if let Some(len) = content_len {
+        if len > MAX_STDIO_BODY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response body exceeds maximum allowed size",
+            ));
+        }
         let mut take = buf.take(len as u64);
         take.read_to_end(&mut raw_body)?;
     } else {
-        buf.read_to_end(&mut raw_body)?;
+        let mut take = buf.take((MAX_STDIO_BODY_BYTES as u64) + 1);
+        take.read_to_end(&mut raw_body)?;
+        if raw_body.len() > MAX_STDIO_BODY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response body exceeds maximum allowed size",
+            ));
+        }
     }
     let body = String::from_utf8(raw_body)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;

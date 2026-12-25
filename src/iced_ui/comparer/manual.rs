@@ -92,12 +92,13 @@ impl Scratch {
                     self.pending_load = [None, None];
                 }
             }
-            Edit(i, action) => {
+            Edit(i, action) if i < 2 => {
                 if action.is_edit() {
                     self.set_output(String::new());
                 }
                 self.inputs[i].perform(action);
             }
+            Edit(_, _) => {}
             OutputEdit(action) => {
                 if !action.is_edit() {
                     self.output_view.perform(action);

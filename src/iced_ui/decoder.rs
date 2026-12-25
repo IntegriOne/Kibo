@@ -339,7 +339,7 @@ impl Stage {
             controls = controls.push(tooltip(
                 container(
                     label(&self.error)
-                        .color(SEVERITIES[0])
+                        .tone(SEVERITIES[0])
                         .size(12)
                         .wrapping(text::Wrapping::None),
                 )
@@ -559,7 +559,7 @@ impl Pipeline {
             return None;
         }
         let (from, request) = self.pending.take()?;
-        let source = &self.stages[from];
+        let source = self.stages.get(from)?;
         let work = Work {
             from,
             request,
@@ -592,7 +592,7 @@ impl Pipeline {
         }
         for (offset, panel) in result.panels.into_iter().enumerate() {
             let i = result.from + offset;
-            if offset != 0 {
+            while self.stages.len() <= i {
                 self.stages.push(Stage::default());
             }
             let stage = &mut self.stages[i];
@@ -888,9 +888,10 @@ impl App {
                 } else if stage.editing {
                     stage.editor.perform(action);
                     let data = decoder_tool::parse(&stage.editor.text(), stage.hex);
-                    let start = stage.page * PAGE;
-                    let end = start + data.len();
-                    stage.bytes.splice(start..stage.page_end, data);
+                    let start = (stage.page.saturating_mul(PAGE)).min(stage.bytes.len());
+                    let page_end = stage.page_end.clamp(start, stage.bytes.len());
+                    let end = start.saturating_add(data.len());
+                    stage.bytes.splice(start..page_end, data);
                     stage.page_end = end;
                     self.project.decoder_chain.edit(i, &stage.bytes);
                     pipeline.recompute(&mut self.project, i, Request::Refresh);
@@ -956,7 +957,7 @@ impl App {
             }
             Clear => self.set_decoder_input(String::new()),
             Remove(i) if self.project.decoder_chain.remove(i) => {
-                let source = i.min(pipeline.stages.len() - 1);
+                let source = i.min(pipeline.stages.len().saturating_sub(1));
                 pipeline.recompute(&mut self.project, source, Request::Refresh);
                 self.mark_dirty();
             }

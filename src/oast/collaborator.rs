@@ -75,13 +75,14 @@ pub trait CollaboratorListener: Send + Sync {
 
 /// Manages an active Interactsh session, background polling, and interaction correlation.
 pub struct Collaborator {
-    client: Arc<Mutex<Option<Interactsh>>>,
+    client: Arc<Mutex<Option<Arc<Interactsh>>>>,
     running: Arc<AtomicBool>,
     interactions: Arc<Mutex<Vec<Interaction>>>,
     listeners: Arc<Mutex<Vec<Arc<dyn CollaboratorListener>>>>,
     status: Arc<Mutex<String>>,
     poll_signal: Arc<(Mutex<bool>, Condvar)>,
-    poller: Mutex<Option<JoinHandle<()>>>,
+    poll_gate: Arc<Mutex<()>>,
+    poller: Mutex<Option<(Arc<AtomicBool>, JoinHandle<()>)>>,
 }
 
 impl Default for Collaborator {
@@ -99,6 +100,7 @@ impl Collaborator {
             listeners: Arc::new(Mutex::new(Vec::new())),
             status: Arc::new(Mutex::new("not started".to_string())),
             poll_signal: Arc::new((Mutex::new(false), Condvar::new())),
+            poll_gate: Arc::new(Mutex::new(())),
             poller: Mutex::new(None),
         }
     }
@@ -116,7 +118,7 @@ impl Collaborator {
                 .client
                 .lock()
                 .ok()
-                .and_then(|guard| guard.as_ref().map(Interactsh::is_registered))
+                .and_then(|guard| guard.as_ref().map(|c| c.is_registered()))
                 .unwrap_or(false)
     }
 
@@ -203,72 +205,88 @@ impl Collaborator {
 
         let host = client.server_host().to_string();
         if let Ok(mut guard) = self.client.lock() {
-            *guard = Some(client);
+            *guard = Some(Arc::new(client));
         }
+        let session_running = Arc::new(AtomicBool::new(true));
         self.running.store(true, Ordering::Release);
         self.set_status(&format!("registered with {host}"));
 
         let client_ref = Arc::clone(&self.client);
-        let running = Arc::clone(&self.running);
+        let worker_running = Arc::clone(&session_running);
         let interactions = Arc::clone(&self.interactions);
         let listeners = Arc::clone(&self.listeners);
         let status = Arc::clone(&self.status);
         let poll_signal = Arc::clone(&self.poll_signal);
+        let poll_gate = Arc::clone(&self.poll_gate);
 
         let handle = crate::core::resource_pool::spawn_managed(
             crate::core::resource_pool::ThreadClass::Service,
             "kibo-collaborator-poll",
             move || {
-            while running.load(Ordering::Acquire) {
-                if let Err(err) = poll_once(&client_ref, &running, &interactions, &listeners) {
-                    if !running.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if let Ok(mut s) = status.lock() {
-                        *s = format!("poll error: {err}");
-                    }
-                    notify_status(&listeners, &format!("poll error: {err}"));
-                }
-
-                let (lock, cvar) = &*poll_signal;
-                if let Ok(mut triggered) = lock.lock() {
-                    if !*triggered && running.load(Ordering::Acquire) {
-                        let wait_res =
-                            cvar.wait_timeout(triggered, Duration::from_millis(POLL_INTERVAL_MS));
-                        if let Ok((guard, _)) = wait_res {
-                            triggered = guard;
-                        } else {
-                            continue;
+                while worker_running.load(Ordering::Acquire) {
+                    if let Err(err) = poll_once(
+                        &client_ref,
+                        &worker_running,
+                        &poll_gate,
+                        &interactions,
+                        &listeners,
+                        &status,
+                    ) {
+                        if !worker_running.load(Ordering::Acquire) {
+                            break;
                         }
+                        let msg = format!("poll error: {err}");
+                        if let Ok(mut s) = status.lock() {
+                            *s = msg.clone();
+                        }
+                        notify_status(&listeners, &msg);
                     }
-                    *triggered = false;
+
+                    let (lock, cvar) = &*poll_signal;
+                    if let Ok(mut triggered) = lock.lock() {
+                        if !*triggered && worker_running.load(Ordering::Acquire) {
+                            let wait_res = cvar.wait_timeout(
+                                triggered,
+                                Duration::from_millis(POLL_INTERVAL_MS),
+                            );
+                            if let Ok((guard, _)) = wait_res {
+                                triggered = guard;
+                            } else {
+                                continue;
+                            }
+                        }
+                        *triggered = false;
+                    }
                 }
-            }
-        },
+            },
         )
         .map_err(|e| format!("could not start collaborator poller thread: {e}"))?;
 
         if let Ok(mut guard) = self.poller.lock() {
-            *guard = Some(handle);
+            *guard = Some((session_running, handle));
         }
         Ok(())
     }
 
     /// Stops background polling and clears the active Interactsh client.
     pub fn stop(&self) {
-        self.running.store(false, Ordering::Release);
+        let was_running = self.running.swap(false, Ordering::AcqRel);
+        if let Ok(mut guard) = self.poller.lock()
+            && let Some((session_running, handle)) = guard.take()
+        {
+            session_running.store(false, Ordering::Release);
+            drop(handle);
+        }
         let (lock, cvar) = &*self.poll_signal;
         if let Ok(mut triggered) = lock.lock() {
             *triggered = true;
             cvar.notify_all();
         }
-        if let Ok(mut guard) = self.poller.lock() {
-            if let Some(handle) = guard.take() {
-                drop(handle);
-            }
-        }
         if let Ok(mut guard) = self.client.lock() {
             *guard = None;
+        }
+        if was_running {
+            self.set_status("stopped");
         }
     }
 
@@ -281,17 +299,25 @@ impl Collaborator {
         }
     }
 
-    /// Polls synchronously once and returns any error message.
+    /// Polls synchronously once (serialized against background auto-poll) and returns any error.
     pub fn poll_now_and_wait(&self) -> Result<(), String> {
         if !self.is_running() {
             return Ok(());
         }
-        poll_once(
+        let res = poll_once(
             &self.client,
             &self.running,
+            &self.poll_gate,
             &self.interactions,
             &self.listeners,
-        )
+            &self.status,
+        );
+        if let Err(ref err) = res
+            && self.running.load(Ordering::Acquire)
+        {
+            self.set_status(&format!("poll error: {err}"));
+        }
+        res
     }
 
     /// Returns a fresh payload hostname when registered.
@@ -361,24 +387,35 @@ fn host_of(server: &str) -> Option<&str> {
 }
 
 fn poll_once(
-    client_lock: &Arc<Mutex<Option<Interactsh>>>,
+    client_lock: &Arc<Mutex<Option<Arc<Interactsh>>>>,
     running: &Arc<AtomicBool>,
+    poll_gate: &Arc<Mutex<()>>,
     interactions_lock: &Arc<Mutex<Vec<Interaction>>>,
     listeners_lock: &Arc<Mutex<Vec<Arc<dyn CollaboratorListener>>>>,
+    status_lock: &Arc<Mutex<String>>,
 ) -> Result<(), String> {
+    let _gate = poll_gate
+        .lock()
+        .map_err(|_| "collaborator poll gate poisoned".to_string())?;
     if !running.load(Ordering::Acquire) {
         return Ok(());
     }
-    let fresh = {
+    // Clone the Arc<Interactsh> and release client_lock immediately so UI-thread
+    // reads (is_running, payload_host, stop) never block on network I/O.
+    let client = {
         let guard = client_lock
             .lock()
             .map_err(|_| "collaborator client lock poisoned".to_string())?;
         let Some(client) = guard.as_ref() else {
             return Ok(());
         };
-        client.poll()?
+        Arc::clone(client)
     };
+    let fresh = client.poll()?;
 
+    if !running.load(Ordering::Acquire) {
+        return Ok(());
+    }
     if !fresh.is_empty() {
         if let Ok(mut guard) = interactions_lock.lock() {
             guard.extend(fresh.iter().cloned());
@@ -388,6 +425,21 @@ fn poll_once(
                 listener.interactions_added(&fresh);
             }
         }
+    }
+    // Clear any transient poll error once a subsequent poll succeeds.
+    let recovered = {
+        let mut recovered = None;
+        if let Ok(mut s) = status_lock.lock()
+            && s.starts_with("poll error:")
+        {
+            let msg = format!("registered with {}", client.server_host());
+            *s = msg.clone();
+            recovered = Some(msg);
+        }
+        recovered
+    };
+    if let Some(msg) = recovered {
+        notify_status(listeners_lock, &msg);
     }
     Ok(())
 }

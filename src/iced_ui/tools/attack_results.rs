@@ -2797,7 +2797,7 @@ fn window_overlay_view<'a>(id: iced::window::Id, window: &'a Results) -> Option<
             let mut list = column![].width(200);
             list = list.push(
                 control(
-                    container(label("Highlight").size(12).color(INK)).padding([4, 8]),
+                    container(label("Highlight").size(12)).padding([4, 8]),
                     send(Event::OverlayClose),
                     HEAD,
                 )
@@ -2907,7 +2907,13 @@ fn window_overlay_view<'a>(id: iced::window::Id, window: &'a Results) -> Option<
                 search_col = search_col.push(
                     label(format!("Invalid regex: {err}"))
                         .size(11.5)
-                        .color(Color::from_rgb8(185, 28, 28)),
+                        .style(|theme: &Theme| text::Style {
+                            color: Some(if theme.extended_palette().is_dark {
+                                Color::from_rgb8(255, 135, 138)
+                            } else {
+                                Color::from_rgb8(185, 28, 28)
+                            }),
+                        }),
                 );
             }
             groups = groups.push(filter_group(

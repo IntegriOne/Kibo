@@ -466,13 +466,14 @@ impl Comparison {
                     return self.follow(0);
                 }
             }
-            Scroll(side, raw_y) => {
+            Scroll(side, raw_y) if side < 2 => {
                 let y = if raw_y.is_finite() { raw_y.max(0.) } else { 0. };
                 self.panes[side].y = y;
                 if self.sync && (self.panes[1 - side].y - y).abs() > 0.5 {
                     return self.follow(side);
                 }
             }
+            Scroll(_, _) => {}
             ViewportStep(id, side, forward) => {
                 let Some(pane) = self.panes.get(side) else {
                     return Task::none();
@@ -485,17 +486,19 @@ impl Comparison {
                 })
                 .map(move |y| M::Comparison(id, Scroll(side, y)));
             }
-            Hex(side, value) => {
+            Hex(side, value) if side < 2 => {
                 self.active_side = side;
                 let pane = &mut self.panes[side];
-                let pos = pane.current.map_or_else(
-                    || pane.start(),
-                    |i| range(&self.blocks[self.changes[i]], side).start,
-                );
+                let pos = pane
+                    .current
+                    .and_then(|i| self.changes.get(i))
+                    .and_then(|&idx| self.blocks.get(idx))
+                    .map_or_else(|| pane.start(), |block| range(block, side).start);
                 pane.hex = value;
                 return pane.go(pos);
             }
-            Page(side, page) => {
+            Hex(_, _) => {}
+            Page(side, page) if side < 2 => {
                 self.active_side = side;
                 let pane = &mut self.panes[side];
                 pane.page = page.min(pane.pages().saturating_sub(1));
@@ -508,7 +511,8 @@ impl Comparison {
                     task
                 };
             }
-            Jump(side, forward) => {
+            Page(_, _) => {}
+            Jump(side, forward) if side < 2 => {
                 self.active_side = side;
                 let n = self.changes.len();
                 if n == 0 {
@@ -520,7 +524,9 @@ impl Comparison {
                     (Some(i), true) => (i + 1) % n,
                     (Some(i), false) => (i + n - 1) % n,
                 };
-                let block = &self.blocks[self.changes[target]];
+                let Some(block) = self.changes.get(target).and_then(|&idx| self.blocks.get(idx)) else {
+                    return Task::none();
+                };
                 let mut tasks = Vec::new();
                 for (i, pane) in self.panes.iter_mut().enumerate() {
                     if self.sync || i == side {
@@ -530,6 +536,7 @@ impl Comparison {
                 }
                 return Task::batch(tasks);
             }
+            Jump(_, _) => {}
             Select(side, selected) => {
                 if side < 2 {
                     self.active_side = side;

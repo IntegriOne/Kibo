@@ -182,7 +182,9 @@ impl Catalog {
             number += 1;
             let suffix = format!("-{number}");
             // valid_name allows only ASCII and at most 64 bytes.
-            candidate = format!("{}{}", &base[..base.len().min(64 - suffix.len())], suffix);
+            let limit = 64usize.saturating_sub(suffix.len());
+            let cut = base.floor_char_boundary(base.len().min(limit));
+            candidate = format!("{}{}", &base[..cut], suffix);
         }
         candidate
     }

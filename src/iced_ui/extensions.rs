@@ -690,7 +690,14 @@ fn help(page: usize) -> View<'static> {
         });
     tooltip(
         control(icon, M::Toggle(Popup::Extension(Dialog::Help(page))), CLEAR).padding(2),
-        paper(label(format!("About {}", PAGES[page])), HEAD).padding(6),
+        paper(
+            label(format!(
+                "About {}",
+                PAGES.get(page).copied().unwrap_or("Extensions")
+            )),
+            HEAD,
+        )
+        .padding(6),
         tooltip::Position::Bottom,
     )
     .into()

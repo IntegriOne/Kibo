@@ -82,7 +82,13 @@ impl App {
         if self.drafts.prefix == 0 {
             return text;
         }
-        let mut result = self.project.drafts[self.draft][..self.drafts.prefix].to_owned();
+        let raw = self
+            .project
+            .drafts
+            .get(self.draft)
+            .map_or("", String::as_str);
+        let prefix = raw.floor_char_boundary(self.drafts.prefix.min(raw.len()));
+        let mut result = raw[..prefix].to_owned();
         result.push_str(&text);
         result
     }
@@ -94,8 +100,13 @@ impl App {
             return;
         }
         // History offsets belong to the projection visible when the edit was made.
-        let old: text_editor::Content =
-            text_editor::Content::with_text(&self.project.drafts[self.draft][prefix..]);
+        let raw = self
+            .project
+            .drafts
+            .get(self.draft)
+            .map_or("", String::as_str);
+        let safe_prefix = raw.floor_char_boundary(prefix.min(raw.len()));
+        let old: text_editor::Content = text_editor::Content::with_text(&raw[safe_prefix..]);
         let line_width =
             |row: &text_editor::Line<'_>| row.text.len() + row.ending.as_str().len().max(1);
         let translate = |pos: text_editor::Position| {
@@ -207,7 +218,8 @@ impl App {
             .drafts
             .get(self.draft)
             .map_or("", String::as_str);
-        let (head, visible) = text.split_at(self.drafts.prefix);
+        let split = text.floor_char_boundary(self.drafts.prefix.min(text.len()));
+        let (head, visible) = text.split_at(split);
         let prefix = encoding.byte_len(head);
         let data = encoding.bytes(visible);
         let pages = data.len().div_ceil(PAGE_BYTES).max(1);

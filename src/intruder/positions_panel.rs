@@ -179,7 +179,7 @@ fn finish(lines: Vec<String>, host: &str, eol: &str) -> String {
         if line.is_empty() {
             break; // end of the headers
         }
-        if line.len() >= 5 && line[..5].eq_ignore_ascii_case("Host:") {
+        if line.as_bytes().get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"Host:")) {
             let mut out = lines.clone();
             out[i] = format!("Host: {host}");
             return out.join(eol);

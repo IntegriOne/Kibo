@@ -6,7 +6,11 @@ use crate::intruder::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+
+/// Maximum bytes streamed from a simple-list payload file to prevent OOM on giant files.
+const MAX_PAYLOAD_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Decode payload list bytes as UTF-8 (stripping an optional UTF-8 BOM) with ISO-8859-1 fallback.
 pub fn decode_payload_bytes(raw: &[u8]) -> String {
@@ -16,12 +20,43 @@ pub fn decode_payload_bytes(raw: &[u8]) -> String {
     }
 }
 
-/// Read payload lines from a file on disk (UTF-8 with Latin-1 fallback), capped at `CAP`.
+/// Read payload lines from a file on disk (UTF-8 with Latin-1 fallback), capped at `CAP` lines
+/// and `MAX_PAYLOAD_FILE_BYTES` bytes.
 pub fn read_payload_file(path: &Path) -> Result<Vec<String>, String> {
-    let raw =
-        std::fs::read(path).map_err(|err| format!("Could not read {}: {err}", path.display()))?;
-    let text = decode_payload_bytes(&raw);
-    Ok(text.lines().take(CAP).map(ToString::to_string).collect())
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("Could not read {}: {err}", path.display()))?;
+    let mut reader = BufReader::new(file.take(MAX_PAYLOAD_FILE_BYTES));
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let mut first_line = true;
+    while out.len() < CAP {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|err| format!("Could not read {}: {err}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        let line = match std::str::from_utf8(&buf) {
+            Ok(text) => {
+                if first_line {
+                    text.strip_prefix('\u{feff}').unwrap_or(text).to_string()
+                } else {
+                    text.to_string()
+                }
+            }
+            Err(_) => crate::core::bytes::latin1(&buf),
+        };
+        first_line = false;
+        out.push(line);
+    }
+    Ok(out)
 }
 
 /// Hand-built list of payload strings with file load, deduplication, and built-in list presets.

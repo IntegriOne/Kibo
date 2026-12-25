@@ -5594,18 +5594,30 @@ fn tool_source_map(args: &Value) -> Result<Value, String> {
 }
 
 fn tool_comparer_diff(args: &Value) -> Result<Value, String> {
+    const MAX_TOOL_DIFF_BYTES: usize = 512 * 1024;
     let left = arg_str(args, "left").ok_or("Missing left text.")?;
     let right = arg_str(args, "right").ok_or("Missing right text.")?;
-    let blocks = compare_bytes(left.as_bytes(), right.as_bytes(), DiffMode::Words);
+    let left_bytes = left.as_bytes();
+    let right_bytes = right.as_bytes();
+    if left_bytes.len() > MAX_TOOL_DIFF_BYTES || right_bytes.len() > MAX_TOOL_DIFF_BYTES {
+        return Err(format!(
+            "Inputs exceed maximum diff size ({MAX_TOOL_DIFF_BYTES} bytes per side)."
+        ));
+    }
+    let blocks = compare_bytes(left_bytes, right_bytes, DiffMode::Words);
     let diffs: Vec<Value> = blocks
         .iter()
         .filter(|b| b.kind != kibo::comparer::diff::Kind::Same)
         .take(50)
         .map(|b| {
+            let ls = b.left.start.min(left_bytes.len());
+            let le = b.left.end.min(left_bytes.len()).max(ls);
+            let rs = b.right.start.min(right_bytes.len());
+            let re = b.right.end.min(right_bytes.len()).max(rs);
             json!({
                 "kind": format!("{:?}", b.kind),
-                "left": &left[b.left.start.min(left.len())..b.left.end.min(left.len())],
-                "right": &right[b.right.start.min(right.len())..b.right.end.min(right.len())],
+                "left": String::from_utf8_lossy(&left_bytes[ls..le]),
+                "right": String::from_utf8_lossy(&right_bytes[rs..re]),
             })
         })
         .collect();

@@ -213,7 +213,7 @@ impl Analysis {
                 AnalysisStatus::Cancelling => "collecting tokens...",
                 AnalysisStatus::Cancelled => "analysis cancelled",
                 AnalysisStatus::Failed(error) => error.as_str(),
-                AnalysisStatus::Ready(_) => unreachable!(),
+                AnalysisStatus::Ready(_) => "",
             };
             return container(column![tabs, label(message).font(Font::MONOSPACE)].spacing(8))
                 .padding(12)
@@ -946,20 +946,44 @@ impl App {
             A::StopLive => {
                 if let Some(handle) = s.live.handle.take() {
                     handle.stop();
-                    s.live.tokens = handle.tokens_snapshot();
                     let mut snap = handle.snapshot();
+                    if snap.tokens > s.live.tokens.len() {
+                        s.live
+                            .tokens
+                            .extend(handle.tokens_since(s.live.tokens.len()));
+                    }
                     snap.running = false;
                     s.live.snapshot = snap;
+                    // Reap worker threads off the UI thread so slow sockets never freeze the GUI.
+                    if kibo::core::resource_pool::spawn_managed(
+                        kibo::core::resource_pool::ThreadClass::Io,
+                        "ui-sequencer-reap",
+                        move || drop(handle),
+                    )
+                    .is_err()
+                    {
+                        // Thread pool unavailable; drop handled by fallback if spawn fails.
+                    }
                 }
                 return self.refresh_live_analysis(true);
             }
             A::LiveTick => {
                 if let Some(handle) = &s.live.handle {
                     let snap = handle.snapshot();
-                    s.live.tokens = handle.tokens_snapshot();
+                    if snap.tokens > s.live.tokens.len() {
+                        s.live
+                            .tokens
+                            .extend(handle.tokens_since(s.live.tokens.len()));
+                    }
                     s.live.snapshot = snap;
-                    if !s.live.snapshot.running {
-                        s.live.handle = None;
+                    if !s.live.snapshot.running
+                        && let Some(done) = s.live.handle.take()
+                    {
+                        let _ = kibo::core::resource_pool::spawn_managed(
+                            kibo::core::resource_pool::ThreadClass::Io,
+                            "ui-sequencer-reap",
+                            move || drop(done),
+                        );
                     }
                 }
                 let finished = !s.live.snapshot.running;
@@ -967,7 +991,12 @@ impl App {
             }
             A::AnalyzeLive => {
                 if let Some(handle) = &s.live.handle {
-                    s.live.tokens = handle.tokens_snapshot();
+                    let snap = handle.snapshot();
+                    if snap.tokens > s.live.tokens.len() {
+                        s.live
+                            .tokens
+                            .extend(handle.tokens_since(s.live.tokens.len()));
+                    }
                 }
                 if s.live.tokens.len() < MIN_SAMPLE {
                     s.live.notice = format!(

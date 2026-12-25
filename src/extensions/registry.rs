@@ -449,7 +449,9 @@ impl ExtensionRegistry {
         }
         let generation = Self::allocate_generation(&mut inner)?;
         let signal = Arc::new(StopSignal::new());
-        let entry = inner.entries.get_mut(key).expect("checked above");
+        let Some(entry) = inner.entries.get_mut(key) else {
+            return Err(RegistryError::NotFound);
+        };
         entry.status = Status::Loading;
         entry.generation = generation;
         entry.error = None;
@@ -489,16 +491,11 @@ impl ExtensionRegistry {
         let result = match launched {
             Ok((handle, initial)) => {
                 let mut inner = self.lock();
-                let current = inner.entries.get_mut(&ticket.key).is_some_and(|entry| {
+                if let Some(entry) = inner.entries.get_mut(&ticket.key).filter(|entry| {
                     entry.generation == ticket.generation
                         && entry.status == Status::Loading
                         && !entry.remove_requested
-                });
-                if current {
-                    let entry = inner
-                        .entries
-                        .get_mut(&ticket.key)
-                        .expect("current entry exists");
+                }) {
                     entry.status = Status::Active;
                     entry.worker = Some(handle);
                     entry.value = initial;
@@ -522,14 +519,9 @@ impl ExtensionRegistry {
                     _ => "load-error",
                 };
                 let mut inner = self.lock();
-                let current = inner.entries.get_mut(&ticket.key).is_some_and(|entry| {
+                if let Some(entry) = inner.entries.get_mut(&ticket.key).filter(|entry| {
                     entry.generation == ticket.generation && entry.status == Status::Loading
-                });
-                if current {
-                    let entry = inner
-                        .entries
-                        .get_mut(&ticket.key)
-                        .expect("current entry exists");
+                }) {
                     entry.status = Status::Failed;
                     entry.worker = None;
                     entry.busy = false;
@@ -654,21 +646,24 @@ impl ExtensionRegistry {
         }
         validate_title_conflict(&inner, snapshot, Some(key))?;
         let generation = Self::allocate_generation(&mut inner)?;
-        inner.reload_candidate = Some(ReloadReservation {
-            key: key.clone(),
-            generation,
-        });
-        let entry = inner.entries.get_mut(key).expect("checked above");
+        let Some(entry) = inner.entries.get_mut(key) else {
+            return Err(RegistryError::NotFound);
+        };
+        let previous_generation = entry.generation;
         entry.reloading = Some(generation);
         entry.error = None;
         entry.push_diagnostic(
             "reload",
             &format!("Validating candidate generation {generation}"),
         );
+        inner.reload_candidate = Some(ReloadReservation {
+            key: key.clone(),
+            generation,
+        });
         Ok(ReloadTicket {
             key: key.clone(),
             generation,
-            previous_generation: entry.generation,
+            previous_generation,
         })
     }
 
@@ -698,17 +693,12 @@ impl ExtensionRegistry {
         let result = match launched {
             Ok((handle, _initial)) => {
                 let mut inner = self.lock();
-                let current = inner.entries.get(&ticket.key).is_some_and(|entry| {
+                if let Some(entry) = inner.entries.get_mut(&ticket.key).filter(|entry| {
                     entry.status == Status::Active
                         && entry.generation == ticket.previous_generation
                         && entry.reloading == Some(ticket.generation)
                         && !entry.busy
-                });
-                if current {
-                    let entry = inner
-                        .entries
-                        .get_mut(&ticket.key)
-                        .expect("current entry exists");
+                }) {
                     old_worker = entry.worker.replace(handle);
                     entry.manifest = snapshot.manifest.clone();
                     entry.folder = snapshot.folder.clone();
@@ -734,16 +724,11 @@ impl ExtensionRegistry {
             Err(error) => {
                 let message = error.describe();
                 let mut inner = self.lock();
-                let current = inner.entries.get(&ticket.key).is_some_and(|entry| {
+                if let Some(entry) = inner.entries.get_mut(&ticket.key).filter(|entry| {
                     entry.status == Status::Active
                         && entry.generation == ticket.previous_generation
                         && entry.reloading == Some(ticket.generation)
-                });
-                if current {
-                    let entry = inner
-                        .entries
-                        .get_mut(&ticket.key)
-                        .expect("current entry exists");
+                }) {
                     entry.reloading = None;
                     entry.error = Some(message.clone());
                     entry.push_diagnostic("reload-error", &message);

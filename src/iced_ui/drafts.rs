@@ -390,7 +390,8 @@ impl App {
         let t = &mut self.drafts;
         t.inactive
             .resize_with(self.project.drafts.len(), Default::default);
-        t.inactive[self.draft] = Some(Box::new(Inactive {
+        if let Some(slot) = t.inactive.get_mut(self.draft) {
+            *slot = Some(Box::new(Inactive {
             cursor: Some(self.editors[0].cursor()),
             pane: std::mem::take(&mut t.pane),
             original: t.original,
@@ -399,6 +400,7 @@ impl App {
             redo: std::mem::take(&mut t.redo),
             undo_notice: t.undo_notice.take(),
         }));
+        }
         self.load_draft(index);
     }
 
@@ -988,6 +990,9 @@ impl App {
                                 to -= 1;
                             }
                         }
+                        self.drafts
+                            .inactive
+                            .resize_with(self.project.drafts.len(), Default::default);
                         let text = self.project.drafts.remove(index);
                         let info = self.project.draft_info.remove(index);
                         let saved = self.drafts.inactive.remove(index);
@@ -1003,6 +1008,9 @@ impl App {
                             self.project.draft_info[index].group =
                                 self.project.draft_info[dest].group.clone();
                         }
+                        self.drafts
+                            .inactive
+                            .resize_with(self.project.drafts.len(), Default::default);
                         self.project.drafts.swap(index, dest);
                         self.project.draft_info.swap(index, dest);
                         self.drafts.inactive.swap(index, dest);

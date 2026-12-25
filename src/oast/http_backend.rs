@@ -10,7 +10,7 @@
 use super::interactsh::OastBackend;
 use aes::Aes128;
 use ctr::cipher::{KeyIvInit, StreamCipher};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use rsa::{Oaep, PrivateKey, pkcs8::EncodePublicKey};
 use sha2::Sha256;
 use std::{sync::Arc, time::Duration};
@@ -34,6 +34,7 @@ fn aes_ctr_run<C: KeyIvInit + StreamCipher>(
 /// connect timeout of 8 seconds and its 15-second poll timeout.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_OAST_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const USER_AGENT: &str = "Kibo-Collaborator/0.1";
 
 /// The Interactsh session key pair and record crypto: RSA-2048, OAEP with
@@ -211,22 +212,27 @@ async fn http(
     let response = if secure {
         let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|err| format!("invalid collaborator TLS host: {err}"))?;
-        let tls = tokio_rustls::TlsConnector::from(Arc::clone(tls_config))
-            .connect(server_name, connect)
-            .await
-            .map_err(|err| format!("TLS handshake with the collaborator server failed: {err}"))?;
+        let tls = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_rustls::TlsConnector::from(Arc::clone(tls_config)).connect(server_name, connect),
+        )
+        .await
+        .map_err(|_| "TLS handshake with the collaborator server timed out".to_string())?
+        .map_err(|err| format!("TLS handshake with the collaborator server failed: {err}"))?;
         exchange(request, tls).await?
     } else {
         exchange(request, connect).await?
     };
 
     let status = response.status().as_u16();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|err| format!("could not read the collaborator response: {err}"))?
-        .to_bytes();
+    let body = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        Limited::new(response.into_body(), MAX_OAST_RESPONSE_BYTES).collect(),
+    )
+    .await
+    .map_err(|_| "collaborator response body timed out".to_string())?
+    .map_err(|err| format!("could not read the collaborator response: {err}"))?
+    .to_bytes();
     Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
@@ -235,10 +241,13 @@ async fn exchange(
     request: hyper::Request<RequestBody>,
     io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 ) -> Result<hyper::Response<hyper::body::Incoming>, String> {
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io))
-            .await
-            .map_err(|err| format!("collaborator HTTP handshake failed: {err}"))?;
+    let (mut sender, connection) = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io)),
+    )
+    .await
+    .map_err(|_| "collaborator HTTP handshake timed out".to_string())?
+    .map_err(|err| format!("collaborator HTTP handshake failed: {err}"))?;
     crate::core::resource_pool::spawn_async_managed(async move {
         let _ = connection.await;
     });

@@ -93,9 +93,9 @@ impl State {
         match dialog {
             Dialog::SearchOptions => self.reference.options(),
             Dialog::Help(page) => column![
-                title(PAGES[page]),
+                title(PAGES.get(page).copied().unwrap_or("Extensions")),
                 hline(),
-                label(HELP[page]),
+                label(HELP.get(page).copied().unwrap_or("")),
                 row![space().width(Fill), primary("OK", M::Dismiss)]
             ]
             .spacing(14)

@@ -356,7 +356,7 @@ fn characters(
             let _ = writeln!(positions, "    position {p:4} : {h:.4}");
         }
         if joint {
-            let conditional = entropy(pairs.values(), sample.len()) - h;
+            let conditional = (entropy(pairs.values(), sample.len()) - h).max(0.);
             let _ = writeln!(
                 transitions,
                 "    pos {p:4} -> {:<4} : {conditional:.4} bits",
@@ -1654,7 +1654,11 @@ fn extract_json_path(body: &[u8], path: &str) -> Option<String> {
                 let (idx_str, tail) = part.split_once(']')?;
                 let idx = idx_str.trim().parse::<usize>().ok()?;
                 current = current.get(idx)?;
-                brackets = tail.strip_prefix('[');
+                if tail.is_empty() {
+                    brackets = None;
+                } else {
+                    brackets = Some(tail.strip_prefix('[')?);
+                }
             }
         } else {
             current = current.get(rest)?;
@@ -2120,9 +2124,14 @@ impl LiveCaptureHandle {
     }
 
     pub fn tokens_snapshot(&self) -> Vec<Arc<str>> {
-        self.tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.tokens_since(0)
+    }
+
+    pub fn tokens_since(&self, start: usize) -> Vec<Arc<str>> {
+        let guard = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(start..)
+            .unwrap_or_default()
             .iter()
             .filter_map(CapturedToken::to_arc_str)
             .collect()

@@ -1,7 +1,7 @@
 //! Access-control comparison logic across two session snapshots
 //! from engagement.SiteMapCompare.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionSide {
@@ -80,15 +80,16 @@ pub fn compare(
     let second_map = index(second_session);
 
     let mut keys = Vec::new();
+    let mut seen = HashSet::with_capacity(first_map.len().saturating_add(second_map.len()));
     for item in first_session {
         let key = item_key(item);
-        if first_map.contains_key(&key) && !keys.contains(&key) {
+        if first_map.contains_key(&key) && seen.insert(key.clone()) {
             keys.push(key);
         }
     }
     for item in second_session {
         let key = item_key(item);
-        if !first_map.contains_key(&key) && !keys.contains(&key) {
+        if !first_map.contains_key(&key) && seen.insert(key.clone()) {
             keys.push(key);
         }
     }

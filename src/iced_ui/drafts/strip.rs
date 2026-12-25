@@ -481,8 +481,15 @@ impl App {
             .unwrap_or(from);
         let to = if last < from { last + 1 } else { last };
         let p = &mut self.project;
+        if from >= p.drafts.len() || from >= p.draft_info.len() {
+            return;
+        }
+        self.drafts
+            .inactive
+            .resize_with(p.drafts.len(), Default::default);
         let mut info = p.draft_info.remove(from);
         info.group = destination;
+        let to = to.min(p.draft_info.len());
         p.draft_info.insert(to, info);
         let text = p.drafts.remove(from);
         p.drafts.insert(to, text);

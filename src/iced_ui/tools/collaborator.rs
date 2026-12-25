@@ -21,10 +21,15 @@ pub enum Event {
     IncludeLocation(bool),
     /// "Polling automatically": register and poll, or stop.
     Auto(bool),
-    /// The background registration settled.
+    /// The background registration settled (test-only compatibility shim).
+    #[cfg(test)]
     Started(Result<(), String>),
-    /// "Poll now": wake the poller instead of waiting out the interval.
+    /// A generation-tagged background registration settled.
+    StartedAt(u64, Result<(), String>),
+    /// "Poll now": run an immediate poll on the IO worker pool.
     PollNow,
+    /// A manual "Poll now" worker finished.
+    PollSettled(Result<(), String>),
     /// A protocol filter chip (HTTP/DNS/SMTP) was toggled.
     Protocol(usize),
     /// "Clear": remove the collected interactions (legacy "Clear interaction history").
@@ -48,6 +53,8 @@ pub struct Panel {
     read: HashSet<String>,
     pub auto: bool,
     pub registering: bool,
+    pub polling_now: bool,
+    generation: u64,
     mint_after_register: bool,
     pub count: String,
     pub include_location: bool,
@@ -65,6 +72,8 @@ impl Default for Panel {
             read: HashSet::new(),
             auto: false,
             registering: false,
+            polling_now: false,
+            generation: 0,
             mint_after_register: false,
             count: "1".to_owned(),
             include_location: true,
@@ -172,40 +181,77 @@ impl Panel {
                 if self.session.is_running() {
                     return self.mint();
                 }
+                if self.registering {
+                    self.mint_after_register = true;
+                    return Task::none();
+                }
                 // Copying a payload while stopped registers first, as in the
                 // legacy tab, then mints once the session is up.
                 return self.register(options, true);
             }
             Event::IncludeLocation(v) => self.include_location = v,
-            Event::Auto(true) => return self.register(options, false),
+            Event::Auto(true) => {
+                if self.registering {
+                    return Task::none();
+                }
+                return self.register(options, false);
+            }
             Event::Auto(false) => {
+                self.generation = self.generation.wrapping_add(1);
+                self.registering = false;
+                self.mint_after_register = false;
+                self.polling_now = false;
                 self.session.stop();
                 self.auto = false;
                 self.tick();
             }
-            Event::Started(result) => {
-                self.registering = false;
-                match result {
-                    Ok(()) => {
-                        self.auto = true;
-                        self.tick();
-                        if self.mint_after_register {
-                            self.mint_after_register = false;
-                            return self.mint();
-                        }
+            #[cfg(test)]
+            Event::Started(result) => return self.finish_start(result),
+            Event::StartedAt(epoch, result) => {
+                if epoch != self.generation {
+                    // User stopped or restarted while this worker was in flight;
+                    // make sure a late success does not leave a stray session running.
+                    if result.is_ok() && !self.auto && !self.registering {
+                        self.session.stop();
                     }
-                    Err(err) => {
-                        self.auto = false;
-                        self.status = err;
-                    }
+                    return Task::none();
                 }
+                return self.finish_start(result);
             }
             Event::PollNow => {
                 if self.session.is_running() {
-                    self.session.poll_now();
+                    if self.polling_now {
+                        return Task::none();
+                    }
+                    self.polling_now = true;
+                    self.status = "polling...".into();
+                    let session = Arc::clone(&self.session);
+                    return Task::perform(
+                        kibo::core::resource_pool::spawn_blocking_managed(
+                            kibo::core::resource_pool::ThreadClass::Io,
+                            "ui-collaborator-poll-now",
+                            move || session.poll_now_and_wait(),
+                        ),
+                        |settled| {
+                            M::Tool(E::Collab(match settled {
+                                Ok(result) => Event::PollSettled(result),
+                                Err(err) => Event::PollSettled(Err(err.to_string())),
+                            }))
+                        },
+                    );
                 } else {
                     self.status =
                         "Enable \"Polling automatically\" or copy a payload first.".into();
+                }
+            }
+            Event::PollSettled(result) => {
+                self.polling_now = false;
+                self.tick();
+                if let Err(err) = result
+                    && self.session.is_running()
+                    && !self.status.starts_with("poll error:")
+                {
+                    self.status = format!("poll error: {err}");
                 }
             }
             Event::Apply => {
@@ -224,8 +270,31 @@ impl Panel {
 
     /// Registers away from the UI thread; the controls stay greyed until the
     /// server answers (`CollaboratorTool.register`).
+    fn finish_start(&mut self, result: Result<(), String>) -> Task<M> {
+        self.registering = false;
+        match result {
+            Ok(()) => {
+                self.auto = true;
+                self.tick();
+                if self.mint_after_register {
+                    self.mint_after_register = false;
+                    return self.mint();
+                }
+            }
+            Err(err) => {
+                self.auto = false;
+                self.mint_after_register = false;
+                self.status = err;
+            }
+        }
+        Task::none()
+    }
+
     fn register(&mut self, options: CollaboratorOptions, mint_after: bool) -> Task<M> {
+        self.generation = self.generation.wrapping_add(1);
+        let epoch = self.generation;
         self.registering = true;
+        self.polling_now = false;
         self.mint_after_register = mint_after;
         self.status = "registering with the Collaborator server...".into();
         let session = Arc::clone(&self.session);
@@ -234,16 +303,17 @@ impl Panel {
                 kibo::core::resource_pool::ThreadClass::Io,
                 "ui-collaborator-register",
                 move || {
-                session.start(&options, || {
-                    HttpOastBackend::new().map(|backend| {
-                        Box::new(backend) as Box<dyn kibo::oast::interactsh::OastBackend>
+                    session.start(&options, || {
+                        HttpOastBackend::new().map(|backend| {
+                            Box::new(backend) as Box<dyn kibo::oast::interactsh::OastBackend>
+                        })
                     })
-                })
-            }),
-            |settled| {
+                },
+            ),
+            move |settled| {
                 M::Tool(E::Collab(match settled {
-                    Ok(result) => Event::Started(result),
-                    Err(err) => Event::Started(Err(err.to_string())),
+                    Ok(result) => Event::StartedAt(epoch, result),
+                    Err(err) => Event::StartedAt(epoch, Err(err.to_string())),
                 }))
             },
         )

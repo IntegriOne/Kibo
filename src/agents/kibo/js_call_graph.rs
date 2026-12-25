@@ -766,11 +766,11 @@ pub fn extract_js_call_graph(src: &str) -> JsCallGraph {
                 continue;
             }
             TokKind::RBrace => {
-                if let Some(top) = scopes.last()
-                    && top.depth == brace_depth
-                    && top.depth > 0
+                if scopes
+                    .last()
+                    .is_some_and(|top| top.depth == brace_depth && top.depth > 0)
+                    && let Some(popped) = scopes.pop()
                 {
-                    let popped = scopes.pop().expect("non-empty scope stack");
                     if let Some(si) = popped.symbol_idx
                         && let Some(sym) = symbols.get_mut(si)
                     {

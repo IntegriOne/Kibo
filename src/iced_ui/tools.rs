@@ -152,19 +152,25 @@ impl App {
                 self.ensure_repeater_start_tab();
             }
             E::Collab(event) => {
-                let refilter = matches!(event, collaborator::Event::Protocol(_));
+                let mut refilter = matches!(event, collaborator::Event::Protocol(_));
                 let reset_rows = matches!(event, collaborator::Event::Clear);
                 let live_before = self.tools.collaborator.live_len();
                 let options = self.settings.store.current.collaborator_options();
                 let task = self.tools.collaborator.update(event, options);
                 if self.tools.collaborator.live_len() > live_before {
                     self.mark_dirty();
+                    if !self.search.trim().is_empty()
+                        || self.tools.collaborator.protocols.contains(&true)
+                        || self.tools.interaction_rows.filtered.is_some()
+                    {
+                        refilter = true;
+                    }
                 }
                 if reset_rows {
                     self.tools.interaction_rows = InteractionRows::default();
                 }
                 return if refilter {
-                    self.filter_interaction_rows()
+                    Task::batch([task, self.filter_interaction_rows()])
                 } else {
                     task
                 };
@@ -402,7 +408,11 @@ impl App {
                     })
                     .width(48),
                     primary(
-                        "Copy to clipboard",
+                        if t.collaborator.registering {
+                            "Registering..."
+                        } else {
+                            "Copy to clipboard"
+                        },
                         M::Tool(E::Collab(collaborator::Event::Mint))
                     ),
                     checkbox(t.collaborator.include_location)
@@ -410,7 +420,14 @@ impl App {
                         .size(16)
                         .on_toggle(|v| M::Tool(E::Collab(collaborator::Event::IncludeLocation(v)))),
                     space().width(10),
-                    btn("Poll now", M::Tool(E::Collab(collaborator::Event::PollNow))),
+                    btn(
+                        if t.collaborator.polling_now {
+                            "Polling..."
+                        } else {
+                            "Poll now"
+                        },
+                        M::Tool(E::Collab(collaborator::Event::PollNow))
+                    ),
                     checkbox(t.collaborator.auto)
                         .label("Polling automatically")
                         .size(16)

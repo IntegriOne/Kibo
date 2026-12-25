@@ -2208,7 +2208,8 @@ pub fn read_asset_slice(
 }
 
 fn byte_to_line_col(text: &str, byte_offset: usize) -> (usize, usize) {
-    let prefix = &text[..byte_offset.min(text.len())];
+    let end = text.floor_char_boundary(byte_offset.min(text.len()));
+    let prefix = &text[..end];
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let col = prefix
         .rsplit_once('\n')
@@ -3158,7 +3159,9 @@ pub fn fetch_web_assets_blocking(root: &Path, params: FetchAssetsParams) -> Resu
                                 guard.1.get(&h).copied().unwrap_or(0) < MAX_WEB_FETCH_PER_HOST
                             });
                             if let Some(pos) = next_pos {
-                                let idx_i = guard.0.remove(pos).unwrap();
+                                let Some(idx_i) = guard.0.remove(pos) else {
+                                    continue;
+                                };
                                 let h = host_of(idx_i);
                                 *guard.1.entry(h.clone()).or_insert(0) += 1;
                                 break (idx_i, h);

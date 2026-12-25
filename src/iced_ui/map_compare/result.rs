@@ -246,7 +246,7 @@ impl Comparison {
     }
     pub(super) fn update(&mut self, event: E) -> Task<M> {
         match event {
-            E::Select(i, row) => return self.select(i, row),
+            E::Select(i, row) if i < 2 => return self.select(i, row),
             E::Sync(on) => {
                 self.sync = on;
                 if on && let Some(row) = self.sides[self.active].selected {
@@ -258,31 +258,36 @@ impl Comparison {
                 self.filter();
                 return Task::batch([self.refresh(), self.reveal(0), self.reveal(1)]);
             }
-            E::Scroll(i, y) => self.sides[i].scroll = y,
+            E::Scroll(i, y) if i < 2 => {
+                self.sides[i].scroll = if y.is_finite() { y.max(0.) } else { 0. };
+            }
             E::Resize(side, value) => {
                 if let Some(i) = side {
+                    if i >= 2 {
+                        return Task::none();
+                    }
                     self.sides[i].height = value;
                 } else {
                     self.split = value;
                 }
                 return self.refresh();
             }
-            E::Response(i, response) => {
+            E::Response(i, response) if i < 2 => {
                 self.active = i;
                 self.sides[i].response = response;
             }
-            E::Pane(i, action) => {
+            E::Pane(i, action) if i < 2 => {
                 self.active = i;
                 let side = &mut self.sides[i];
                 let task = side.panes[usize::from(side.response)].handle(side.response, action);
                 return Task::batch([task, self.refresh()]);
             }
-            E::Menu(i, options) => {
+            E::Menu(i, options) if i < 2 => {
                 self.active = i;
                 self.menu = Some((i, options));
             }
             E::Dismiss => self.menu = None,
-            E::Copy(i, selection) => {
+            E::Copy(i, selection) if i < 2 => {
                 self.menu = None;
                 let side = &self.sides[i];
                 if let Some(entry) = side.selected.and_then(|row| self.data.entry(row, i)) {
@@ -318,10 +323,9 @@ impl Comparison {
         }
         for &row in &side.rows[start..end] {
             let state = self.data.rows[row].state;
-            let entry = self
-                .data
-                .entry(row, i)
-                .expect("table rows belong to this side");
+            let Some(entry) = self.data.entry(row, i) else {
+                continue;
+            };
             let selected = side.selected == Some(row);
             let target = &entry.url[Position::BeforePath..Position::AfterQuery];
             let status = if entry.status == 0 {
@@ -511,10 +515,12 @@ impl Comparison {
 }
 
 fn tint(theme: &iced::Theme, state: State) -> Color {
-    let color = TYPES.iter().find(|(s, _, _)| *s == state).unwrap().2;
-    if state == State::Unchanged {
-        return surface(theme, WHITE);
-    }
+    let color = match state {
+        State::Changed => TYPES[0].2,
+        State::Removed => TYPES[1].2,
+        State::Added => TYPES[2].2,
+        State::Unchanged => return surface(theme, WHITE),
+    };
     if theme.extended_palette().is_dark {
         Color::from_rgb(color.r * 0.36, color.g * 0.36, color.b * 0.36)
     } else {

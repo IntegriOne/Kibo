@@ -1692,7 +1692,10 @@ impl App {
                         MemoryToolKind::FetchWebAssets => self.tool_fetch_web_assets_async(&call),
                         MemoryToolKind::ReadWebMemory => self.tool_read_web_memory_async(&call),
                         MemoryToolKind::FindWebMemory => self.tool_find_web_memory_async(&call),
-                        _ => unreachable!(),
+                        _ => {
+                            self.chat.memory_console.running = false;
+                            return Task::none();
+                        }
                     };
                     match dispatch {
                         agent_bridge::ToolDispatch::Ready { item, ui_task } => {

@@ -1077,7 +1077,7 @@ impl State {
                 if let Err(error) = s.record.library.command_with_tools(
                     name,
                     args,
-                    &s.turns[s.record.cleared..],
+                    s.turns.get(s.record.cleared..).unwrap_or(&[]),
                     &tools_snapshot,
                 ) {
                     s.status = error.into();

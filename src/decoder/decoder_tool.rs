@@ -207,7 +207,9 @@ impl DecoderTool {
             Ok(decoded) => (self.cascade(from, data, hex, Some(decoded)), true),
             Err(error) => {
                 let mut panels = self.evaluate(from, data, hex);
-                panels[0].error = error;
+                if let Some(first) = panels.first_mut() {
+                    first.error = error;
+                }
                 (panels, false)
             }
         }

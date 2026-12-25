@@ -195,10 +195,17 @@ impl Interactsh {
 
         let root: Value =
             serde_json::from_str(&body).map_err(|err| format!("invalid poll JSON: {err}"))?;
-        let Some(aes_key_b64) = root.get("aes_key").and_then(Value::as_str) else {
+        let Some(items) = root.get("data").and_then(Value::as_array) else {
             return Ok(Vec::new());
         };
-        let Some(items) = root.get("data").and_then(Value::as_array) else {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(aes_key_b64) = root
+            .get("aes_key")
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+        else {
             return Ok(Vec::new());
         };
 

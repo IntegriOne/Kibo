@@ -152,7 +152,8 @@ impl Session {
         input: &str,
     ) -> Result<Job, &'static str> {
         self.compact_request(false, input.len())?;
-        let mut turns = Vec::with_capacity(2 * (self.turns.len() - self.record.offset) + 2);
+        let offset = self.record.offset.min(self.turns.len());
+        let mut turns = Vec::with_capacity(2 * self.turns.len().saturating_sub(offset) + 2);
         let mut context = self.objective();
         context.push_str(&self.record.summary);
         if !context.is_empty() {
@@ -161,7 +162,7 @@ impl Session {
                 content: &context,
             });
         }
-        for t in &self.turns[self.record.offset..] {
+        for t in &self.turns[offset..] {
             turns.push(Turn {
                 role: "user",
                 content: &t.input,
