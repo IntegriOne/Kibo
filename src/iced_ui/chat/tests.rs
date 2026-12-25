@@ -5619,3 +5619,25 @@ fn dynamic_goal_and_sub_goal_tools_manage_lifecycle_and_render_in_ui() {
     assert_eq!(del_g["deleted"], true);
     assert_eq!(del_g["remaining_goals"], 1);
 }
+
+#[test]
+fn active_session_card_toggles_minimalist_kebab_menu_and_closes_on_action() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+    app.go(Tab::Chat, 0);
+
+    let closed = TestLayout::window(&app, app.main_window);
+    assert!(closed.has_text("⋮"), "active session card should show top-right kebab button");
+    assert!(!app.chat.session_menu_open);
+
+    act(&mut app, A::ToggleSessionMenu);
+    assert!(app.chat.session_menu_open);
+    let open = TestLayout::window(&app, app.main_window);
+    assert!(open.has_text("Rename"));
+    assert!(open.has_text("Archive"));
+    assert!(open.has_text("Delete"));
+
+    act(&mut app, A::Journal(journal::Event::Rename));
+    assert!(!app.chat.session_menu_open, "menu should auto-close after picking Rename");
+    assert!(app.chat.journal.renaming.is_some());
+}

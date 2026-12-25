@@ -720,44 +720,184 @@ fn session_rename_box<'a>(text: &'a str) -> View<'a> {
     .into()
 }
 
-/// Wraps the active session entry inside an elevated card with a subtle accent
-/// indicator and boxed icon-only actions (`Edit`, `Archive`/`Restore`, `Delete`).
-fn session_box_with_actions<'a>(entry: View<'a>, archived: bool) -> View<'a> {
-    let (arc_icon, arc_tip) = if archived {
+fn session_kebab_btn<'a>(open: bool) -> View<'a> {
+    let btn_widget = iced::widget::button(
+        container(label("⋮").size(15).tone(if open { ACCENT } else { MUTED }))
+            .width(24)
+            .height(24)
+            .center_x(24)
+            .center_y(24),
+    )
+    .on_press(msg(A::ToggleSessionMenu))
+    .padding(0)
+    .style(move |theme: &Theme, status| {
+        let hot = matches!(
+            status,
+            iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+        );
+        let bg = if open || hot {
+            surface(theme, SELECTED)
+        } else {
+            CLEAR
+        };
+        iced::widget::button::Style {
+            background: Some(bg.into()),
+            text_color: if open {
+                surface(theme, ACCENT)
+            } else {
+                theme.palette().text
+            },
+            border: Border::default().rounded(7).width(0).color(CLEAR),
+            ..Default::default()
+        }
+    });
+    let tooltip_card = container(label("Session options").size(11.5))
+        .padding([4, 8])
+        .style(|theme: &Theme| container::Style {
+            background: Some(surface(theme, WHITE).into()),
+            border: Border::default()
+                .rounded(6)
+                .width(1)
+                .color(surface(theme, LINE)),
+            shadow: session_shadow(theme, true, false),
+            ..Default::default()
+        });
+    iced::widget::tooltip(
+        btn_widget,
+        tooltip_card,
+        iced::widget::tooltip::Position::Top,
+    )
+    .gap(5)
+    .into()
+}
+
+fn session_menu_item<'a>(
+    glyph_str: &'static str,
+    caption: &'static str,
+    action: M,
+    danger: bool,
+) -> View<'a> {
+    iced::widget::button(
+        row![
+            container(label(glyph_str).size(12.5))
+                .width(16)
+                .center_x(16),
+            label(caption).size(12.5).width(Fill),
+        ]
+        .spacing(8)
+        .align_y(Center)
+        .width(Fill),
+    )
+    .on_press(action)
+    .padding([6, 9])
+    .width(Fill)
+    .style(move |theme: &Theme, status| {
+        let hot = matches!(
+            status,
+            iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+        );
+        let dark = theme.extended_palette().is_dark;
+        let (bg, text_color) = if danger {
+            let fg = if dark {
+                Color::from_rgb8(0xF0, 0x8A, 0x80)
+            } else {
+                Color::from_rgb8(0xB8, 0x3B, 0x30)
+            };
+            let bg = if hot {
+                if dark {
+                    Color::from_rgb8(0x4A, 0x24, 0x22)
+                } else {
+                    Color::from_rgb8(0xFA, 0xE6, 0xE4)
+                }
+            } else {
+                CLEAR
+            };
+            (bg, fg)
+        } else {
+            (
+                if hot { surface(theme, SELECTED) } else { CLEAR },
+                theme.palette().text,
+            )
+        };
+        iced::widget::button::Style {
+            background: Some(bg.into()),
+            text_color,
+            border: Border::default().rounded(6).width(0).color(CLEAR),
+            ..Default::default()
+        }
+    })
+    .into()
+}
+
+/// Wraps the active session entry inside a sleek minimalist card with a subtle
+/// left accent bar and a top-right vertical kebab menu (`⋮`) revealing
+/// `Rename`, `Archive`/`Restore`, and `Delete`.
+fn session_box_with_actions<'a>(entry: View<'a>, archived: bool, menu_open: bool) -> View<'a> {
+    let (arc_icon, arc_label) = if archived {
         ("↺", "Restore")
     } else {
         ("◫", "Archive")
     };
-    let actions = row![
-        space().width(Fill),
-        session_icon_btn("✎", "Edit", book(J::Rename), false),
-        session_icon_btn(arc_icon, arc_tip, book(J::Archive), false),
-        session_icon_btn("×", "Delete", msg(A::Delete), true),
-    ]
-    .spacing(5)
-    .align_y(Center);
-    let accent_bar = container(space().width(3).height(32)).style(|theme: &Theme| {
+    let accent_bar = container(space().width(3).height(30)).style(|theme: &Theme| {
         container::Style {
             background: Some(surface(theme, ACCENT).into()),
             border: Border::default().rounded(2),
             ..Default::default()
         }
     });
-    let card_body = column![
-        row![accent_bar, entry].spacing(8).align_y(Center),
-        actions,
+    let header = row![
+        container(accent_bar).padding([3, 0]),
+        container(entry).width(Fill),
+        session_kebab_btn(menu_open),
     ]
-    .spacing(6)
+    .spacing(8)
+    .align_y(iced::Alignment::Start)
     .width(Fill);
-    container(card_body)
-        .padding([10, 11])
+
+    let mut card_body = column![header].spacing(6).width(Fill);
+    if menu_open {
+        let divider = container(space().width(Fill).height(1)).style(|theme: &Theme| {
+            container::Style {
+                background: Some(surface(theme, LINE).scale_alpha(0.65).into()),
+                ..Default::default()
+            }
+        });
+        let menu_panel = container(
+            column![
+                session_menu_item("✎", "Rename", book(J::Rename), false),
+                session_menu_item(arc_icon, arc_label, book(J::Archive), false),
+                container(divider).padding([2, 6]),
+                session_menu_item("×", "Delete", msg(A::Delete), true),
+            ]
+            .spacing(2)
+            .width(Fill),
+        )
+        .padding([4, 4])
         .width(Fill)
         .style(|theme: &Theme| container::Style {
+            background: Some(surface(theme, BG).into()),
+            border: Border::default()
+                .rounded(8)
+                .width(1)
+                .color(surface(theme, LINE).scale_alpha(0.85)),
+            ..Default::default()
+        });
+        card_body = card_body.push(menu_panel);
+    }
+
+    container(card_body)
+        .padding([8, 10])
+        .width(Fill)
+        .style(move |theme: &Theme| container::Style {
             background: Some(surface(theme, WHITE).into()),
             border: Border::default()
                 .rounded(10)
                 .width(1)
-                .color(surface(theme, LINE)),
+                .color(if menu_open {
+                    surface(theme, ACCENT).scale_alpha(0.35)
+                } else {
+                    surface(theme, LINE)
+                }),
             shadow: session_shadow(theme, true, false),
             ..Default::default()
         })
@@ -1197,6 +1337,7 @@ impl State {
                     sessions = sessions.push(session_box_with_actions(
                         entry.into(),
                         current.record.archived,
+                        self.session_menu_open,
                     ));
                 }
             } else {
@@ -1259,6 +1400,7 @@ impl State {
                     sessions = sessions.push(session_box_with_actions(
                         entry.into(),
                         s.record.archived,
+                        self.session_menu_open,
                     ));
                 }
             } else {

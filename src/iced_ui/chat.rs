@@ -296,6 +296,7 @@ pub(super) enum Action {
     ),
     OpenSavedSession(i64),
     DeleteSavedSession(i64),
+    ToggleSessionMenu,
     OrchestratorProvider(Provider),
     OrchestratorCustomKey(String),
     OrchestratorToggle(bool),
@@ -420,6 +421,7 @@ pub(super) struct State {
     response_options_open: bool,
     goal_instructions_open: bool,
     goal_dropdown_open: bool,
+    session_menu_open: bool,
     pub(super) previous: Tab,
     journal: journal::Journal,
     storage: library::store::Storage,
@@ -463,6 +465,7 @@ impl Default for State {
             response_options_open: false,
             goal_instructions_open: false,
             goal_dropdown_open: false,
+            session_menu_open: false,
             previous: Tab::Dashboard,
             journal: Default::default(),
             storage: Default::default(),
@@ -2714,7 +2717,10 @@ impl App {
                 }
                 return task;
             }
-            A::Journal(e) => return state.journal_event(e),
+            A::Journal(e) => {
+                state.session_menu_open = false;
+                return state.journal_event(e);
+            }
             A::NoticeTick => {
                 if self.tab == Tab::Chat || state.dock {
                     state.notice_remaining = state.notice_remaining.saturating_sub(1);
@@ -3289,6 +3295,7 @@ impl App {
                 return Task::none();
             }
             A::Page(page) => {
+                state.session_menu_open = false;
                 if state.page == Page::Provider && page != Page::Provider {
                     state.persist_active_provider(state.index);
                     state.refresh_custom_endpoints();
@@ -3303,6 +3310,7 @@ impl App {
                 return Task::none();
             }
             A::New => {
+                state.session_menu_open = false;
                 state.journal.renaming = None;
                 state.goal_dropdown_open = false;
                 let prev = &state.sessions[state.index];
@@ -3317,7 +3325,10 @@ impl App {
                 state.page = Page::Provider;
                 return Task::none();
             }
-            A::Open(i) if i < state.sessions.len() => return state.show_chat(i),
+            A::Open(i) if i < state.sessions.len() => {
+                state.session_menu_open = false;
+                return state.show_chat(i);
+            }
             A::SessionFilter(filter) => {
                 state.session_filter = filter;
                 state.journal.archived = filter == sessions_db::SessionFilter::Archived;
@@ -3354,9 +3365,22 @@ impl App {
                 }
                 return Task::none();
             }
-            A::OpenSavedSession(id) => return state.open_saved_session(id),
-            A::DeleteSavedSession(id) => return state.delete_chat(Some(id)),
-            A::Delete => return state.delete_chat(state.sessions[state.index].db_id),
+            A::ToggleSessionMenu => {
+                state.session_menu_open = !state.session_menu_open;
+                return Task::none();
+            }
+            A::OpenSavedSession(id) => {
+                state.session_menu_open = false;
+                return state.open_saved_session(id);
+            }
+            A::DeleteSavedSession(id) => {
+                state.session_menu_open = false;
+                return state.delete_chat(Some(id));
+            }
+            A::Delete => {
+                state.session_menu_open = false;
+                return state.delete_chat(state.sessions[state.index].db_id);
+            }
             _ => {}
         }
         let idx = self.chat.index;
