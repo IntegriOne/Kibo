@@ -141,21 +141,6 @@ impl App {
         ]
         .spacing(9)
         .align_y(Center);
-        let profile_buttons = kibo::core::ProjectProfile::ALL.into_iter().fold(
-            row![label("Profile:").width(55).align_x(iced::Right)]
-                .spacing(6)
-                .align_y(Center),
-            |r, profile| {
-                let selected = form.profile == profile;
-                let bg = if selected { SELECTED } else { HEAD };
-                let caption = if selected {
-                    bold(profile.label()).size(12)
-                } else {
-                    label(profile.label()).size(12)
-                };
-                r.push(control(caption, send(E::Profile(profile)), bg).padding([3, 8]))
-            },
-        );
         let new = row![
             choice("New project on disk", Mode::New),
             column![
@@ -165,10 +150,7 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Center),
-                file_row(Mode::New, &form.new_file),
-                profile_buttons,
-                container(label(form.profile.description()).size(12))
-                    .padding(iced::Padding::ZERO.left(63))
+                file_row(Mode::New, &form.new_file)
             ]
             .spacing(6)
         ]

@@ -178,20 +178,6 @@ fn main() -> iced::Result {
         })
         .subscription(App::subscription)
         .theme(|app: &App, _| app.settings.store.current.theme())
-        .style(|app: &App, theme: &iced::Theme| {
-            let palette = theme.palette();
-            iced::theme::Style {
-                background_color: if app.settings.merged_title()
-                    && !app.projects.welcome
-                    && !app.maximized
-                {
-                    iced::Color::TRANSPARENT
-                } else {
-                    palette.background
-                },
-                text_color: palette.text,
-            }
-        })
         .default_font(FACE)
         .scale_factor(|app, id| {
             if id == app.main_window && !app.projects.welcome {
@@ -276,6 +262,20 @@ impl App {
     fn show_workspace(&mut self) -> Task<Message> {
         // Iced applies the app scale to the requested inner size. Keep the
         // outer workspace footprint stable when restoring a saved text size.
+        #[cfg(target_os = "windows")]
+        let platform_specific = window::settings::PlatformSpecific {
+            undecorated_shadow: true,
+            corner_preference: window::settings::platform::CornerPreference::Round,
+            ..Default::default()
+        };
+        #[cfg(target_os = "linux")]
+        let platform_specific = window::settings::PlatformSpecific {
+            application_id: String::from("kibo"),
+            ..Default::default()
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let platform_specific = window::settings::PlatformSpecific::default();
+
         let (main_window, open) = window::open(window::Settings {
             size: iced::Size::new(self.width / self.zoom, self.height / self.zoom),
             min_size: Some(iced::Size::new(850., 560.)),
@@ -288,8 +288,8 @@ impl App {
             icon: icon(),
             resizable: true,
             decorations: !self.settings.merged_title(),
-            transparent: self.settings.merged_title(),
             exit_on_close_request: false,
+            platform_specific,
             ..Default::default()
         });
         self.main_window = main_window;

@@ -119,54 +119,23 @@ impl App {
         )
         .width(Fill)
         .height(Fill);
-        let frameless = self.settings.merged_title();
-        let rounded = !self.maximized;
-        let corner_radius = if !rounded {
-            iced::border::Radius::from(0.0)
-        } else if frameless {
-            iced::border::Radius::from(10.0)
-        } else {
-            iced::border::Radius::new(0.0).bottom(8.0)
-        };
+        let framed = !self.maximized;
         let main: View = container(main)
-            .padding(if rounded { 1 } else { 0 })
+            .padding(if framed { 1 } else { 0 })
             .width(Fill)
             .height(Fill)
-            .clip(true)
             .style(move |theme: &iced::Theme| {
                 let dark = theme.extended_palette().is_dark;
                 let stroke = if dark {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.14)
                 } else {
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.18)
-                };
-                let rim = if frameless {
-                    Color::TRANSPARENT
-                } else if dark {
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.35)
-                } else {
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.06)
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.14)
                 };
                 container::Style {
-                    background: Some(rim.into()),
                     border: iced::Border {
-                        color: if rounded { stroke } else { Color::TRANSPARENT },
-                        width: if rounded { 1.0 } else { 0.0 },
-                        radius: corner_radius,
-                    },
-                    shadow: if rounded {
-                        iced::Shadow {
-                            color: Color::from_rgba(
-                                0.0,
-                                0.0,
-                                0.0,
-                                if dark { 0.42 } else { 0.16 },
-                            ),
-                            offset: iced::Vector::new(0.0, 2.0),
-                            blur_radius: 8.0,
-                        }
-                    } else {
-                        iced::Shadow::default()
+                        color: if framed { stroke } else { Color::TRANSPARENT },
+                        width: if framed { 1.0 } else { 0.0 },
+                        radius: 0.0.into(),
                     },
                     ..Default::default()
                 }

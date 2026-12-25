@@ -67,6 +67,7 @@ pub enum Sort {
 pub enum Event {
     Manage(manage::Action),
     Select(Mode),
+    #[cfg_attr(not(test), allow(dead_code))]
     Profile(kibo::core::ProjectProfile),
     Name(String),
     File(Mode, String),
