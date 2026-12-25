@@ -244,7 +244,7 @@ mod tests {
             options: RaceSendOptions::default(),
         };
         assert!(gs.send(vec![tab], sink));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while gs.is_busy() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

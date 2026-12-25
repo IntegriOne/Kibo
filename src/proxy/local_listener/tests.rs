@@ -586,6 +586,31 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Starts a `Listeners` runtime on a freshly allocated port. The bind-release-
+/// rebind window of [`free_port`] can lose a race under parallel tests, so an
+/// `AddrInUse` collision retries with a new port instead of failing the run.
+fn start_on_free_port(
+    listeners: &mut Listeners,
+    extra: &[ProxyListener],
+    build: impl Fn(u16) -> ProxyListener,
+) -> Result<ProxyListener> {
+    for _ in 0..16 {
+        let cfg = build(free_port());
+        match listeners.start(&cfg, extra) {
+            Ok(()) => return Ok(cfg),
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err("no free listener port after 16 retries".into())
+}
+
 /// Deterministic loopback upstream proxy that immediately closes accepted
 /// connections so tests asserting `502` on non-local `*.invalid` hosts never
 /// depend on live OS DNS latency or resolver timeouts.
@@ -1961,8 +1986,7 @@ fn intercept_exclusion_forwards_only_the_held_request_and_filters_future_matches
 fn intercept_response_rules_remember_the_actual_request_after_a_settings_change() {
     use crate::proxy::proxy_rule::{ProxyRule, ReviewRules};
     let mut runtime = Listeners::default();
-    let cfg = ProxyListener::with_port(free_port());
-    runtime.start(&cfg, std::slice::from_ref(&cfg)).unwrap();
+    let cfg = start_on_free_port(&mut runtime, &[], ProxyListener::with_port).unwrap();
     let port = cfg.port;
     let fetch = || thread::spawn(move || get(connect(port), "localhost", "/").unwrap());
     let response_rule = |relationship: &str| {
