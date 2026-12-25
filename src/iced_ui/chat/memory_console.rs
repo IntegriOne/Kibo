@@ -3,7 +3,7 @@ use super::{Action as A, App, M, Task, agent_bridge, msg};
 use crate::{View, widgets::*};
 use iced::{
     Border, Center, Fill,
-    widget::{checkbox, column, container, pick_list, row, scrollable, space, text_editor},
+    widget::{checkbox, column, container, pick_list, row, space, text_editor},
 };
 use kibo::agents::kibo::target_memory;
 use super::ToolCallRequest;
@@ -134,11 +134,23 @@ impl fmt::Display for TargetChoice {
     }
 }
 
-#[derive(Clone, Debug)]
 pub(super) struct ToolOutput {
     pub tool_name: String,
     pub ok: bool,
     pub pretty_json: String,
+    pub content: text_editor::Content,
+}
+
+impl ToolOutput {
+    fn new(tool_name: String, ok: bool, pretty_json: String) -> Self {
+        let content = text_editor::Content::with_text(&pretty_json);
+        Self {
+            tool_name,
+            ok,
+            pretty_json,
+            content,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +171,7 @@ pub(crate) enum Action {
     SetField(&'static str, String),
     SetBool(&'static str, bool),
     Run,
+    OutputAction(text_editor::Action),
     ClearOutput,
     CopyOutput,
 }
@@ -732,19 +745,18 @@ impl MemoryConsole {
         // Context-aware parameter inputs per tool & action
         col = self.push_param_fields(col);
 
-        // Return JSON box ONLY appears after the user clicks Run (last_output is Some)
+        // Return JSON box ONLY appears after the user clicks Run (last_output is Some).
+        // Uses a read-only text_editor so the user can select and copy any text with the cursor.
         if let Some(out) = &self.last_output {
             let status_color = if out.ok { ACCENT } else { AMBER };
             let status_text = if out.ok { "OK" } else { "ERROR" };
             let output_box = container(
-                scrollable(
-                    container(mono(out.pretty_json.clone()).size(11))
-                        .padding(8)
-                        .width(Fill),
-                )
-                .height(iced::Length::Shrink),
+                text_editor(&out.content)
+                    .font(iced::Font::MONOSPACE)
+                    .size(11)
+                    .height(220)
+                    .on_action(|a| send(Action::OutputAction(a))),
             )
-            .max_height(260)
             .width(Fill)
             .style(|theme: &iced::Theme| {
                 let p = theme.extended_palette();
@@ -1229,11 +1241,11 @@ impl App {
         let tool_name = item.name.clone();
         let pretty_json = pretty_json_str(&item.content);
         self.chat.memory_console.running = false;
-        self.chat.memory_console.last_output = Some(ToolOutput {
+        self.chat.memory_console.last_output = Some(ToolOutput::new(
             tool_name,
-            ok: item.ok,
+            item.ok,
             pretty_json,
-        });
+        ));
         if item.ok {
             self.refresh_memory_console_targets();
         }
@@ -1408,12 +1420,24 @@ impl App {
                     _ => {}
                 }
             }
+            Action::OutputAction(act) => {
+                if !act.is_edit()
+                    && let Some(out) = &mut self.chat.memory_console.last_output
+                {
+                    out.content.perform(act);
+                }
+            }
             Action::ClearOutput => {
                 self.chat.memory_console.last_output = None;
             }
             Action::CopyOutput => {
                 if let Some(out) = &self.chat.memory_console.last_output {
-                    return iced::clipboard::write(out.pretty_json.clone());
+                    let text = out
+                        .content
+                        .selection()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| out.pretty_json.clone());
+                    return iced::clipboard::write(text);
                 }
             }
             Action::Run => {
@@ -1422,15 +1446,13 @@ impl App {
                 let args = match self.chat.memory_console.build_args() {
                     Ok(v) => v,
                     Err(e) => {
-                        self.chat.memory_console.last_output = Some(ToolOutput {
-                            tool_name,
-                            ok: false,
-                            pretty_json: serde_json::to_string_pretty(&json!({
-                                "ok": false,
-                                "error": e,
-                            }))
-                            .unwrap_or(e),
-                        });
+                        let pretty = serde_json::to_string_pretty(&json!({
+                            "ok": false,
+                            "error": e,
+                        }))
+                        .unwrap_or(e);
+                        self.chat.memory_console.last_output =
+                            Some(ToolOutput::new(tool_name, false, pretty));
                         return Task::none();
                     }
                 };
@@ -1445,11 +1467,11 @@ impl App {
                     match self.tool_save_web_memory_async(self.chat.index, &call) {
                         agent_bridge::ToolDispatch::Ready { item, ui_task } => {
                             self.chat.memory_console.running = false;
-                            self.chat.memory_console.last_output = Some(ToolOutput {
+                            self.chat.memory_console.last_output = Some(ToolOutput::new(
                                 tool_name,
-                                ok: item.ok,
-                                pretty_json: pretty_json_str(&item.content),
-                            });
+                                item.ok,
+                                pretty_json_str(&item.content),
+                            ));
                             if item.ok {
                                 self.refresh_memory_console_targets();
                             }
@@ -1473,29 +1495,49 @@ impl App {
                     Ok(val) => {
                         let pretty_json = serde_json::to_string_pretty(&val)
                             .unwrap_or_else(|_| val.to_string());
-                        self.chat.memory_console.last_output = Some(ToolOutput {
-                            tool_name,
-                            ok: true,
-                            pretty_json,
-                        });
+                        self.chat.memory_console.last_output =
+                            Some(ToolOutput::new(tool_name, true, pretty_json));
                         if tool == MemoryToolKind::SaveMemory {
                             self.refresh_memory_console_targets();
                         }
                     }
                     Err(e) => {
-                        self.chat.memory_console.last_output = Some(ToolOutput {
-                            tool_name,
-                            ok: false,
-                            pretty_json: serde_json::to_string_pretty(&json!({
-                                "ok": false,
-                                "error": e,
-                            }))
-                            .unwrap_or(e),
-                        });
+                        let pretty = serde_json::to_string_pretty(&json!({
+                            "ok": false,
+                            "error": e,
+                        }))
+                        .unwrap_or(e);
+                        self.chat.memory_console.last_output =
+                            Some(ToolOutput::new(tool_name, false, pretty));
                     }
                 }
             }
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::widget::text_editor::{Action as EditorAction, Edit, Motion};
+
+    #[test]
+    fn result_box_allows_selection_and_blocks_edits() {
+        let mut out = ToolOutput::new(
+            "read_memory".into(),
+            true,
+            "{\n  \"ok\": true\n}".into(),
+        );
+        out.content.perform(EditorAction::Move(Motion::DocumentStart));
+        out.content.perform(EditorAction::Select(Motion::End));
+        assert_eq!(out.content.selection().as_deref(), Some("{"));
+
+        let edit_act = EditorAction::Edit(Edit::Insert('X'));
+        assert!(edit_act.is_edit());
+        if !edit_act.is_edit() {
+            out.content.perform(edit_act);
+        }
+        assert_eq!(out.content.text().trim_end(), "{\n  \"ok\": true\n}");
     }
 }

@@ -169,7 +169,7 @@ impl App {
                 .height(Fill)
                 .into();
         }
-        let rows = s.rows(&self.project, search, exchange, scoped);
+        let rows = s.rows_cached(&self.project, search, exchange, scoped);
         let keys: Vec<_> = rows.iter().map(|&(_, key)| key).collect();
         let selection = s.visible(current, &keys);
         let summary = s.summary(

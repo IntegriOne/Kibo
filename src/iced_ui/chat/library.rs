@@ -106,6 +106,7 @@ pub(crate) enum Action {
     Reject(usize),
     ToggleDetails(usize),
     Archive(usize),
+    #[cfg(test)]
     Rollback(usize),
     Delete(usize),
     Forget(usize),
@@ -1026,6 +1027,7 @@ impl State {
                     l.skills[i].last = now();
                 }
             }
+            #[cfg(test)]
             Rollback(i)
                 if i < l.skills.len() && !l.skills[i].locked && l.skills[i].versions.len() > 1 =>
             {

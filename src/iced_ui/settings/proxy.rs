@@ -1517,8 +1517,16 @@ impl App {
             return iced::Subscription::none();
         }
         // Suppress idle ticks before they trigger a rebuild of the active view.
+        // Keep fast polling for live Intercept; coalesce history table drains to ~6-7 Hz
+        // so burst traffic does not hammer full view rebuilds at 60 FPS.
         let (http, frames, _) = runtime.history_depth();
-        let interval = if http + frames > 0 { 16 } else { 250 };
+        let interval = if keep_ticking || (self.intercept_page() && http + frames > 0) {
+            16
+        } else if http + frames > 0 {
+            150
+        } else {
+            250
+        };
         iced::time::every(std::time::Duration::from_millis(interval))
             .with((runtime.activity(), keep_ticking))
             .filter_map(|((activity, keep_ticking), _)| {
@@ -1668,7 +1676,16 @@ impl App {
         if had_audit {
             self.reset_issue_selection();
         }
-        let panes = self.sync_panes();
+        let selected_updated = selected.is_some_and(|s| updated.contains(&s));
+        let need_panes = (changed && self.intercept_page())
+            || selected.is_none()
+            || selected_updated
+            || (frames_changed && self.tab == Tab::Proxy && self.page() == 2);
+        let panes = if need_panes {
+            self.sync_panes()
+        } else {
+            Task::none()
+        };
         if changed && self.intercept_page() {
             self.sync_inspector_selection();
         }

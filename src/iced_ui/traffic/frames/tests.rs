@@ -841,3 +841,28 @@ fn websocket_columns_resize_clamp_reset_and_clear_on_restore() {
     app.frame_action(A::Restore);
     assert!(app.traffic.frames.widths.is_empty());
 }
+
+#[test]
+fn websocket_rows_cache_reuses_rc_and_invalidates_on_change() {
+    let mut app = crate::traffic::tests::sample();
+    app.project.entries[0].frames.push(kibo::WebSocketFrame {
+        direction: "outgoing".into(),
+        opcode: 1,
+        data: "hello".into(),
+        ..Default::default()
+    });
+    let first = app.traffic.frames.rows_cached(&app.project, "", None, false);
+    let second = app.traffic.frames.rows_cached(&app.project, "", None, false);
+    assert!(std::rc::Rc::ptr_eq(&first, &second));
+    assert_eq!(first.len(), 1);
+
+    app.project.entries[0].frames.push(kibo::WebSocketFrame {
+        direction: "incoming".into(),
+        opcode: 1,
+        data: "world".into(),
+        ..Default::default()
+    });
+    let third = app.traffic.frames.rows_cached(&app.project, "", None, false);
+    assert!(!std::rc::Rc::ptr_eq(&first, &third));
+    assert_eq!(third.len(), 2);
+}

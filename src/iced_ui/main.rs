@@ -1567,7 +1567,7 @@ impl App {
             return Task::none();
         }
         if let Message::ListenerTick = message {
-            return self.drain_listener_history(128);
+            return self.drain_listener_history(512);
         }
         if let Message::PassiveAuditFinished {
             epoch,

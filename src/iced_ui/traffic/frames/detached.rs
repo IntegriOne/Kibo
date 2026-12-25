@@ -26,8 +26,10 @@ pub(crate) struct FrameWindow {
 
 impl FrameWindow {
     fn keys(&self, project: &Project) -> Vec<FrameIndex> {
-        let rows = self.state.rows(project, &self.search, self.exchange, false);
-        rows.into_iter().map(|(_, key)| key).collect()
+        let rows = self
+            .state
+            .rows_cached(project, &self.search, self.exchange, false);
+        rows.iter().map(|&(_, key)| key).collect()
     }
 
     pub(super) fn selected(&self, project: &Project) -> Vec<FrameIndex> {
@@ -45,6 +47,7 @@ impl FrameWindow {
     }
 
     pub(super) fn reset_after_delete(&mut self) {
+        self.state.invalidate_cache();
         self.state.clear_selection();
         self.state.targets.clear();
         self.frame = None;

@@ -1673,8 +1673,7 @@ impl Session {
         let mode_box = |target: AutonomyPolicy,
                         badge: &'static str,
                         heading: &'static str,
-                        summary: &'static str,
-                        detail: &'static str|
+                        summary: &'static str|
          -> View<'a> {
             let selected = self.autonomy_policy == target;
             let status_text = if selected {
@@ -1684,22 +1683,21 @@ impl Session {
             };
             let inner = column![
                 if selected {
-                    bold(status_text).size(11).tone(ACCENT)
+                    bold(status_text).size(10).tone(ACCENT)
                 } else {
-                    bold(status_text).size(11).tone(MUTED)
+                    bold(status_text).size(10).tone(MUTED)
                 },
                 if selected {
-                    title(heading).size(16).tone(ACCENT)
+                    bold(heading).size(14).tone(ACCENT)
                 } else {
-                    title(heading).size(16)
+                    bold(heading).size(14)
                 },
-                label(summary).size(12),
-                label(detail).size(11).tone(MUTED),
+                label(summary).size(11).tone(MUTED),
             ]
-            .spacing(6)
+            .spacing(4)
             .width(Fill);
 
-            let card_btn = iced::widget::button(container(inner).padding(12).width(Fill))
+            iced::widget::button(container(inner).padding(10).width(Fill))
                 .on_press(msg(A::SetAutonomyPolicy(target)))
                 .padding(0)
                 .width(Fill)
@@ -1720,64 +1718,78 @@ impl Session {
                         text_color: theme.palette().text,
                         border: Border::default()
                             .color(border_color)
-                            .width(if selected { 2.0 } else { 1.0 })
-                            .rounded(8),
+                            .width(if selected { 1.5 } else { 1.0 })
+                            .rounded(6),
                         ..Default::default()
                     }
-                });
-            card_btn.into()
+                })
+                .into()
         };
 
         let box_safe = mode_box(
             AutonomyPolicy::Manual,
             "SAFE DEFAULT",
             "Ask First",
-            "Read-only tools run automatically; Repeater, Intruder, network fetches, and edits ask approval first.",
-            "Best for interactive manual testing where you review every active request.",
+            "Read-only runs auto; active requests ask approval first.",
         );
         let box_auto = mode_box(
             AutonomyPolicy::InScopeAuto,
             "RECOMMENDED",
             "Auto in Scope",
-            "Runs registered Proxy, Repeater, Intruder, and Memory tools automatically inside Target Scope.",
-            "Blocks out-of-scope hosts, /logout, /delete-account, and path traversal.",
+            "Runs tools automatically inside Target Scope with safety guards.",
         );
         let box_yolo = mode_box(
             AutonomyPolicy::AutoTest,
             "FULL AUTO",
             "YOLO Mode",
-            "Maximum autonomous execution of registered tools inside Target Scope with automatic time/request budgets.",
-            "Zero confirmation prompts inside scope; Hardline Safety Floor & circuit breaker stay on.",
+            "Autonomous execution inside scope with automatic budgets.",
         );
 
         let mode_boxes: View<'a> = if compact {
             column![box_safe, box_auto, box_yolo]
-                .spacing(8)
+                .spacing(6)
                 .width(Fill)
                 .into()
         } else {
             row![box_safe, box_auto, box_yolo]
-                .spacing(10)
+                .spacing(8)
                 .width(Fill)
                 .into()
         };
 
-        let intro_box = panel(
+        let tools_panel = panel(
             column![
-                title("How Agentic Pentest Workflows Work").size(16),
-                label("The selected mode affects when the agent asks for approval. Check permissions and project scope before sharing data or allowing changes.").size(13),
-                checkbox(self.tools_enabled)
-                    .label("Enable Kibo API tools")
-                    .on_toggle(|v| msg(A::ToggleTools(v))),
-                hline(),
+                row![
+                    bold("How Agentic Pentest Workflows Work")
+                        .size(13)
+                        .width(Fill),
+                    permissions_link(),
+                ]
+                .align_y(Center),
+                row![
+                    container(
+                        checkbox(self.tools_enabled)
+                            .label("Enable Kibo API tools")
+                            .text_size(12)
+                            .on_toggle(|v| msg(A::ToggleTools(v)))
+                    )
+                    .width(Fill),
+                    container(
+                        checkbox(self.strict_verify)
+                            .label("Verify tool evidence before finishing")
+                            .text_size(12)
+                            .on_toggle(|v| msg(A::ToggleStrictVerify(v)))
+                    )
+                    .width(Fill),
+                ]
+                .spacing(12)
+                .align_y(Center),
                 tool_summary(),
-                permissions_link(),
             ]
-            .spacing(7),
+            .spacing(6),
         )
         .width(Fill);
 
-        // Target Scope & Workflow Defaults box
         let include_rules: Vec<&str> = project
             .scope
             .rules()
@@ -1786,22 +1798,18 @@ impl Session {
             .map(|r| r.prefix())
             .collect();
         let scope_summary = match include_rules.len() {
-            0 => "No Target Scope configured yet — enter a target URL below to authorize it."
-                .to_owned(),
-            1 => format!("Active Target Scope: {}", include_rules[0]),
-            n => format!(
-                "Active Target Scope: {} (+{} more)",
-                include_rules[0],
-                n - 1
-            ),
+            0 => "No Target Scope configured".to_owned(),
+            1 => format!("Active: {}", include_rules[0]),
+            n => format!("Active: {} (+{} more)", include_rules[0], n - 1),
         };
         let add_scope_msg = msg(A::AddWorkflowScopeTarget);
-        let scope_box = card(
+        let scope_box = panel(
             column![
-                bold("TARGET SCOPE & WORKFLOW DEFAULTS")
-                    .size(11)
-                    .tone(MUTED),
-                label(scope_summary).size(13),
+                row![
+                    bold("Target Scope").size(13).width(Fill),
+                    label(scope_summary).size(11).tone(MUTED),
+                ]
+                .align_y(Center),
                 row![
                     field(
                         "https://target.local or http://127.0.0.1:8080",
@@ -1813,31 +1821,22 @@ impl Session {
                 ]
                 .spacing(6)
                 .align_y(Center),
-                checkbox(self.strict_verify)
-                    .label("Verify tool evidence before finishing a pentest workflow")
-                    .on_toggle(|v| msg(A::ToggleStrictVerify(v))),
-                row![
-                    primary("Prompts", msg(A::Page(Page::Examples))),
-                    btn("Tools", msg(A::Page(Page::Context))),
-                    btn("Provider & API Key", msg(A::Page(Page::Provider))),
-                ]
-                .spacing(6),
             ]
-            .spacing(8),
+            .spacing(6),
         )
         .width(Fill);
 
         let page = column![
-            intro_box,
-            bold("Execution mode").size(14),
+            bold("Execution mode").size(13),
             mode_boxes,
+            tools_panel,
             scope_box,
         ]
-        .spacing(12)
-        .max_width(860)
+        .spacing(10)
+        .max_width(780)
         .width(Fill);
 
-        container(container(detail_page("Agent & Workflow Settings", page)).max_width(860))
+        container(container(detail_page("Agent & Workflow Settings", page)).max_width(780))
             .center_x(Fill)
             .height(Fill)
             .into()

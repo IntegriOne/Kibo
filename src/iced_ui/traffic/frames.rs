@@ -5,7 +5,9 @@ use kibo::{
     websocket::{Direction, FrameFilter, FrameIndex, FrameReview},
 };
 use regex::Regex;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 mod detached;
 #[cfg(test)]
@@ -65,6 +67,21 @@ const COLUMNS: [(&str, F, u16); 10] = [
     ("WebSocket ID", F::Id, 210),
 ];
 
+struct RowCache {
+    entries_len: usize,
+    total_frames: usize,
+    reviews_len: usize,
+    quick: String,
+    exchange: Option<usize>,
+    scoped: bool,
+    off: bool,
+    applied: Filter,
+    order: Field,
+    descending: bool,
+    scope: kibo::core::scope::Scope,
+    rows: Rc<Vec<(usize, FrameIndex)>>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     details: bool,
@@ -84,6 +101,7 @@ pub(super) struct State {
     marked: BTreeSet<FrameIndex>,
     anchor: Option<FrameIndex>,
     targets: BTreeSet<FrameIndex>,
+    cache: RefCell<Option<RowCache>>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +133,10 @@ fn send(a: A) -> M {
 }
 
 impl State {
+    pub(super) fn invalidate_cache(&self) {
+        self.cache.borrow_mut().take();
+    }
+
     pub(super) fn clear_selection(&mut self) {
         self.marked.clear();
         self.anchor = None;
@@ -220,13 +242,31 @@ impl State {
             .sum()
     }
 
-    fn rows(
+    pub(super) fn rows_cached(
         &self,
         p: &Project,
         quick: &str,
         exchange: Option<usize>,
         scoped: bool,
-    ) -> Vec<(usize, FrameIndex)> {
+    ) -> Rc<Vec<(usize, FrameIndex)>> {
+        let entries_len = p.entries.len();
+        let total_frames: usize = p.entries.iter().map(|e| e.frames.len()).sum();
+        let reviews_len: usize = p.frame_reviews.values().map(|m| m.len()).sum();
+        if let Some(cached) = self.cache.borrow().as_ref()
+            && cached.entries_len == entries_len
+            && cached.total_frames == total_frames
+            && cached.reviews_len == reviews_len
+            && cached.quick == quick
+            && cached.exchange == exchange
+            && cached.scoped == scoped
+            && cached.off == self.off
+            && cached.applied == self.applied
+            && cached.order == self.order
+            && cached.descending == self.descending
+            && cached.scope.rules() == p.scope.rules()
+        {
+            return Rc::clone(&cached.rows);
+        }
         let default = Filter::default();
         let (filter, pattern) = if self.off {
             (&default, None)
@@ -258,7 +298,35 @@ impl State {
         if self.descending {
             rows.reverse();
         }
+        let rows = Rc::new(rows);
+        *self.cache.borrow_mut() = Some(RowCache {
+            entries_len,
+            total_frames,
+            reviews_len,
+            quick: quick.to_owned(),
+            exchange,
+            scoped,
+            off: self.off,
+            applied: self.applied.clone(),
+            order: self.order,
+            descending: self.descending,
+            scope: p.scope.clone(),
+            rows: Rc::clone(&rows),
+        });
         rows
+    }
+
+    #[cfg(test)]
+    fn rows(
+        &self,
+        p: &Project,
+        quick: &str,
+        exchange: Option<usize>,
+        scoped: bool,
+    ) -> Vec<(usize, FrameIndex)> {
+        self.rows_cached(p, quick, exchange, scoped)
+            .as_ref()
+            .clone()
     }
 }
 fn listener_port(entry: &kibo::Entry, frame: &kibo::WebSocketFrame) -> Option<u16> {
@@ -283,10 +351,13 @@ fn notes(p: &Project, key: FrameIndex) -> &str {
 impl App {
     fn frame_keys(&self) -> Vec<FrameIndex> {
         let t = &self.traffic;
-        let rows = t
-            .frames
-            .rows(&self.project, &self.search, t.frame_exchange, t.scope_only);
-        rows.into_iter().map(|(_, key)| key).collect()
+        let rows = t.frames.rows_cached(
+            &self.project,
+            &self.search,
+            t.frame_exchange,
+            t.scope_only,
+        );
+        rows.iter().map(|&(_, key)| key).collect()
     }
 
     pub(super) fn sync_frame_view(&mut self) -> iced::Task<M> {
@@ -415,6 +486,7 @@ impl App {
                 w.reset_after_delete();
             }
             let t = &mut self.traffic;
+            t.frames.invalidate_cache();
             t.frames.clear_selection();
             t.frames.targets.clear();
             t.frame = None;
@@ -485,14 +557,19 @@ impl App {
             s.targets = selected.into_iter().collect();
         }
         if let A::Mark(color) = action {
+            let mut any_changed = false;
             for key in selected {
                 let mut note = self.project.frame_review(key).cloned().unwrap_or_default();
                 note.color = color;
                 note.highlighted = color.is_some();
                 let changed = self.project.set_frame_review(key, note);
                 if changed {
+                    any_changed = true;
                     crate::record_dirty(&mut self.dirty, &mut self.project_revision);
                 }
+            }
+            if any_changed {
+                s.invalidate_cache();
             }
             *popup = None;
             return;
@@ -583,6 +660,7 @@ impl App {
                 s.note.color = value;
             }
             A::Save(key) if *popup == Some(Popup::Frames(Dialog::Note(key))) => {
+                let mut any_changed = false;
                 for target in std::mem::take(&mut s.targets) {
                     let mut review = self
                         .project
@@ -598,8 +676,12 @@ impl App {
                     }
                     let changed = self.project.set_frame_review(target, review);
                     if changed {
+                        any_changed = true;
                         crate::record_dirty(&mut self.dirty, &mut self.project_revision);
                     }
+                }
+                if any_changed {
+                    s.invalidate_cache();
                 }
                 *popup = None;
             }

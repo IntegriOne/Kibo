@@ -38,6 +38,38 @@ impl Key {
             && self.filters == app.traffic.filters
             && self.proxy == app.traffic.proxy_history
     }
+
+    fn same_as(&self, other: &Self) -> bool {
+        self.tab == other.tab
+            && (self.tab != Tab::Target
+                || (self.nodes == other.nodes && self.references == other.references))
+            && self.query == other.query
+            && self.sorting == other.sorting
+            && self.scope.rules() == other.scope.rules()
+            && self.scope_only == other.scope_only
+            && self.filters == other.filters
+            && self.proxy == other.proxy
+    }
+
+    fn uses_notes(&self) -> bool {
+        self.sorting.uses_annotation()
+            || self.filters.notes_only
+            || self.proxy.filter.notes_only
+            || self.proxy.script_mode
+            || !self.query.trim().is_empty()
+    }
+}
+
+struct SavedIndex {
+    key: Key,
+    end: usize,
+    rows: BTreeSet<(Rank, Reverse<usize>)>,
+    row_ranks: HashMap<usize, Rank>,
+    navigation: SiteTree,
+    navigation_end: usize,
+    locations: HashMap<String, Vec<usize>>,
+    references: ReferenceMap,
+    latest: HashMap<Node, (usize, Rank)>,
 }
 
 #[derive(Default)]
@@ -55,6 +87,9 @@ pub(crate) struct Index {
     references: ReferenceMap,
     latest: HashMap<Node, (usize, Rank)>,
     failed: bool,
+    // Per-tab warm cache so switching between Logger, HTTP history, and Target
+    // resumes incrementally from the last indexed offset instead of rebuilding from 0.
+    saved: HashMap<usize, SavedIndex>,
 }
 
 fn matches_indexed_entry(index: usize, project: &Project, key: &Key) -> bool {
@@ -149,24 +184,21 @@ impl Batch {
 
 impl Index {
     pub(super) fn note_changed(&mut self) {
-        if self.key.as_ref().is_some_and(|k| {
-            k.sorting.uses_annotation()
-                || k.filters.notes_only
-                || k.proxy.filter.notes_only
-                || k.proxy.script_mode
-                || !k.query.trim().is_empty()
-        }) {
-            self.invalidate();
+        self.saved.retain(|_, s| !s.key.uses_notes());
+        if self.key.as_ref().is_some_and(Key::uses_notes) {
+            self.key = None;
         }
     }
 
     pub(crate) fn frames_changed(&mut self) {
+        self.saved
+            .retain(|_, s| !(s.key.tab != Tab::Proxy && !s.key.query.is_empty()));
         if self
             .key
             .as_ref()
             .is_some_and(|k| k.tab != Tab::Proxy && !k.query.is_empty())
         {
-            self.invalidate();
+            self.key = None;
         }
     }
 
@@ -185,11 +217,13 @@ impl Index {
     pub(crate) fn invalidate(&mut self) {
         // Leave the in-flight slot occupied until its result is discarded.
         self.key = None;
+        self.saved.clear();
     }
 
     pub(super) fn scope_changed(&mut self) {
         // The tree is drawn directly, even while Contents awaits a new batch.
         // Never show nodes selected under the previous rules in that interval.
+        self.saved.clear();
         if self.pending.is_some() {
             self.invalidate();
             self.navigation = SiteTree::default();
@@ -198,6 +232,53 @@ impl Index {
     }
 
     fn reset(&mut self, key: Key, len: usize) {
+        let mut saved = std::mem::take(&mut self.saved);
+        // Stash the previous tab's warm index when switching to another tab.
+        if !self.failed
+            && self.pending.is_none()
+            && self.end > 0
+            && self.end.max(self.navigation_end) <= len
+            && let Some(prev_key) = self.key.as_ref()
+            && prev_key.tab != key.tab
+        {
+            let prev_tab = prev_key.tab as usize;
+            saved.insert(
+                prev_tab,
+                SavedIndex {
+                    key: self.key.take().unwrap(),
+                    end: self.end,
+                    rows: std::mem::take(&mut self.rows),
+                    row_ranks: std::mem::take(&mut self.row_ranks),
+                    navigation: std::mem::take(&mut self.navigation),
+                    navigation_end: self.navigation_end,
+                    locations: std::mem::take(&mut self.locations),
+                    references: std::mem::take(&mut self.references),
+                    latest: std::mem::take(&mut self.latest),
+                },
+            );
+        }
+        // Restore a warm cache for the target tab when its filter/sort/scope still matches.
+        if let Some(cached) = saved.remove(&(key.tab as usize))
+            && cached.key.same_as(&key)
+            && cached.end.max(cached.navigation_end) <= len
+        {
+            *self = Self {
+                key: Some(cached.key),
+                pending: None,
+                end: cached.end,
+                rows: cached.rows,
+                ordered: std::cell::OnceCell::new(),
+                row_ranks: cached.row_ranks,
+                navigation: cached.navigation,
+                navigation_end: cached.navigation_end,
+                locations: cached.locations,
+                references: cached.references,
+                latest: cached.latest,
+                failed: false,
+                saved,
+            };
+            return;
+        }
         // Contents searches, selections and sorting leave navigation unchanged.
         let preserve = key.tab == Tab::Target
             && self.navigation_end <= len
@@ -215,6 +296,7 @@ impl Index {
             },
             navigation_end: if preserve { self.navigation_end } else { 0 },
             key: Some(key),
+            saved,
             ..Self::default()
         };
     }
@@ -383,6 +465,23 @@ impl Index {
 
     /// Re-evaluates a single entry updated in place without cloning unrelated rows.
     pub(crate) fn update_row(&mut self, index: usize, project: &Project) {
+        self.saved.retain(|_, cached| {
+            if index >= cached.end {
+                return true;
+            }
+            if cached.key.tab == Tab::Target {
+                return false;
+            }
+            if let Some(old_rank) = cached.row_ranks.remove(&index) {
+                cached.rows.remove(&(old_rank, Reverse(index)));
+            }
+            if matches_indexed_entry(index, project, &cached.key) {
+                let rank = cached.key.sorting.rank(index, &project.entries[index]);
+                cached.row_ranks.insert(index, rank.clone());
+                cached.rows.insert((rank, Reverse(index)));
+            }
+            true
+        });
         let Some(key) = &self.key else {
             return;
         };
@@ -532,7 +631,12 @@ impl App {
         {
             Ok(true) => {
                 self.keep_selection_visible();
-                return Task::batch([self.reveal_logger_row(), self.sync_panes()]);
+                let sync = if self.history_complete() || self.traffic.selected.is_none() {
+                    self.sync_panes()
+                } else {
+                    Task::none()
+                };
+                return Task::batch([self.reveal_logger_row(), sync]);
             }
             Err(error) => self.status = error.into(),
             Ok(false) => {}
@@ -741,5 +845,29 @@ mod tests {
         let visible = app.filtered();
         assert_eq!(visible.iter().filter(|&&row| row == idx).count(), 1);
         assert_eq!(app.project.entries.len(), 201);
+    }
+
+    #[test]
+    fn switching_between_proxy_and_logger_reuses_cached_index_without_resetting_to_zero() {
+        let mut app = crate::traffic::tests::sample();
+        let total = ROWS + 20;
+        app.project
+            .entries
+            .resize(total, app.project.entries[1].clone());
+
+        assert_eq!(finish(&mut app, M::Go(Tab::Proxy, 1)), [0, ROWS]);
+        assert_eq!(app.filtered().len(), total);
+
+        assert_eq!(finish(&mut app, M::Go(Tab::Logger, 0)), [0, ROWS]);
+        assert_eq!(app.filtered().len(), total);
+
+        // Returning to Proxy HTTP history restores the warm cache with zero full rebuild.
+        assert!(finish(&mut app, M::Go(Tab::Proxy, 1)).is_empty());
+        assert_eq!(app.filtered().len(), total);
+
+        // Appending one entry only indexes the new suffix instead of starting from 0.
+        app.project.entries.push(app.project.entries[1].clone());
+        assert_eq!(finish(&mut app, M::Ignore), [total]);
+        assert_eq!(app.filtered().len(), total + 1);
     }
 }
