@@ -173,6 +173,7 @@ impl App {
         next.projects.clear_form();
         next.restore_intruder();
         next.restore_intruder_results();
+        next.notify_extensions_project_switched();
         if !next.project.tasks.is_empty() {
             next.tasks.clone_from(&next.project.tasks);
         } else if next.project.task_counter == 0 {

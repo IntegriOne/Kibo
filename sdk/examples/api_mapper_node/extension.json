@@ -1,0 +1,21 @@
+{
+  "api_version": 1,
+  "id": "kibo.api-mapper-node",
+  "name": "API Endpoint Mapper (Node.js)",
+  "version": "1.0.0",
+  "description": "Catalogs unique JSON/REST API endpoints and query parameters in real time using the Node.js ESM SDK and delta table row streaming.",
+  "author": "Kibo SDK Example",
+  "command": "node",
+  "args": ["main.mjs"],
+  "permissions": [
+    "http_read",
+    "ui_tab",
+    "project_state"
+  ],
+  "subscriptions": {
+    "in_scope_only": false,
+    "methods": ["GET", "POST", "PUT", "PATCH", "DELETE"],
+    "mime_types": ["json"],
+    "events": ["http_completed", "project_switched"]
+  }
+}

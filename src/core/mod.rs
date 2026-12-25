@@ -306,6 +306,9 @@ pub struct Project {
     /// Keep Dashboard task numbering monotonic across additions and deletions.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub task_counter: u64,
+    /// Per-extension JSON state saved inside this project (keyed by extension id).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extension_state: std::collections::BTreeMap<String, serde_json::Value>,
     /// In-memory lookup from cross-tool `transaction_id` to entry index (never serialized).
     #[serde(skip)]
     pub entry_tx_index: TransactionIndex,

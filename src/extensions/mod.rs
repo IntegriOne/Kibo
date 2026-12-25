@@ -1,6 +1,7 @@
-//! Local WebAssembly panel primitives. Desktop activation is a separate integration step.
+//! Local extension runtime primitives (WebAssembly panels + out-of-process IPC SDK).
 pub mod folder;
 pub mod guest;
+pub mod ipc;
 pub mod manifest;
 pub mod protocol;
 pub mod registry;

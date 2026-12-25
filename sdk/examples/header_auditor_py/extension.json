@@ -1,0 +1,22 @@
+{
+  "api_version": 1,
+  "id": "kibo.header-auditor",
+  "name": "Security Header Auditor",
+  "version": "1.0.0",
+  "description": "Passively inspects HTTP responses for missing security headers, renders a live filterable table in the Extensions UI tab, and reports findings to Kibo Issues.",
+  "author": "Kibo SDK Example",
+  "command": "python3",
+  "args": ["-u", "main.py"],
+  "permissions": [
+    "http_read",
+    "issues_write",
+    "ui_tab",
+    "project_state"
+  ],
+  "subscriptions": {
+    "in_scope_only": false,
+    "methods": [],
+    "mime_types": ["html", "json"],
+    "events": ["http_completed", "project_switched"]
+  }
+}

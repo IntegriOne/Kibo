@@ -1,0 +1,24 @@
+{
+  "api_version": 1,
+  "id": "kibo.secret-hunter",
+  "name": "Secret & JWT Leak Hunter",
+  "version": "1.0.0",
+  "description": "Scans HTTP responses for exposed JWTs, AWS keys, Bearer tokens, and private keys, shows redacted previews in a split-pane UI, and lets you send requests to Repeater or Organizer.",
+  "author": "Kibo SDK Example",
+  "command": "python3",
+  "args": ["-u", "main.py"],
+  "permissions": [
+    "http_read",
+    "issues_write",
+    "repeater_send",
+    "organizer_write",
+    "ui_tab",
+    "project_state"
+  ],
+  "subscriptions": {
+    "in_scope_only": false,
+    "methods": [],
+    "mime_types": ["json", "javascript", "html", "text"],
+    "events": ["http_completed", "project_switched"]
+  }
+}

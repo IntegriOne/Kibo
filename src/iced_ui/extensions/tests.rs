@@ -238,3 +238,149 @@ fn snapshot(app: &App, id: iced::window::Id, page: &str) {
     )
     .unwrap();
 }
+
+#[test]
+fn ipc_extension_renders_dynamic_ui_and_dispatches_host_actions() {
+    let example_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("sdk/examples/header_auditor_py");
+    if !example_dir.join("extension.json").is_file() {
+        return;
+    }
+
+    let mut app = App::default();
+    app.go(Tab::Extensions, 0);
+    pick(&mut app, example_dir.to_string_lossy().as_ref());
+    click(&mut app, "Add folder");
+
+    assert_eq!(app.extensions.selected, Some(0));
+    assert_eq!(app.extensions.detail, Detail::Ui);
+
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(3) {
+        let _ = app.update(M::Extension(Event::Poll));
+        if TestLayout::window(&app, app.main_window).has_exact("Security Header Auditor") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        TestLayout::window(&app, app.main_window).has_exact("Security Header Auditor"),
+        "expected dynamic IPC UI heading rendered natively in Iced"
+    );
+
+    // Push a completed HTTP entry missing security headers and poll.
+    app.project.entries.push(kibo::core::Entry {
+        transaction_id: None,
+        tool: Some("Proxy".into()),
+        server_ip: None,
+        response_bytes: None,
+        listener_port: Some(8080),
+        edited: None,
+        time: "12:00:00".into(),
+        duration_ms: Some(10.0),
+        method: "GET".into(),
+        url: url::Url::parse("https://demo.example/dashboard").unwrap(),
+        status: 200,
+        request: "GET /dashboard HTTP/1.1\r\nHost: demo.example\r\n\r\n".into(),
+        response: "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html>ok</html>".into(),
+        original_request: None,
+        original_response: None,
+        original_http_encoding: None,
+        http_encoding: Default::default(),
+        annotation: None,
+        highlight: None,
+        frames: Vec::new(),
+    });
+
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(3) {
+        let _ = app.update(M::Extension(Event::Poll));
+        if !app.project.issues.is_empty() && !app.project.extension_state.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(!app.project.issues.is_empty(), "expected extension to add an Issue");
+    assert!(
+        app.project.extension_state.contains_key("kibo.header-auditor"),
+        "expected per-project extension_state persisted"
+    );
+    assert!(TestLayout::window(&app, app.main_window).has_exact("demo.example"));
+
+    // Click rendered extension button "Clear findings" inside the UI tab.
+    click(&mut app, "Clear findings");
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(3) {
+        let _ = app.update(M::Extension(Event::Poll));
+        if app.status.contains("Cleared Security Header Auditor findings") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(app.status.contains("Cleared Security Header Auditor findings"));
+
+    // Removing the extension cleanly shuts down the process.
+    click(&mut app, "Remove");
+    assert!(!app.extensions.host.has_running());
+}
+
+#[test]
+fn scan_history_replays_existing_project_entries_to_loaded_extension() {
+    let example_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("sdk/examples/header_auditor_py");
+    if !example_dir.join("extension.json").is_file() {
+        return;
+    }
+
+    let mut app = App::default();
+    // Simulate a bug bounty hunter who already browsed traffic BEFORE loading the extension.
+    app.project.entries.push(kibo::core::Entry {
+        transaction_id: None,
+        tool: Some("Proxy".into()),
+        server_ip: None,
+        response_bytes: None,
+        listener_port: Some(8080),
+        edited: None,
+        time: "12:05:00".into(),
+        duration_ms: Some(8.0),
+        method: "GET".into(),
+        url: url::Url::parse("https://preexisting.example/account").unwrap(),
+        status: 200,
+        request: "GET /account HTTP/1.1\r\nHost: preexisting.example\r\n\r\n".into(),
+        response: "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<h1>acct</h1>".into(),
+        original_request: None,
+        original_response: None,
+        original_http_encoding: None,
+        http_encoding: Default::default(),
+        annotation: None,
+        highlight: None,
+        frames: Vec::new(),
+    });
+
+    app.go(Tab::Extensions, 0);
+    pick(&mut app, example_dir.to_string_lossy().as_ref());
+    click(&mut app, "Add folder");
+
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(3) {
+        let _ = app.update(M::Extension(Event::Poll));
+        if TestLayout::window(&app, app.main_window).has_exact("Scan history") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(app.project.issues.is_empty(), "existing history should not auto-flood on load");
+
+    click(&mut app, "Scan history");
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(3) {
+        let _ = app.update(M::Extension(Event::Poll));
+        if !app.project.issues.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(app.project.issues.len(), 1);
+    assert_eq!(app.project.issues[0].host, "preexisting.example");
+    click(&mut app, "Remove");
+}

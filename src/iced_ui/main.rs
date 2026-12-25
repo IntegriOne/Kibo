@@ -1382,6 +1382,7 @@ impl App {
             self.auto_scan_subscription(),
             self.tasks_schedule_subscription(),
             self.tools.mcp.subscription(self.tab == Tab::Mcp),
+            self.extensions.subscription(),
             self.live_capture_subscription(),
             // The Collaborator panel pulls session arrivals and status on a
             // timer while a registration or poll loop is up (legacy uses
