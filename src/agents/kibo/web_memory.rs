@@ -59,9 +59,9 @@ const MANIFEST_MAGIC: &[u8; 4] = b"KWM1";
 const MANIFEST_EXT: &str = ".web.json.lz4";
 const HEADER_LEN: usize = 16;
 
-const DEFAULT_SEARCH_SCAN_BYTES: usize = 64 * 1024 * 1024;
-const HARD_SEARCH_SCAN_BYTES: usize = 256 * 1024 * 1024;
-const MAX_REGEX_SIZE_BYTES: usize = 1024 * 1024;
+const DEFAULT_SEARCH_SCAN_BYTES: usize = 256 * 1024 * 1024;
+const HARD_SEARCH_SCAN_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_REGEX_SIZE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Reference to a content-addressed blob (or metadata-only record when unstored).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
