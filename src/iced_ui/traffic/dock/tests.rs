@@ -618,16 +618,17 @@ impl Surface {
         }
     }
     fn click(&mut self, app: &mut App, x: f32, y: f32, button: mouse::Button) {
+        self.clicks(app, x, y, button, 1);
+    }
+    fn clicks(&mut self, app: &mut App, x: f32, y: f32, button: mouse::Button, count: usize) {
         let point = Point::new(x, y);
-        self.pointer(
-            app,
-            point,
-            &[
-                mouse::Event::CursorMoved { position: point },
-                mouse::Event::ButtonPressed(button),
-                mouse::Event::ButtonReleased(button),
-            ],
-        );
+        let mut events = Vec::with_capacity(1 + count * 2);
+        events.push(mouse::Event::CursorMoved { position: point });
+        for _ in 0..count {
+            events.push(mouse::Event::ButtonPressed(button));
+            events.push(mouse::Event::ButtonReleased(button));
+        }
+        self.pointer(app, point, &events);
     }
 }
 #[test]
@@ -2101,12 +2102,10 @@ fn double_and_triple_click_select_a_word_or_line_even_with_wrapping_off() {
     app.create_draft("Local".into(), Some(0));
     let _ = app.update(M::Pane(true, Action::Mode(Mode::Raw)));
     let _ = app.update(M::Pane(true, Action::Wrap));
-    let mut ui = Surface::new();
-    let click = |app: &mut App, ui: &mut Surface| ui.click(app, 567., 257., mouse::Button::Left);
-    click(&mut app, &mut ui);
-    click(&mut app, &mut ui);
+    // Batch consecutive presses in one frame so parallel test load never trips the 300ms double-click timeout.
+    Surface::new().clicks(&mut app, 567., 257., mouse::Button::Left, 2);
     assert_eq!(app.panes[1].selection(), Some("café"));
-    click(&mut app, &mut ui);
+    Surface::new().clicks(&mut app, 567., 257., mouse::Button::Left, 3);
     assert_eq!(app.panes[1].selection(), Some("One café here"));
     let _ = app.update(M::Pane(true, Action::Mode(Mode::Hex)));
     assert_eq!(app.panes[1].selection(), None);
