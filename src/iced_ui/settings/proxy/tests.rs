@@ -2938,6 +2938,7 @@ fn live_intercept_draft_per_id_capture_response_isolation_and_forward_all_discar
         let _ = app.update(M::ListenerTick);
         let held_now = app.settings.held_http();
         if held_now.iter().any(|h| h.captured_for() == Some(id_a)) {
+            let _ = app.update(M::ListenerTick);
             break;
         }
         assert!(
