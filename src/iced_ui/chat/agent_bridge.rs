@@ -6341,7 +6341,7 @@ impl App {
         )
     }
 
-    fn tool_fetch_web_assets_async(&mut self, call: &ToolCallRequest) -> ToolDispatch {
+    pub(super) fn tool_fetch_web_assets_async(&mut self, call: &ToolCallRequest) -> ToolDispatch {
         let action = arg_str(&call.arguments, "action").unwrap_or("collect_js");
         if action != "collect_js" {
             return err_result(call, format!("Unknown action '{action}'")).into_ready();
@@ -6396,6 +6396,68 @@ impl App {
                 })
                 .await
                 .unwrap_or_else(|e| Err(format!("fetch_web_assets worker failed: {e}")));
+                AsyncToolOutcome {
+                    call_id,
+                    tool_name,
+                    result,
+                }
+            },
+            |out| M::Chat(super::Action::ToolDone(out)),
+        );
+        ToolDispatch::Pending {
+            task,
+            ui_task: None,
+        }
+    }
+
+    pub(super) fn tool_read_web_memory_async(&self, call: &ToolCallRequest) -> ToolDispatch {
+        let root = match self.web_memory_dir() {
+            Ok(d) => d,
+            Err(e) => return err_result(call, e).into_ready(),
+        };
+        let args = call.arguments.clone();
+        let call_id = call.id.clone();
+        let tool_name = call.name.clone();
+        let task = Task::perform(
+            async move {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-read-web-memory",
+                    move || read_web_memory_in_dir(&root, &args).map(AsyncToolPayload::Json),
+                )
+                .await
+                .unwrap_or_else(|e| Err(format!("read_web_memory worker failed: {e}")));
+                AsyncToolOutcome {
+                    call_id,
+                    tool_name,
+                    result,
+                }
+            },
+            |out| M::Chat(super::Action::ToolDone(out)),
+        );
+        ToolDispatch::Pending {
+            task,
+            ui_task: None,
+        }
+    }
+
+    pub(super) fn tool_find_web_memory_async(&self, call: &ToolCallRequest) -> ToolDispatch {
+        let root = match self.web_memory_dir() {
+            Ok(d) => d,
+            Err(e) => return err_result(call, e).into_ready(),
+        };
+        let args = call.arguments.clone();
+        let call_id = call.id.clone();
+        let tool_name = call.name.clone();
+        let task = Task::perform(
+            async move {
+                let result = kibo::core::resource_pool::spawn_blocking_managed(
+                    kibo::core::resource_pool::ThreadClass::Io,
+                    "agent-find-web-memory",
+                    move || find_web_memory_in_dir(&root, &args).map(AsyncToolPayload::Json),
+                )
+                .await
+                .unwrap_or_else(|e| Err(format!("find_web_memory worker failed: {e}")));
                 AsyncToolOutcome {
                     call_id,
                     tool_name,

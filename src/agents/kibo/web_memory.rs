@@ -61,6 +61,7 @@ const HEADER_LEN: usize = 16;
 
 const DEFAULT_SEARCH_SCAN_BYTES: usize = 256 * 1024 * 1024;
 const HARD_SEARCH_SCAN_BYTES: usize = 1024 * 1024 * 1024;
+const EXTRACT_ROUTES_MAX_ASSETS: usize = 500;
 const MAX_REGEX_SIZE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Reference to a content-addressed blob (or metadata-only record when unstored).
@@ -2522,7 +2523,7 @@ pub fn extract_routes(
         if asset.kind != "js" || !asset.blob.stored {
             continue;
         }
-        if scanned_assets >= 50 || scanned_bytes >= DEFAULT_SEARCH_SCAN_BYTES {
+        if scanned_assets >= EXTRACT_ROUTES_MAX_ASSETS || scanned_bytes >= DEFAULT_SEARCH_SCAN_BYTES {
             truncated = true;
             break;
         }
@@ -2542,7 +2543,7 @@ pub fn extract_routes(
         source_maps.extend(extract_source_map_urls(&text, &asset.url));
     }
 
-    Ok(json!({
+    let mut out = json!({
         "target": manifest.target_key,
         "scanned_assets": scanned_assets,
         "scanned_bytes": scanned_bytes,
@@ -2551,7 +2552,11 @@ pub fn extract_routes(
         "scripts": scripts,
         "source_maps": source_maps,
         "truncated": truncated,
-    }))
+    });
+    if truncated {
+        out["note"] = json!("Extraction stopped at asset or byte limit (truncated); results shown above are partial.");
+    }
+    Ok(out)
 }
 
 /// Paginated index listing over exchanges, assets, and refs in one target manifest.
@@ -2570,7 +2575,7 @@ pub fn index_manifest(
     if !matches!(kind, "all" | "exchanges" | "assets" | "refs") {
         return Err(format!("Unknown index kind '{kind}'"));
     }
-    let cap = limit.clamp(1, 100);
+    let cap = limit.clamp(1, 16384);
     let url_q = url_contains.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
     let host_q = host_filter.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
     let want_ex = matches!(kind, "all" | "exchanges");

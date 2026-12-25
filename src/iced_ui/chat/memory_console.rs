@@ -21,16 +21,18 @@ pub(crate) enum MemoryToolKind {
     FindMemory,
     ReadWebMemory,
     SaveWebMemory,
+    FetchWebAssets,
     FindWebMemory,
 }
 
 impl MemoryToolKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ReadMemory,
         Self::SaveMemory,
         Self::FindMemory,
         Self::ReadWebMemory,
         Self::SaveWebMemory,
+        Self::FetchWebAssets,
         Self::FindWebMemory,
     ];
 
@@ -41,6 +43,7 @@ impl MemoryToolKind {
             Self::FindMemory => "find_memory",
             Self::ReadWebMemory => "read_web_memory",
             Self::SaveWebMemory => "save_web_memory",
+            Self::FetchWebAssets => "fetch_web_assets",
             Self::FindWebMemory => "find_web_memory",
         }
     }
@@ -48,7 +51,11 @@ impl MemoryToolKind {
     pub const fn needs_target(self) -> bool {
         matches!(
             self,
-            Self::ReadMemory | Self::SaveMemory | Self::ReadWebMemory | Self::SaveWebMemory
+            Self::ReadMemory
+                | Self::SaveMemory
+                | Self::ReadWebMemory
+                | Self::SaveWebMemory
+                | Self::FetchWebAssets
         )
     }
 
@@ -89,6 +96,7 @@ impl MemoryToolKind {
                 "sync_index",
                 "unwatch",
             ],
+            Self::FetchWebAssets => &["collect_js"],
             Self::FindMemory | Self::FindWebMemory => &[],
         }
     }
@@ -134,19 +142,51 @@ impl fmt::Display for TargetChoice {
     }
 }
 
+const MAX_OUTPUT_DISPLAY_BYTES: usize = 512 * 1024;
+
+fn json_reports_truncated(raw: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    val.get("truncated").and_then(Value::as_bool) == Some(true)
+        || val.get("eof").and_then(Value::as_bool) == Some(false)
+}
+
 pub(super) struct ToolOutput {
     pub tool_name: String,
     pub ok: bool,
+    pub truncated: bool,
     pub pretty_json: String,
     pub content: text_editor::Content,
 }
 
 impl ToolOutput {
     fn new(tool_name: String, ok: bool, pretty_json: String) -> Self {
-        let content = text_editor::Content::with_text(&pretty_json);
+        let payload_truncated = json_reports_truncated(&pretty_json);
+        let display_truncated = pretty_json.len() > MAX_OUTPUT_DISPLAY_BYTES;
+        let display_text = if display_truncated {
+            let mut cut = MAX_OUTPUT_DISPLAY_BYTES.min(pretty_json.len());
+            while cut > 0 && !pretty_json.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            format!(
+                "{}\n\n... [truncated: showing {} of {} bytes — click Copy for full output]",
+                &pretty_json[..cut],
+                cut,
+                pretty_json.len()
+            )
+        } else if payload_truncated {
+            format!(
+                "{pretty_json}\n\n// [truncated — output hit tool limit; displayed results above are partial]"
+            )
+        } else {
+            pretty_json.clone()
+        };
+        let content = text_editor::Content::with_text(&display_text);
         Self {
             tool_name,
             ok,
+            truncated: payload_truncated || display_truncated,
             pretty_json,
             content,
         }
@@ -196,6 +236,7 @@ pub(super) struct MemoryConsole {
     pub status_opt: String,
     pub direction_opt: String,
     pub web_kind_opt: String,
+    pub search_index_kind_opt: String,
     pub part_opt: String,
     pub sort_by_opt: String,
     pub search_in_opt: String,
@@ -233,10 +274,22 @@ pub(super) struct MemoryConsole {
     pub limit_input: String,
     pub line_start_input: String,
     pub line_end_input: String,
+    pub context_chars_input: String,
+    pub min_name_len_input: String,
+    pub ids_input: String,
+    pub cdn_host_input: String,
+    pub max_depth_input: String,
+    pub max_assets_input: String,
+    pub urls_input: String,
 
     // Boolean flags
     pub extract_js: bool,
     pub auto_sync: bool,
+    pub auto_fetch_js: bool,
+    pub include_cdn: bool,
+    pub include_source_maps: bool,
+    pub follow_nested: bool,
+    pub dry_run: bool,
     pub force: bool,
     pub rebuild: bool,
     pub redact_secrets: bool,
@@ -269,6 +322,7 @@ impl Default for MemoryConsole {
             status_opt: "not_tested".into(),
             direction_opt: "both".into(),
             web_kind_opt: "all".into(),
+            search_index_kind_opt: "all".into(),
             part_opt: "both".into(),
             sort_by_opt: "out_degree".into(),
             search_in_opt: "all".into(),
@@ -304,8 +358,20 @@ impl Default for MemoryConsole {
             limit_input: String::new(),
             line_start_input: String::new(),
             line_end_input: String::new(),
+            context_chars_input: String::new(),
+            min_name_len_input: String::new(),
+            ids_input: String::new(),
+            cdn_host_input: String::new(),
+            max_depth_input: String::new(),
+            max_assets_input: String::new(),
+            urls_input: String::new(),
             extract_js: true,
             auto_sync: false,
+            auto_fetch_js: true,
+            include_cdn: true,
+            include_source_maps: false,
+            follow_nested: true,
+            dry_run: false,
             force: false,
             rebuild: false,
             redact_secrets: true,
@@ -342,6 +408,7 @@ const HTTP_METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIO
 const MATRIX_STATUSES: [&str; 5] = ["not_tested", "testing", "refuted", "vuln", "skipped"];
 const DIRECTIONS: [&str; 3] = ["both", "in", "out"];
 const WEB_INDEX_KINDS: [&str; 4] = ["all", "exchanges", "assets", "refs"];
+const SEARCH_INDEX_KINDS: [&str; 5] = ["all", "assets", "exchanges", "refs", "source_maps"];
 const EXCHANGE_PARTS: [&str; 3] = ["both", "request", "response"];
 const JS_SORT_BY: [&str; 4] = ["out_degree", "in_degree", "exported", "location"];
 const SEARCH_SCOPES: [&str; 5] = ["all", "js", "assets", "request", "response"];
@@ -527,6 +594,8 @@ impl MemoryConsole {
                         map.insert("kind".into(), Value::String(self.web_kind_opt.clone()));
                         push_nonempty(&mut map, "url_contains", &self.url_contains);
                         push_nonempty(&mut map, "host", &self.host);
+                        push_nonempty(&mut map, "asset_kind", &self.asset_kind);
+                        push_nonempty(&mut map, "discovery", &self.discovery);
                         push_nonempty(&mut map, "status", &self.status_filter);
                         push_u64(&mut map, "offset", &self.offset_input)?;
                         push_u64(&mut map, "limit", &self.limit_input)?;
@@ -556,6 +625,7 @@ impl MemoryConsole {
                         }
                         map.insert("regex".into(), Value::Bool(self.regex));
                         map.insert("case_sensitive".into(), Value::Bool(self.case_sensitive));
+                        push_u64(&mut map, "context_chars", &self.context_chars_input)?;
                         push_u64(&mut map, "limit", &self.limit_input)?;
                     }
                     "extract" => {
@@ -577,6 +647,9 @@ impl MemoryConsole {
                     }
                     "search_index" => {
                         push_nonempty(&mut map, "query", &self.query);
+                        if self.search_index_kind_opt != "all" {
+                            push_nonempty(&mut map, "kind", &self.search_index_kind_opt);
+                        }
                         map.insert("current_only".into(), Value::Bool(self.current_only));
                         push_u64(&mut map, "limit", &self.limit_input)?;
                     }
@@ -586,6 +659,7 @@ impl MemoryConsole {
                         map.insert("sort_by".into(), Value::String(self.sort_by_opt.clone()));
                         map.insert("exported_only".into(), Value::Bool(self.exported_only));
                         map.insert("hide_anon".into(), Value::Bool(self.hide_anon));
+                        push_u64(&mut map, "min_name_len", &self.min_name_len_input)?;
                         push_u64(&mut map, "limit", &self.limit_input)?;
                     }
                     "callers" | "callees" => {
@@ -605,10 +679,29 @@ impl MemoryConsole {
                 map.insert("action".into(), Value::String(act.to_owned()));
                 match act {
                     "sync_history" => {
+                        if !self.ids_input.trim().is_empty() {
+                            let mut ids = Vec::new();
+                            for part in self.ids_input.split(',') {
+                                let t = part.trim();
+                                if t.is_empty() {
+                                    continue;
+                                }
+                                let id = t
+                                    .parse::<u64>()
+                                    .map_err(|_| format!("Invalid integer in `ids`: '{t}'"))?;
+                                ids.push(Value::Number(id.into()));
+                            }
+                            if !ids.is_empty() {
+                                map.insert("ids".into(), Value::Array(ids));
+                            }
+                        }
                         push_u64(&mut map, "since_id", &self.since_id_input)?;
                         push_u64(&mut map, "limit", &self.limit_input)?;
                         map.insert("extract_js".into(), Value::Bool(self.extract_js));
                         map.insert("auto_sync".into(), Value::Bool(self.auto_sync));
+                        map.insert("auto_fetch_js".into(), Value::Bool(self.auto_fetch_js));
+                        map.insert("include_cdn".into(), Value::Bool(self.include_cdn));
+                        push_nonempty(&mut map, "cdn_host", &self.cdn_host_input);
                     }
                     "capture_repeater" => {
                         push_u64(&mut map, "index", &self.index_input)?;
@@ -620,6 +713,31 @@ impl MemoryConsole {
                         map.insert("rebuild".into(), Value::Bool(self.rebuild));
                     }
                     _ => {}
+                }
+            }
+            MemoryToolKind::FetchWebAssets => {
+                map.insert("action".into(), Value::String("collect_js".into()));
+                map.insert("include_cdn".into(), Value::Bool(self.include_cdn));
+                push_nonempty(&mut map, "cdn_host", &self.cdn_host_input);
+                map.insert(
+                    "include_source_maps".into(),
+                    Value::Bool(self.include_source_maps),
+                );
+                map.insert("follow_nested".into(), Value::Bool(self.follow_nested));
+                push_u64(&mut map, "max_depth", &self.max_depth_input)?;
+                push_u64(&mut map, "max_assets", &self.max_assets_input)?;
+                map.insert("dry_run".into(), Value::Bool(self.dry_run));
+                if !self.urls_input.trim().is_empty() {
+                    let urls: Vec<Value> = self
+                        .urls_input
+                        .split([',', '\n'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::String(s.to_owned()))
+                        .collect();
+                    if !urls.is_empty() {
+                        map.insert("urls".into(), Value::Array(urls));
+                    }
                 }
             }
             MemoryToolKind::FindWebMemory => {
@@ -771,17 +889,22 @@ impl MemoryConsole {
                 }
             });
 
+            let mut header = row![
+                bold(format!("Result · {}", out.tool_name)).size(12),
+                label(status_text).size(11).tone(status_color),
+            ]
+            .spacing(6)
+            .align_y(Center);
+            if out.truncated {
+                header = header.push(label("TRUNCATED").size(11).tone(AMBER));
+            }
+            header = header
+                .push(space().width(Fill))
+                .push(btn("Copy", send(Action::CopyOutput)))
+                .push(btn("×", send(Action::ClearOutput)));
             col = col.push(hline()).push(
                 column![
-                    row![
-                        bold(format!("Result · {}", out.tool_name)).size(12),
-                        label(status_text).size(11).tone(status_color),
-                        space().width(Fill),
-                        btn("Copy", send(Action::CopyOutput)),
-                        btn("×", send(Action::ClearOutput)),
-                    ]
-                    .spacing(6)
-                    .align_y(Center),
+                    header,
                     output_box,
                 ]
                 .spacing(4),
@@ -964,16 +1087,27 @@ impl MemoryConsole {
             }
             MemoryToolKind::ReadWebMemory => match act {
                 "index" => {
-                    col = col.push(
-                        row![
-                            dd(&WEB_INDEX_KINDS, &self.web_kind_opt, "web_kind", 105.),
-                            f("url_contains", &self.url_contains, "url_contains"),
-                            f("host", &self.host, "host").width(130),
-                            f("limit", &self.limit_input, "limit").width(70),
-                        ]
-                        .spacing(6)
-                        .align_y(Center),
-                    );
+                    col = col
+                        .push(
+                            row![
+                                dd(&WEB_INDEX_KINDS, &self.web_kind_opt, "web_kind", 105.),
+                                f("url_contains", &self.url_contains, "url_contains"),
+                                f("host", &self.host, "host").width(130),
+                                f("offset", &self.offset_input, "offset").width(70),
+                                f("limit", &self.limit_input, "limit").width(70),
+                            ]
+                            .spacing(6)
+                            .align_y(Center),
+                        )
+                        .push(
+                            row![
+                                f("asset_kind (js/html/json)", &self.asset_kind, "asset_kind"),
+                                f("discovery (optional)", &self.discovery, "discovery"),
+                                f("status (pending/fetched)", &self.status_filter, "status_filter"),
+                            ]
+                            .spacing(6)
+                            .align_y(Center),
+                        );
                 }
                 "exchange" => {
                     col = col.push(
@@ -1018,7 +1152,8 @@ impl MemoryConsole {
                             row![
                                 f("query (literal or regex)", &self.query, "query"),
                                 dd(&SEARCH_SCOPES, &self.search_in_opt, "search_in", 105.),
-                                f("limit", &self.limit_input, "limit").width(75),
+                                f("ctx", &self.context_chars_input, "context_chars").width(60),
+                                f("limit (0=dyn)", &self.limit_input, "limit").width(90),
                             ]
                             .spacing(6)
                             .align_y(Center),
@@ -1074,7 +1209,13 @@ impl MemoryConsole {
                     col = col.push(
                         row![
                             f("query", &self.query, "query"),
-                            f("limit", &self.limit_input, "limit").width(75),
+                            dd(
+                                &SEARCH_INDEX_KINDS,
+                                &self.search_index_kind_opt,
+                                "search_index_kind",
+                                115.,
+                            ),
+                            f("limit", &self.limit_input, "limit").width(70),
                             checkbox(self.current_only)
                                 .label("Current only")
                                 .text_size(12)
@@ -1089,9 +1230,10 @@ impl MemoryConsole {
                         .push(
                             row![
                                 f("query (symbol filter)", &self.query, "query"),
-                                f("asset_id", &self.asset_id_input, "asset_id").width(90),
-                                dd(&JS_SORT_BY, &self.sort_by_opt, "sort_by", 110.),
-                                f("limit", &self.limit_input, "limit").width(70),
+                                f("asset_id", &self.asset_id_input, "asset_id").width(80),
+                                dd(&JS_SORT_BY, &self.sort_by_opt, "sort_by", 105.),
+                                f("min_len", &self.min_name_len_input, "min_name_len").width(70),
+                                f("limit", &self.limit_input, "limit").width(65),
                             ]
                             .spacing(6)
                             .align_y(Center),
@@ -1126,22 +1268,39 @@ impl MemoryConsole {
             },
             MemoryToolKind::SaveWebMemory => match act {
                 "sync_history" => {
-                    col = col.push(
-                        row![
-                            f("since_id (optional)", &self.since_id_input, "since_id").width(130),
-                            f("limit", &self.limit_input, "limit").width(85),
-                            checkbox(self.extract_js)
-                                .label("Extract JS")
-                                .text_size(12)
-                                .on_toggle(|v| send(Action::SetBool("extract_js", v))),
-                            checkbox(self.auto_sync)
-                                .label("Auto sync")
-                                .text_size(12)
-                                .on_toggle(|v| send(Action::SetBool("auto_sync", v))),
-                        ]
-                        .spacing(8)
-                        .align_y(Center),
-                    );
+                    col = col
+                        .push(
+                            row![
+                                f("ids (e.g. 1,2,3)", &self.ids_input, "ids").width(130),
+                                f("since_id", &self.since_id_input, "since_id").width(85),
+                                f("limit", &self.limit_input, "limit").width(75),
+                                f("cdn_host (optional)", &self.cdn_host_input, "cdn_host"),
+                            ]
+                            .spacing(6)
+                            .align_y(Center),
+                        )
+                        .push(
+                            row![
+                                checkbox(self.extract_js)
+                                    .label("Extract JS")
+                                    .text_size(12)
+                                    .on_toggle(|v| send(Action::SetBool("extract_js", v))),
+                                checkbox(self.auto_sync)
+                                    .label("Auto sync")
+                                    .text_size(12)
+                                    .on_toggle(|v| send(Action::SetBool("auto_sync", v))),
+                                checkbox(self.auto_fetch_js)
+                                    .label("Auto fetch JS")
+                                    .text_size(12)
+                                    .on_toggle(|v| send(Action::SetBool("auto_fetch_js", v))),
+                                checkbox(self.include_cdn)
+                                    .label("Include CDN")
+                                    .text_size(12)
+                                    .on_toggle(|v| send(Action::SetBool("include_cdn", v))),
+                            ]
+                            .spacing(10)
+                            .align_y(Center),
+                        );
                 }
                 "capture_repeater" => {
                     col = col.push(
@@ -1166,6 +1325,46 @@ impl MemoryConsole {
                 }
                 _ => {}
             },
+            MemoryToolKind::FetchWebAssets => {
+                col = col
+                    .push(
+                        row![
+                            f("cdn_host (optional)", &self.cdn_host_input, "cdn_host"),
+                            f("max_depth (1-4)", &self.max_depth_input, "max_depth").width(110),
+                            f("max_assets (0=all)", &self.max_assets_input, "max_assets")
+                                .width(120),
+                        ]
+                        .spacing(6)
+                        .align_y(Center),
+                    )
+                    .push(f(
+                        "explicit urls (comma-separated, optional)",
+                        &self.urls_input,
+                        "urls",
+                    ))
+                    .push(
+                        row![
+                            checkbox(self.include_cdn)
+                                .label("Include CDN")
+                                .text_size(12)
+                                .on_toggle(|v| send(Action::SetBool("include_cdn", v))),
+                            checkbox(self.include_source_maps)
+                                .label("Source maps")
+                                .text_size(12)
+                                .on_toggle(|v| send(Action::SetBool("include_source_maps", v))),
+                            checkbox(self.follow_nested)
+                                .label("Follow nested")
+                                .text_size(12)
+                                .on_toggle(|v| send(Action::SetBool("follow_nested", v))),
+                            checkbox(self.dry_run)
+                                .label("Dry run")
+                                .text_size(12)
+                                .on_toggle(|v| send(Action::SetBool("dry_run", v))),
+                        ]
+                        .spacing(10)
+                        .align_y(Center),
+                    );
+            }
             MemoryToolKind::FindWebMemory => {
                 col = col.push(
                     row![
@@ -1360,6 +1559,7 @@ impl App {
                     "status" => mc.status_opt = val,
                     "direction" => mc.direction_opt = val,
                     "web_kind" => mc.web_kind_opt = val,
+                    "search_index_kind" => mc.search_index_kind_opt = val,
                     "part" => mc.part_opt = val,
                     "sort_by" => mc.sort_by_opt = val,
                     "search_in" => mc.search_in_opt = val,
@@ -1401,6 +1601,13 @@ impl App {
                     "limit" => mc.limit_input = val,
                     "line_start" => mc.line_start_input = val,
                     "line_end" => mc.line_end_input = val,
+                    "context_chars" => mc.context_chars_input = val,
+                    "min_name_len" => mc.min_name_len_input = val,
+                    "ids" => mc.ids_input = val,
+                    "cdn_host" => mc.cdn_host_input = val,
+                    "max_depth" => mc.max_depth_input = val,
+                    "max_assets" => mc.max_assets_input = val,
+                    "urls" => mc.urls_input = val,
                     _ => {}
                 }
             }
@@ -1409,6 +1616,11 @@ impl App {
                 match key {
                     "extract_js" => mc.extract_js = val,
                     "auto_sync" => mc.auto_sync = val,
+                    "auto_fetch_js" => mc.auto_fetch_js = val,
+                    "include_cdn" => mc.include_cdn = val,
+                    "include_source_maps" => mc.include_source_maps = val,
+                    "follow_nested" => mc.follow_nested = val,
+                    "dry_run" => mc.dry_run = val,
                     "force" => mc.force = val,
                     "rebuild" => mc.rebuild = val,
                     "redact_secrets" => mc.redact_secrets = val,
@@ -1441,6 +1653,9 @@ impl App {
                 }
             }
             Action::Run => {
+                if self.chat.memory_console.running {
+                    return Task::none();
+                }
                 let tool = self.chat.memory_console.tool;
                 let tool_name = tool.as_str().to_owned();
                 let args = match self.chat.memory_console.build_args() {
@@ -1457,14 +1672,29 @@ impl App {
                     }
                 };
 
-                if tool == MemoryToolKind::SaveWebMemory {
+                if matches!(
+                    tool,
+                    MemoryToolKind::SaveWebMemory
+                        | MemoryToolKind::FetchWebAssets
+                        | MemoryToolKind::ReadWebMemory
+                        | MemoryToolKind::FindWebMemory
+                ) {
                     self.chat.memory_console.seq = self.chat.memory_console.seq.wrapping_add(1);
                     let call = ToolCallRequest {
                         id: format!("{MANUAL_CALL_PREFIX}{}", self.chat.memory_console.seq),
                         name: tool_name.clone(),
                         arguments: args,
                     };
-                    match self.tool_save_web_memory_async(self.chat.index, &call) {
+                    let dispatch = match tool {
+                        MemoryToolKind::SaveWebMemory => {
+                            self.tool_save_web_memory_async(self.chat.index, &call)
+                        }
+                        MemoryToolKind::FetchWebAssets => self.tool_fetch_web_assets_async(&call),
+                        MemoryToolKind::ReadWebMemory => self.tool_read_web_memory_async(&call),
+                        MemoryToolKind::FindWebMemory => self.tool_find_web_memory_async(&call),
+                        _ => unreachable!(),
+                    };
+                    match dispatch {
                         agent_bridge::ToolDispatch::Ready { item, ui_task } => {
                             self.chat.memory_console.running = false;
                             self.chat.memory_console.last_output = Some(ToolOutput::new(
