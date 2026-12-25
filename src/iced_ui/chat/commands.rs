@@ -8,11 +8,7 @@ use iced::{
     keyboard::{Key, key::Named},
     widget::{checkbox, column, container, row, scrollable, space},
 };
-use kibo::agents::{
-    automation::{builtin_scenarios, find_scenario},
-    runtime::AutonomyPolicy,
-};
-use std::str::FromStr;
+use kibo::agents::runtime::AutonomyPolicy;
 
 const SUGGESTIONS: &str = "chat-command-suggestions";
 
@@ -29,7 +25,6 @@ const COMMANDS: &[(&str, &str)] = &[
     ("memory", "Manage notes"),
     ("skills", "Manage skills"),
     ("refine", "Review writing preferences & tool workflows"),
-    ("workflow", "Run pentest agent workflow"),
     ("goal", "Use /goal <objective> here; /goal opens Goals"),
     ("status", "Session details"),
     ("usage", "Session usage"),
@@ -88,12 +83,6 @@ impl Session {
             .iter()
             .map(|(name, _)| *name)
             .chain(self.record.library.names())
-            .chain(
-                super::pentest::presets()
-                    .iter()
-                    .map(|p| p.name)
-                    .filter(|p| !self.plain() && !self.record.library.has_skill(p)),
-            )
             .filter(|s| s.starts_with(prefix))
             .map(str::to_owned)
             .collect()
@@ -160,58 +149,6 @@ impl Session {
         let mut view = column![].spacing(10);
         let heading;
         match page {
-            Page::WorkflowHelp => {
-                heading = "Agentic Workflow Help (/workflow help)";
-                view = view
-                    .push(label(format!(
-                        "Simple 1-click pentest workflows powered by all {} live Kibo tools, with automatic scope safety.",
-                        kibo::agents::tools::all_tool_specs().len()
-                    )))
-                    .push(
-                        row![
-                            primary("Open Quick Pentest", msg(A::Page(Page::Goals))),
-                            btn("Prompts", msg(A::Page(Page::Examples))),
-                            btn("Run Self-Check", msg(A::RunAutomationSelfCheck)),
-                        ]
-                        .spacing(6),
-                    )
-                    .push(hline())
-                    .push(bold("Slash Commands"));
-                for (cmd, desc) in super::pentest::WORKFLOW_HELP_ITEMS {
-                    view =
-                        view.push(column![bold(*cmd).size(13), label(*desc).size(12)].spacing(2));
-                }
-                view = view
-                    .push(hline())
-                    .push(bold("Modes & Safety"))
-                    .push(label(format!(
-                        "Current mode: {} — {}",
-                        if self.autonomy_policy == AutonomyPolicy::Manual {
-                            "Ask first"
-                        } else {
-                            "Auto in scope"
-                        },
-                        self.autonomy_policy.description()
-                    )))
-                    .push(label(
-                        "Safety guard (always on): blocks out-of-scope hosts, destructive routes (/logout, /delete-account), and out-of-workspace paths.",
-                    ))
-                    .push(hline())
-                    .push(bold("Workflow Presets"));
-                for preset in super::pentest::presets() {
-                    view = view.push(
-                        row![
-                            btn(
-                                format!("Start {}", preset.name),
-                                msg(A::QuickStartWorkflow(preset.name.to_owned()))
-                            ),
-                            label(preset.summary).size(12),
-                        ]
-                        .spacing(6)
-                        .align_y(Center),
-                    );
-                }
-            }
             Page::Goals => {
                 if self.plain() {
                     heading = "Goals";
@@ -230,10 +167,9 @@ impl Session {
                     heading = "Writing Goal";
                     view = view
                         .push(self.writing_goal_form(true))
-                        .push(btn("Quick Pentest", msg(A::Page(Page::Goals))));
+                        .push(btn("Goals", msg(A::Page(Page::Goals))));
                 } else {
-                    heading = "Workflow";
-                    // ---- KISS Quick Pentest Panel ----
+                    heading = "Goals";
                     let include_rules: Vec<&str> = project
                         .scope
                         .rules()
@@ -242,9 +178,7 @@ impl Session {
                         .map(|r| r.prefix())
                         .collect();
                     let scope_summary = match include_rules.len() {
-                        0 => {
-                            "No target in Scope yet — enter a URL above and click Start.".to_owned()
-                        }
+                        0 => "No target in Scope yet — add an authorized target in Target > Scope.".to_owned(),
                         1 => format!("In scope: {}", include_rules[0]),
                         n => format!("In scope: {} (+{} more)", include_rules[0], n - 1),
                     };
@@ -257,7 +191,7 @@ impl Session {
                             "Tools run automatically inside Target Scope. Out-of-scope & destructive routes stay blocked."
                         }
                         AutonomyPolicy::AutoTest => {
-                            "YOLO Mode: full autonomous pentest inside Target Scope with automatic budgets & safety guard."
+                            "YOLO Mode: autonomous execution inside Target Scope with automatic budgets & safety guard."
                         }
                     };
                     let mode_btn = |text: &'static str, target: AutonomyPolicy| {
@@ -267,23 +201,15 @@ impl Session {
                             btn(text, msg(A::SetAutonomyPolicy(target)))
                         }
                     };
-                    let quick_submit = msg(A::QuickStartWorkflow("pentest-full-engagement".into()));
-
-                    let mut quick = column![
+                    let goal_panel = column![
                         row![
-                            title("Quick Pentest").width(Fill),
+                            title("Agent Goals").width(Fill),
                             btn("Settings", msg(A::Page(Page::Settings))),
-                            btn("Help", msg(A::Page(Page::WorkflowHelp))),
                         ]
                         .spacing(6)
                         .align_y(Center),
-                        bold("1. Target URL (optional if already in Scope)").size(13),
-                        field("https://target.local", &state.workflow_target, |u| msg(
-                            A::WorkflowTarget(u)
-                        ),)
-                        .on_submit(quick_submit.clone()),
                         label(scope_summary).size(12),
-                        bold("2. Execution mode").size(13),
+                        bold("Execution mode").size(13),
                         row![
                             mode_btn("Ask first", AutonomyPolicy::Manual),
                             mode_btn("Auto in scope", AutonomyPolicy::InScopeAuto),
@@ -292,66 +218,11 @@ impl Session {
                         .spacing(6)
                         .align_y(Center),
                         label(mode_hint).size(12),
-                        bold("3. Pick a workflow").size(13),
-                        row![
-                            primary("Start Full Pentest (5-Phase)", quick_submit),
-                            label("Recon, Rust scan, replay verification, fuzzing & report")
-                                .size(12),
-                        ]
-                        .spacing(8)
-                        .align_y(Center),
+                        label("Use /goal <objective> in chat to start a goal, or let the agent plan and track sub-goals dynamically.").size(12),
                     ]
                     .spacing(7);
+                    view = view.push(paper(goal_panel, BG).padding(12).width(Fill));
 
-                    const QUICK_LABELS: &[(&str, &str, &str)] = &[
-                        (
-                            "pentest-recon-scope",
-                            "Recon & Scope",
-                            "Map traffic, site map, and crawl target",
-                        ),
-                        (
-                            "pentest-scanner-audit",
-                            "Crawl & Active Scan",
-                            "Run Rust scanner and verify alerts in Repeater",
-                        ),
-                        (
-                            "pentest-access-replay",
-                            "Auth & IDOR",
-                            "Inspect JWTs/sessions and replay access checks",
-                        ),
-                        (
-                            "pentest-race-batch",
-                            "Race Condition",
-                            "Run parallel Repeater batch sync tests",
-                        ),
-                        (
-                            "pentest-intruder-fuzz",
-                            "Intruder Fuzzing",
-                            "Fuzz parameters inside the isolated sandbox",
-                        ),
-                        (
-                            "pentest-oob-triage",
-                            "OOB & Report",
-                            "Check Collaborator callbacks and export report",
-                        ),
-                    ];
-                    for (preset_id, short_name, short_desc) in QUICK_LABELS {
-                        quick = quick.push(
-                            row![
-                                btn(
-                                    *short_name,
-                                    msg(A::QuickStartWorkflow((*preset_id).to_owned()))
-                                )
-                                .width(150),
-                                label(*short_desc).size(12),
-                            ]
-                            .spacing(8)
-                            .align_y(Center),
-                        );
-                    }
-                    view = view.push(paper(quick, BG).padding(12).width(Fill));
-
-                    // ---- Collapsible Advanced (Blueprints, Automation Self-Check, Writing Goals) ----
                     let show_advanced = state.workflow_advanced
                         || state.pending_blueprint.is_some()
                         || state.last_scorecard.is_some();
@@ -361,7 +232,7 @@ impl Session {
                                 if show_advanced {
                                     "Hide advanced options"
                                 } else {
-                                    "Advanced (Blueprints, Automation, Writing Goal)"
+                                    "Advanced (Options, Self-Check, Writing Goal)"
                                 },
                                 msg(A::ToggleWorkflowAdvanced),
                             ),
@@ -371,22 +242,18 @@ impl Session {
                     );
 
                     if show_advanced {
-                        // Safety & Skills
                         view = view.push(
                             paper(
                                 column![
-                                    bold("Workflow options"),
+                                    bold("Goal options"),
                                     checkbox(self.strict_verify)
                                         .label("Require verified tool evidence before finishing")
                                         .on_toggle(|v| msg(A::ToggleStrictVerify(v))),
                                     row![
-                                        btn(
-                                            "Install workflow skills",
-                                            msg(A::Command(Command::Run(
-                                                "/workflow install".into()
-                                            )))
+                                        primary(
+                                            "Run Real-Engine Self-Check",
+                                            msg(A::RunAutomationSelfCheck)
                                         ),
-                                        btn("/workflow help", msg(A::Page(Page::WorkflowHelp))),
                                     ]
                                     .spacing(6),
                                 ]
@@ -397,128 +264,27 @@ impl Session {
                             .width(Fill),
                         );
 
-                        // SKILL.md Auto-Workflow Blueprints
-                        let blueprints = self.record.library.list_blueprints();
-                        let mut bp_col = column![
-                            row![
-                                bold("SKILL.md Auto-Workflow Blueprints").width(Fill),
-                                btn(
-                                    "Install Built-in Blueprints",
-                                    msg(A::Command(Command::Run(
-                                        "/workflow blueprints install".into()
-                                    )))
-                                ),
-                            ]
-                            .spacing(6)
-                            .align_y(Center),
-                            label("Event-driven (live Proxy passive issues / new in-scope hosts) and TaskScheduler triggers. Opt-in per blueprint.").size(12),
-                        ]
-                        .spacing(6);
-                        if let Some(pending) = &state.pending_blueprint {
-                            bp_col = bp_col.push(
-                                paper(
-                                    row![
-                                        label(format!(
-                                            "Pending trigger: {} — {}",
-                                            pending.name, pending.context
-                                        ))
-                                        .size(12)
-                                        .width(Fill),
-                                        primary("Run now", msg(A::RunPendingBlueprint)),
-                                        btn("Dismiss", msg(A::DismissPendingBlueprint)),
-                                    ]
-                                    .spacing(6)
-                                    .align_y(Center),
-                                    SELECTED,
-                                )
-                                .padding(6)
-                                .width(Fill),
-                            );
-                        }
-                        if blueprints.is_empty() {
-                            bp_col = bp_col.push(
-                                label("No blueprints installed yet. Click 'Install Built-in Blueprints' or import a SKILL.md with a blueprint: frontmatter block.").size(12),
-                            );
-                        } else {
-                            for (bp_name, bp_cfg, _) in blueprints {
-                                let toggle_cmd = if bp_cfg.enabled {
-                                    format!("/workflow blueprints disable {bp_name}")
-                                } else {
-                                    format!("/workflow blueprints enable {bp_name}")
-                                };
-                                bp_col = bp_col.push(
-                                    row![
-                                        btn(
-                                            if bp_cfg.enabled { "Disable" } else { "Enable" },
-                                            msg(A::Command(Command::Run(toggle_cmd)))
-                                        ),
-                                        label(format!(
-                                            "{bp_name}  [{}]  {}  (max {} rounds)",
-                                            bp_cfg.trigger.label(),
-                                            if bp_cfg.enabled { "ACTIVE" } else { "paused" },
-                                            bp_cfg.max_rounds
-                                        ))
-                                        .size(12),
-                                    ]
-                                    .spacing(6)
-                                    .align_y(Center),
-                                );
-                            }
-                        }
-                        view = view.push(paper(bp_col, BG).padding(10).width(Fill));
-
-                        // In-App Automation Testing & Scorecard
-                        let mut auto_col = column![
-                            row![
-                                bold("In-App Automation Testing & Scorecard").width(Fill),
-                                primary(
-                                    "Run Real-Engine Self-Check",
-                                    msg(A::RunAutomationSelfCheck)
-                                ),
-                            ]
-                            .spacing(6)
-                            .align_y(Center),
-                            label("Runs directly inside Kibo against the active Project, Scope, Scanner, Repeater, Intruder, and Hardline Safety Floor (redacted trajectory + scorecard).").size(12),
-                        ]
-                        .spacing(6);
-                        for sc in builtin_scenarios() {
-                            auto_col = auto_col.push(
-                                row![
-                                    btn(
-                                        format!("Run {}", sc.id),
-                                        msg(A::Command(Command::Run(format!(
-                                            "/workflow test run {}",
-                                            sc.id
-                                        ))))
-                                    ),
-                                    label(format!("{} — {}", sc.name, sc.description)).size(12),
-                                ]
-                                .spacing(6)
-                                .align_y(Center),
-                            );
-                        }
                         if let Some(card) = &state.last_scorecard {
-                            auto_col = auto_col
-                                .push(hline())
-                                .push(bold(format!(
+                            let mut auto_col = column![
+                                bold(format!(
                                     "Latest Scorecard: {} [{} · {}% ({}/{})]",
                                     card.scenario_name,
                                     if card.passed { "PASS" } else { "FAIL" },
                                     card.pass_rate_pct,
                                     card.passed_assertions,
                                     card.total_assertions
-                                )))
-                                .push(
-                                    label(format!(
-                                        "Policy: {}  ·  Rounds: {}  ·  Evidence proofs: {}  ·  Safety denials: {}  ·  Issues: {}",
-                                        card.policy.label(),
-                                        card.rounds_used,
-                                        card.total_evidence_proofs,
-                                        card.safety_denials,
-                                        card.issues_recorded
-                                    ))
-                                    .size(12),
-                                );
+                                )),
+                                label(format!(
+                                    "Policy: {}  ·  Rounds: {}  ·  Evidence proofs: {}  ·  Safety denials: {}  ·  Issues: {}",
+                                    card.policy.label(),
+                                    card.rounds_used,
+                                    card.total_evidence_proofs,
+                                    card.safety_denials,
+                                    card.issues_recorded
+                                ))
+                                .size(12),
+                            ]
+                            .spacing(6);
                             for check in &card.assertions {
                                 auto_col = auto_col.push(
                                     label(format!(
@@ -541,10 +307,9 @@ impl Session {
                                 ]
                                 .spacing(6),
                             );
+                            view = view.push(paper(auto_col, BG).padding(10).width(Fill));
                         }
-                        view = view.push(paper(auto_col, BG).padding(10).width(Fill));
 
-                        // Writing Goal (Text Chat)
                         if self.record.plan.goals.last().is_none_or(|g| g.ended()) {
                             let start = msg(A::Command(Command::Start));
                             view = view.push(
@@ -833,9 +598,9 @@ impl State {
     pub(super) fn command_with_project(
         &mut self,
         action: Command,
-        project: &kibo::Project,
+        _project: &kibo::Project,
     ) -> Task<M> {
-        let mut follow_up: Option<Task<M>> = None;
+        let follow_up: Option<Task<M>> = None;
         let s = &mut self.sessions[self.index];
         let text = match action {
             Command::Objective(text) => {
@@ -1008,7 +773,7 @@ impl State {
                             g.tasks.len()
                         ),
                         None => {
-                            "No active goal. Run /goal <objective> or /workflow run <preset> [url]."
+                            "No active goal. Run /goal <objective>."
                                 .into()
                         }
                     };
@@ -1086,455 +851,12 @@ impl State {
                     save = true
                 }
             }
-            "workflow" => {
-                let (verb, rest) = args
-                    .split_once(char::is_whitespace)
-                    .map(|(v, r)| (v.trim(), r.trim()))
-                    .unwrap_or((args.trim(), ""));
-                if matches!(verb, "help" | "?" | "-h" | "--help") {
-                    self.page = Page::WorkflowHelp;
-                    s.status = super::pentest::workflow_help_summary();
-                } else if verb == "install" {
-                    self.page = Page::Library;
-                    match s.record.library.stage_pentest_presets() {
-                        Ok(n) => {
-                            s.status =
-                                format!("Staged {n} penetration workflow(s) in Skills for review.");
-                            save = true;
-                        }
-                        Err(error) => {
-                            s.status = error.into();
-                            consume = false;
-                        }
-                    }
-                } else if verb == "list" {
-                    let names: Vec<_> = super::pentest::presets().iter().map(|p| p.name).collect();
-                    s.status = format!("Pentest workflows: {}", names.join(", "));
-                } else if verb == "policy" {
-                    if rest.is_empty() {
-                        s.status = format!(
-                            "Autonomy policy: {} ({}). Usage: /workflow policy <manual|in_scope_auto|auto_test>",
-                            s.autonomy_policy.label(),
-                            s.autonomy_policy.slug()
-                        );
-                    } else {
-                        match AutonomyPolicy::from_str(rest) {
-                            Ok(policy) => {
-                                s.autonomy_policy = policy;
-                                s.workflow_active = true;
-                                s.status = format!(
-                                    "Autonomy policy updated to {} — {}",
-                                    policy.label(),
-                                    policy.description()
-                                );
-                                save = true;
-                            }
-                            Err(err) => {
-                                s.status = err.into();
-                                consume = false;
-                            }
-                        }
-                    }
-                } else if matches!(verb, "blueprints" | "blueprint") {
-                    self.page = Page::Goals;
-                    self.workflow_advanced = true;
-                    let (bp_verb, bp_arg) = rest
-                        .split_once(char::is_whitespace)
-                        .map(|(a, b)| (a.trim(), b.trim()))
-                        .unwrap_or((rest, ""));
-                    match bp_verb {
-                        "" | "list" => {
-                            let bps = s.record.library.list_blueprints();
-                            if bps.is_empty() {
-                                s.status =
-                                    "No blueprints installed. Run /workflow blueprints install."
-                                        .into();
-                            } else {
-                                let lines: Vec<String> = bps
-                                    .iter()
-                                    .map(|(n, c, _)| {
-                                        format!(
-                                            "{n}[{}, {}]",
-                                            c.trigger.label(),
-                                            if c.enabled { "enabled" } else { "disabled" }
-                                        )
-                                    })
-                                    .collect();
-                                s.status = format!("Blueprints: {}", lines.join(", "));
-                            }
-                        }
-                        "install" => match s.record.library.install_builtin_blueprints() {
-                            Ok(n) => {
-                                s.status = format!(
-                                    "Installed {n} built-in SKILL.md blueprint(s) (disabled by default; enable with /workflow blueprints enable <name>)."
-                                );
-                                save = true;
-                            }
-                            Err(err) => {
-                                s.status = err.into();
-                                consume = false;
-                            }
-                        },
-                        "enable" | "disable" => {
-                            let enable = bp_verb == "enable";
-                            if bp_arg.is_empty() {
-                                s.status = format!("Usage: /workflow blueprints {bp_verb} <name>");
-                                consume = false;
-                            } else {
-                                match s.record.library.set_blueprint_enabled(bp_arg, enable) {
-                                    Ok(_) => {
-                                        s.status = format!(
-                                            "Blueprint '{bp_arg}' {}.",
-                                            if enable { "enabled" } else { "disabled" }
-                                        );
-                                        save = true;
-                                    }
-                                    Err(err) => {
-                                        s.status = err.into();
-                                        consume = false;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {
-                            s.status = "Usage: /workflow blueprints [list|install|enable <name>|disable <name>]".into();
-                            consume = false;
-                        }
-                    }
-                } else if verb == "test" {
-                    self.workflow_advanced = true;
-                    let (t_verb, t_rest) = rest
-                        .split_once(char::is_whitespace)
-                        .map(|(a, b)| (a.trim(), b.trim()))
-                        .unwrap_or((rest, ""));
-                    match t_verb {
-                        "" | "list" => {
-                            let ids: Vec<String> =
-                                builtin_scenarios().into_iter().map(|sc| sc.id).collect();
-                            s.status = format!(
-                                "In-app automation scenarios: {} (or /workflow test selfcheck)",
-                                ids.join(", ")
-                            );
-                        }
-                        "selfcheck" => {
-                            follow_up = Some(Task::done(msg(A::RunAutomationSelfCheck)));
-                        }
-                        "status" => {
-                            if let Some(card) = &self.last_scorecard {
-                                s.status = format!(
-                                    "Scorecard '{}': {} ({}% — {}/{} checks, {} rounds, {} proofs).",
-                                    card.scenario_id,
-                                    if card.passed { "PASS" } else { "FAIL" },
-                                    card.pass_rate_pct,
-                                    card.passed_assertions,
-                                    card.total_assertions,
-                                    card.rounds_used,
-                                    card.total_evidence_proofs
-                                );
-                            } else {
-                                s.status = "No automation scorecard yet. Run /workflow test selfcheck or /workflow test run <id>.".into();
-                            }
-                        }
-                        "export" => {
-                            let fmt = if t_rest.is_empty() { "json" } else { t_rest };
-                            follow_up = Some(Task::done(msg(A::ExportAutomation(fmt.to_owned()))));
-                        }
-                        "run" => {
-                            let mut parts = t_rest.split_whitespace();
-                            let scenario_id = parts.next().unwrap_or("");
-                            let target_override = parts.next();
-                            let Some(scenario) = find_scenario(scenario_id) else {
-                                s.status = format!(
-                                    "Unknown automation scenario '{scenario_id}'. Run /workflow test list."
-                                );
-                                consume = false;
-                                if consume {
-                                    s.editor = text_editor::Content::new();
-                                }
-                                return Task::none();
-                            };
-                            if s.record.keep {
-                                s.status =
-                                    "Turn off Save locally before running an automation workflow."
-                                        .into();
-                                consume = false;
-                            } else if project.scope.rules().is_empty() {
-                                s.status = "Project::scope is empty. Add an authorized target scope rule (Target > Scope) before running Auto-Test.".into();
-                                consume = false;
-                            } else if let Some(target_url) = target_override
-                                && url::Url::parse(target_url)
-                                    .ok()
-                                    .is_none_or(|u| !project.scope.contains(&u))
-                            {
-                                s.status = format!(
-                                    "Hardline safety floor: target '{target_url}' is outside Project::scope."
-                                );
-                                consume = false;
-                            } else {
-                                s.tools_enabled = true;
-                                s.workflow_active = true;
-                                s.autonomy_policy = scenario.autonomy;
-                                s.strict_verify = true;
-                                s.run_deadline = Some(
-                                    std::time::Instant::now()
-                                        + std::time::Duration::from_secs(scenario.run_budget_secs),
-                                );
-                                s.max_active_requests = Some(120);
-                                if s.record.plan.goals.last().is_none_or(|g| g.ended()) {
-                                    s.record
-                                        .plan
-                                        .goals
-                                        .push(super::pentest::build_workflow_goal(
-                                            &scenario.workflow_preset,
-                                        ));
-                                }
-                                let target_ctx = target_override
-                                    .map(|u| format!("\nAuthorized Target URL: {u}"))
-                                    .unwrap_or_default();
-                                s.editor = text_editor::Content::with_text(&format!(
-                                    "Automation Testing Scenario `{}` ({}){target_ctx}\n\n{}",
-                                    scenario.id, scenario.name, scenario.prompt_instructions
-                                ));
-                                s.status = format!(
-                                    "Launching in-app automation scenario '{}' ({})...",
-                                    scenario.id,
-                                    scenario.autonomy.label()
-                                );
-                                self.active_scenario = Some(scenario);
-                                self.page = Page::Chat;
-                                consume = false;
-                                save = true;
-                                follow_up = Some(Task::done(msg(A::Send)));
-                            }
-                        }
-                        _ => {
-                            self.page = Page::WorkflowHelp;
-                            s.status = "Usage: /workflow test [list|run <scenario_id> [target]|selfcheck|status|export [json|html|jsonl]]".into();
-                            consume = false;
-                        }
-                    }
-                } else if verb == "run" {
-                    let tokens: Vec<&str> = rest.split_whitespace().collect();
-                    let auto_flag = tokens
-                        .iter()
-                        .any(|t| *t == "--auto" || *t == "--in-scope-auto");
-                    let positional: Vec<&str> = tokens
-                        .into_iter()
-                        .filter(|t| !t.starts_with("--"))
-                        .collect();
-                    if positional.is_empty() {
-                        self.page = Page::WorkflowHelp;
-                        s.status =
-                            "Usage: /workflow run <preset|objective> [target_url] [--auto]".into();
-                        consume = false;
-                    } else if s.record.keep {
-                        s.status =
-                            "Turn off Save locally before running a project workflow.".into();
-                        consume = false;
-                    } else {
-                        // Auto-renew: an unfinished goal is cancelled so the new
-                        // workflow starts without a manual cancellation step.
-                        if !unsent_goal_draft {
-                            s.record.plan.auto_cancel_active(&format!(
-                                "Superseded by the new workflow '{}'.",
-                                positional[0]
-                            ));
-                        }
-                        let first = positional[0];
-                        let target_url = positional
-                            .iter()
-                            .skip(1)
-                            .find(|t| t.starts_with("http://") || t.starts_with("https://"))
-                            .copied();
-                        let scope_empty = project.scope.rules().is_empty();
-                        let target_out_of_scope = target_url.is_some_and(|u| {
-                            url::Url::parse(u)
-                                .ok()
-                                .is_none_or(|parsed| !project.scope.contains(&parsed))
-                        });
-                        if auto_flag && scope_empty {
-                            self.page = Page::Chat;
-                            s.status = "Hardline safety floor: add at least one Target > Scope rule before using /workflow run --auto.".into();
-                            consume = false;
-                        } else if target_out_of_scope {
-                            self.page = Page::Chat;
-                            let active_rules: Vec<String> = project
-                                .scope
-                                .rules()
-                                .iter()
-                                .filter(|r| r.enabled && !r.exclude)
-                                .map(|r| r.to_string())
-                                .collect();
-                            let rules_text = if active_rules.is_empty() {
-                                "(no enabled include rules)".to_owned()
-                            } else {
-                                active_rules.join("; ")
-                            };
-                            s.status = format!(
-                                "Hardline safety floor: target '{}' is outside Project::scope. \
-                                 Active include rules: {rules_text}. Rules match scheme, host, \
-                                 port and path prefix exactly — add the exact target in \
-                                 Target > Scope (tick subdomains for www/other hosts), then rerun.",
-                                target_url.unwrap_or_default()
-                            );
-                            consume = false;
-                        } else {
-                            if unsent_goal_draft {
-                                s.record.plan.goals.pop();
-                            }
-                            let full_objective = positional.join(" ");
-                            let preset_proc = super::pentest::find_preset(first);
-                            let goal =
-                                super::pentest::build_workflow_goal(if preset_proc.is_some() {
-                                    first
-                                } else {
-                                    &full_objective
-                                });
-                            s.tools_enabled = true;
-                            s.workflow_active = true;
-                            if let Some(phase) = super::pentest::preset_default_phase(first) {
-                                s.phase_guard.set_phase(phase);
-                            }
-                            if auto_flag {
-                                s.autonomy_policy = AutonomyPolicy::InScopeAuto;
-                            }
-                            s.strict_verify = super::pentest::preset_uses_strict_verify(first);
-                            s.record.plan.goals.push(goal);
-                            s.mark_goal_started();
-                            let max_r = kibo::agents::runtime::PENTEST_WORKFLOW_ROUNDS;
-                            s.workflow_store.reset_for_goal(
-                                s.phase_guard.phase,
-                                s.phase_guard.recon.current_stage,
-                                target_url.unwrap_or(""),
-                                max_r,
-                            );
-                            let prompt = if let Some(p) = preset_proc {
-                                let target_line = target_url
-                                    .map(|u| format!("\nAuthorized Target URL: {u}\n"))
-                                    .unwrap_or_default();
-                                format!(
-                                    "Execute workflow `{}` using Kibo internal tools:{target_line}\n\n{}",
-                                    p.name, p.procedure
-                                )
-                            } else {
-                                format!(
-                                    "Execute penetration workflow using Kibo internal tools:\n\n{full_objective}"
-                                )
-                            };
-                            s.editor = text_editor::Content::with_text(&prompt);
-                            s.status = format!(
-                                "Running workflow ({}) — sending Turn 1...",
-                                s.autonomy_policy.label()
-                            );
-                            self.page = Page::Chat;
-                            consume = false;
-                            save = true;
-                            follow_up = Some(Task::done(msg(A::Send)));
-                        }
-                    }
-                } else if matches!(verb, "" | "status" | "history") {
-                    self.page = Page::Chat;
-                    s.status = match s.record.plan.goals.last() {
-                        Some(g) => format!(
-                            "Workflow: '{}' ({:?}, {}/{} tasks). Use /goal cancel to clear.",
-                            g.title,
-                            g.phase,
-                            g.done(),
-                            g.tasks.len()
-                        ),
-                        None => {
-                            "No active workflow. Run /workflow run <preset> [url] [--auto]."
-                                .into()
-                        }
-                    };
-                } else if matches!(
-                    verb,
-                    "add"
-                        | "done"
-                        | "undo"
-                        | "decision"
-                        | "pause"
-                        | "resume"
-                        | "cancel"
-                        | "complete"
-                        | "fail"
-                ) {
-                    self.page = Page::Chat;
-                    if s.record.keep {
-                        s.status =
-                            "Turn off Save locally before updating a project workflow.".into();
-                        consume = false;
-                    } else if let Err(error) = s.record.plan.command(args) {
-                        s.status = error.into();
-                        consume = false;
-                    } else {
-                        s.tools_enabled = true;
-                        s.workflow_active = true;
-                        save = true;
-                    }
-                } else {
-                    self.page = Page::Chat;
-                    if s.record.keep {
-                        s.status =
-                            "Turn off Save locally before starting a project workflow.".into();
-                        consume = false;
-                    } else {
-                        if unsent_goal_draft {
-                            s.record.plan.goals.pop();
-                        } else {
-                            // Auto-renew: cancel an unfinished goal so the new
-                            // workflow starts without a manual step.
-                            s.record.plan.auto_cancel_active(&format!(
-                                "Superseded by the new workflow '{}'.",
-                                args
-                            ));
-                        }
-                        let goal = super::pentest::build_workflow_goal(args);
-                        let preset_proc = super::pentest::find_preset(args);
-                        s.tools_enabled = true;
-                        s.workflow_active = true;
-                        s.strict_verify = super::pentest::preset_uses_strict_verify(args);
-                        s.record.plan.goals.push(goal);
-                        s.mark_goal_started();
-                        s.workflow_store.reset_for_goal(
-                            s.phase_guard.phase,
-                            s.phase_guard.recon.current_stage,
-                            "",
-                            kibo::agents::runtime::PENTEST_WORKFLOW_ROUNDS,
-                        );
-                        if let Some(p) = preset_proc {
-                            s.editor = text_editor::Content::with_text(&format!(
-                                "Execute workflow `{}` using Kibo internal tools:\n\n{}",
-                                p.name, p.procedure
-                            ));
-                            s.status =
-                                "Workflow started with internal tools. Review and Send to execute (or use /workflow run <preset> --auto)."
-                                    .into();
-                            consume = false;
-                        } else {
-                            s.status = "Workflow started in active session.".into();
-                        }
-                        save = true;
-                    }
-                }
-            }
             _ => {
                 if let Some(content) = s.record.library.insert(name, args) {
                     s.editor = text_editor::Content::with_text(&content);
                     s.status = "Review the draft before sending.".into();
                     self.page = Page::Chat;
                     save = true;
-                } else if !s.plain()
-                    && let Some(preset) = super::pentest::find_preset(name)
-                {
-                    let draft = if args.is_empty() {
-                        preset.procedure.to_owned()
-                    } else {
-                        format!("{}\n\nTarget / context: {args}", preset.procedure)
-                    };
-                    s.editor = text_editor::Content::with_text(&draft);
-                    s.status = "Penetration workflow loaded. Review and Send to execute.".into();
-                    self.page = Page::Chat;
                 } else {
                     s.status = "Unknown command. See /help.".into()
                 }
@@ -1546,7 +868,7 @@ impl State {
         }
         let mut tasks = Vec::new();
         if save {
-            if matches!(name, "workflow" | "goal") {
+            if name == "goal" {
                 tasks.push(self.save_workflow_goals(self.index));
                 if let Some(session) = self.sessions.get_mut(self.index)
                     && session.record.plan.goals.last().is_some_and(|g| g.ended())

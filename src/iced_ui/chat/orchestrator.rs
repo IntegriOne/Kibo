@@ -293,8 +293,8 @@ impl ConfigState {
         self.store.get_for(provider, endpoint_url)
     }
 
+    #[cfg(test)]
     #[must_use]
-    #[allow(dead_code)]
     pub fn for_provider(&self, provider: Provider) -> ProviderOrchestratorConfig {
         self.store.get(provider)
     }

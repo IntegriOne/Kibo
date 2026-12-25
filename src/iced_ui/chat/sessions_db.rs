@@ -165,9 +165,7 @@ pub(super) fn automatic_title(input: &str, secrets: &[&str]) -> String {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or_default();
-    if let Some(rest) = line.strip_prefix("/workflow run ") {
-        line = rest.trim();
-    } else if let Some(rest) = line.strip_prefix("/goal start ") {
+    if let Some(rest) = line.strip_prefix("/goal start ") {
         line = rest.trim();
     } else if let Some(rest) = line.strip_prefix("/goal ") {
         line = rest.trim();

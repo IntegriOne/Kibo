@@ -67,7 +67,7 @@ pub enum Sort {
 pub enum Event {
     Manage(manage::Action),
     Select(Mode),
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Profile(kibo::core::ProjectProfile),
     Name(String),
     File(Mode, String),
@@ -423,6 +423,7 @@ impl App {
             }
             E::Exit | E::Manage(_) | E::Browsed(..) | E::SwitchRecent(_) => {}
             E::Select(mode) => form.select(mode),
+            #[cfg(test)]
             E::Profile(profile) => {
                 form.profile = profile;
                 if form.mode == Mode::Open {

@@ -191,11 +191,6 @@ impl Panel {
         self.bridge.as_ref()?.take_pending_intercept()
     }
 
-    #[allow(dead_code)]
-    pub fn take_pending_editor_text(&self) -> Option<String> {
-        self.bridge.as_ref()?.take_pending_editor_text()
-    }
-
     pub fn drain_pending_agent_calls(&self) -> Vec<bridge::PendingAgentToolCall> {
         self.bridge
             .as_ref()

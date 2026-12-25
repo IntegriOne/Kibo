@@ -42,12 +42,6 @@ fn boolean(key: &str, value: &str) -> Result<bool> {
     }
 }
 
-// Only apply the new preferences once the entire set of recognized values parses.
-#[allow(dead_code)]
-pub(super) fn load(path: &Path, store: &mut Store) -> Result<String> {
-    load_with_tasks(path, store).map(|(msg, _)| msg)
-}
-
 #[derive(Debug, Default)]
 pub(super) struct TaskProperties {
     pub(super) task_schedules: Option<Vec<kibo::core::task_schedule::Entry>>,
@@ -202,11 +196,6 @@ pub(super) fn load_with_tasks(path: &Path, store: &mut Store) -> Result<(String,
         format!("Loaded {loaded} Rust user settings. Skipped {skipped} other settings."),
         task_props,
     ))
-}
-
-#[allow(dead_code)]
-pub(super) fn save(path: &Path, store: &Store) -> Result<()> {
-    save_with_tasks(path, store, &[], false)
 }
 
 pub(super) fn save_with_tasks(

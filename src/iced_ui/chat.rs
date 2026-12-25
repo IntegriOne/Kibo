@@ -217,7 +217,6 @@ pub(super) enum Page {
     History,
     Help,
     Permissions,
-    WorkflowHelp,
     Goals,
     Orchestrator,
     Examples,
@@ -321,7 +320,6 @@ pub(super) enum Action {
     ActivityDismiss(usize),
     WorkflowTarget(String),
     AddWorkflowScopeTarget,
-    QuickStartWorkflow(String),
     UseExampleCommand(String),
     ToggleWorkflowAdvanced,
     ToggleToolCatalog,
@@ -2779,7 +2777,6 @@ impl App {
                 state.tool_filter = q;
                 return Task::none();
             }
-            A::QuickStartWorkflow(preset) => return self.quick_start_workflow(&preset),
             A::UseExampleCommand(cmd) => {
                 let s = &mut state.sessions[state.index];
                 if s.pending.is_some() || s.pending_tools.is_some() {
@@ -5097,7 +5094,7 @@ impl App {
                 + std::time::Duration::from_secs(trigger.config.run_budget_secs),
         );
         if s.record.plan.goals.last().is_none_or(|g| g.ended()) {
-            let goal = pentest::build_workflow_goal(&trigger.name);
+            let goal = plan::Goal::new_running(trigger.name.clone(), Vec::new(), Vec::new(), Vec::new(), "Triggered blueprint goal.");
             s.record.plan.goals.push(goal);
         }
         s.editor = text_editor::Content::with_text(&format!(
@@ -5222,7 +5219,7 @@ impl App {
             id: "in-app-selfcheck".into(),
             name: "Kibo In-App Real-Engine & Safety Floor Self-Check".into(),
             description: "Zero-token live verification of Kibo workspace engines, Hardline Safety Floor, and trajectory redaction.".into(),
-            workflow_preset: "pentest-recon-scope".into(),
+            workflow_preset: String::new(),
             autonomy: AutonomyPolicy::AutoTest,
             max_rounds: 2,
             run_budget_secs: 60,
@@ -5283,7 +5280,7 @@ impl App {
             "jsonl" => {
                 let Some(traj) = self.chat.last_trajectory.as_ref() else {
                     self.chat.sessions[self.chat.index].status =
-                        "No automation trajectory recorded yet. Run a workflow or /workflow test selfcheck first.".into();
+                        "No automation trajectory recorded yet.".into();
                     return Task::none();
                 };
                 ("kibo-trajectory.jsonl".to_owned(), traj.to_jsonl())
@@ -5291,7 +5288,7 @@ impl App {
             "html" => {
                 let Some(card) = self.chat.last_scorecard.as_ref() else {
                     self.chat.sessions[self.chat.index].status =
-                        "No automation scorecard available yet. Run /workflow test selfcheck or a test scenario first.".into();
+                        "No automation scorecard available yet.".into();
                     return Task::none();
                 };
                 ("kibo-scorecard.html".to_owned(), card.to_html())
@@ -5303,7 +5300,7 @@ impl App {
                     ("kibo-trajectory.jsonl".to_owned(), traj.to_jsonl())
                 } else {
                     self.chat.sessions[self.chat.index].status =
-                        "No automation report recorded yet. Run /workflow test selfcheck first."
+                        "No automation report recorded yet."
                             .into();
                     return Task::none();
                 }
@@ -5343,92 +5340,6 @@ impl App {
         Ok(normalized)
     }
 
-    /// KISS 1-click pentest workflow launcher: if the user entered a Target URL, automatically
-    /// adds it to `Project::scope` and syncs the live Proxy runtime, then starts the workflow
-    /// immediately using the chosen mode (`Ask first`, `Auto in scope`, or `YOLO Mode`).
-    fn quick_start_workflow(&mut self, preset_name: &str) -> Task<M> {
-        let si = self.chat.index;
-        if self.chat.sessions[si].pending.is_some()
-            || self.chat.sessions[si].pending_tools.is_some()
-        {
-            return Task::none();
-        }
-        if self.chat.sessions[si].record.keep {
-            self.chat.sessions[si].status =
-                "Turn off Save locally before running a project workflow.".into();
-            return Task::none();
-        }
-        if let Some(blocking) = self.chat.sessions[si]
-            .record
-            .plan
-            .goals
-            .last()
-            .filter(|g| !g.ended())
-        {
-            self.chat.sessions[si].status = format!(
-                "Finish or cancel '{}' first (run /goal cancel).",
-                blocking.title
-            );
-            return Task::none();
-        }
-        let raw_target = self.chat.workflow_target.trim().to_owned();
-        let target_url = if raw_target.is_empty() {
-            None
-        } else {
-            match self.add_target_url_to_scope(&raw_target) {
-                Ok(url) => Some(url),
-                Err(err) => {
-                    self.chat.sessions[si].status = err;
-                    return Task::none();
-                }
-            }
-        };
-
-        let policy = self.chat.sessions[si].autonomy_policy;
-        if policy != AutonomyPolicy::Manual && self.project.scope.rules().is_empty() {
-            self.chat.sessions[si].status =
-                "Enter a Target URL above (or add a Target > Scope rule) for Auto / YOLO mode."
-                    .into();
-            return Task::none();
-        }
-
-        let goal = pentest::build_workflow_goal(preset_name);
-        let prompt = if let Some(p) = pentest::find_preset(preset_name) {
-            let target_line = target_url
-                .as_deref()
-                .map(|u| format!("\nAuthorized Target URL: {u}\n"))
-                .unwrap_or_default();
-            format!(
-                "Execute workflow `{}` using Kibo internal tools:{target_line}\n\n{}",
-                p.name, p.procedure
-            )
-        } else {
-            format!("Execute penetration workflow using Kibo internal tools:\n\n{preset_name}")
-        };
-        let mode_name = match policy {
-            AutonomyPolicy::Manual => "Ask First",
-            AutonomyPolicy::InScopeAuto => "Auto in Scope",
-            AutonomyPolicy::AutoTest => "YOLO Mode",
-        };
-        let s = &mut self.chat.sessions[si];
-        s.tools_enabled = true;
-        s.workflow_active = true;
-        if let Some(phase) = pentest::preset_default_phase(preset_name) {
-            s.phase_guard.set_phase(phase);
-        }
-        s.strict_verify = pentest::preset_uses_strict_verify(preset_name);
-        s.record.plan.goals.push(goal);
-        s.editor = text_editor::Content::with_text(&prompt);
-        s.status = format!(
-            "Starting {} ({mode_name})...",
-            pentest::find_preset(preset_name).map_or(preset_name, |p| p.title),
-        );
-        self.chat.page = Page::Chat;
-        let save_task = self.chat.save_workflow_goals(si);
-        let lib_task = self.chat.publish_library(si);
-        let send_task = Task::done(msg(Action::Send));
-        Task::batch([save_task, lib_task, send_task])
-    }
 }
 
 #[cfg(test)]

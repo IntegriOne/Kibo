@@ -49,7 +49,6 @@ trait KeyringBackend {
     fn set(&self, secret: &str) -> Result<(), String>;
 }
 
-#[cfg_attr(test, allow(dead_code))]
 struct OsKeyring;
 
 impl KeyringBackend for OsKeyring {

@@ -560,8 +560,7 @@ impl App {
                 | E::HighlightedOnly(_)
                 | E::Clear
                 | E::Offset(_)
-                | E::Site(sites::Action::Choose(_) | sites::Action::Flat(_))
-        ) {
+        ) || matches!(&event, E::Site(a) if a.changes_nodes()) {
             self.reset_history_selection();
         }
         if let E::CopyFrame(key) | E::DraftFrame(key) | E::Send(Menu::Frame(key), _) = &event
@@ -889,8 +888,7 @@ impl App {
             }
             E::ScopeSelection(include) => self.scope_selection(include),
             E::Site(action) => {
-                let changes_nodes =
-                    matches!(action, sites::Action::Choose(_) | sites::Action::Flat(_));
+                let changes_nodes = action.changes_nodes();
                 if changes_nodes {
                     t.offset = 0;
                     t.table_scroll = 0.;

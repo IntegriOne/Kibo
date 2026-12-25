@@ -270,19 +270,17 @@ fn integer(value: &Json, path: &str) -> Result<i64, String> {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 enum Num {
     I(i64),
     U(u64),
-    F(f64),
+    F,
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 enum Json {
     Null,
-    Bool(bool),
+    Bool,
     Number(Num),
     String(String),
     Array(Vec<Json>),
@@ -307,8 +305,8 @@ impl<'de> Deserialize<'de> for Json {
                 Ok(Json::Null)
             }
 
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(Json::Bool(value))
+            fn visit_bool<E: de::Error>(self, _value: bool) -> Result<Self::Value, E> {
+                Ok(Json::Bool)
             }
 
             fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
@@ -319,8 +317,8 @@ impl<'de> Deserialize<'de> for Json {
                 Ok(Json::Number(Num::U(value)))
             }
 
-            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                Ok(Json::Number(Num::F(value)))
+            fn visit_f64<E: de::Error>(self, _value: f64) -> Result<Self::Value, E> {
+                Ok(Json::Number(Num::F))
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {

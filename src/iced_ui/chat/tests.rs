@@ -179,12 +179,8 @@ fn unsent_goal_draft_can_be_replaced_and_blocked_goal_mentions_cancel() {
     );
     assert_eq!(app.chat.sessions[0].record.plan.goals.len(), 1);
 
-    // 2. Replacing an unsent /goal draft with /workflow run also succeeds in Chat.
-    send_cmd(&mut app, "/workflow run pentest-recon-scope");
-    assert!(matches!(app.chat.page, Page::Chat));
-    assert!(app.chat.sessions[0].workflow_active);
-
-    // 3. A genuinely active/paused workflow is auto-cancelled when a new /goal is started, staying on Chat.
+    // 2. A genuinely active/paused goal is auto-cancelled when a new /goal is started, staying on Chat.
+    app.chat.sessions[0].workflow_active = true;
     app.chat.sessions[0]
         .record
         .plan
@@ -1131,80 +1127,6 @@ fn suggested_action_keeps_review_identity_without_reattaching_metadata() {
 }
 
 #[test]
-fn tool_enabled_chat_auto_learns_sanitized_pentest_workflow_after_ten_exchanges() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = super::home::Home::new(tmp.path().join(".kibo"), None);
-
-    let mut app = App::default();
-    app.chat.notice_remaining = 0;
-    app.go(Tab::Chat, 0);
-    finish(
-        &mut app,
-        msg(A::Journal(super::journal::Event::TestHome(home.clone()))),
-    );
-    finish(
-        &mut app,
-        msg(A::Library(super::library::Action::Review(true))),
-    );
-
-    let s = &mut app.chat.sessions[0];
-    assert!(!s.plain());
-    for tool in [
-        "save_web_memory",
-        "fetch_web_assets",
-        "read_web_memory",
-        "create_repeater_group",
-        "send_group_single_packet",
-    ] {
-        s.record.library.record_tool_name(tool);
-    }
-    for n in 0..10 {
-        let s = &mut app.chat.sessions[0];
-        s.turns.push(super::Exchange {
-            time: String::new(),
-            input: format!("Audit https://secret.internal/api?token=abc_{n} pass {n}"),
-            output: "Checked.".into(),
-            ..Default::default()
-        });
-        s.sync_rendered();
-        if n < 9 {
-            drop(app.chat.review_if_due(0));
-        }
-    }
-    finish(
-        &mut app,
-        msg(A::Update(Arc::new(()), Progress::Models(Err("noop")))),
-    );
-    let learn_task = app.chat.review_if_due(0);
-    let token = app.chat.sessions[0]
-        .record
-        .library
-        .review_token
-        .clone()
-        .expect("tool review token scheduled on exchange 10");
-    drop(learn_task);
-
-    // Simulate worker output completion from pentest::learn_from_tool_log
-    let learned = super::pentest::learn_from_tool_log(
-        &app.chat.sessions[0].record.library.session_tool_names,
-    )
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .collect::<Vec<_>>();
-    finish(
-        &mut app,
-        msg(A::Library(super::library::Action::Reviewed(token, learned))),
-    );
-    let pending = app.chat.sessions[0].record.library.pending_names();
-    assert!(pending.iter().any(|n| n == "learned-recon-scan"));
-    assert!(pending.iter().any(|n| n == "learned-race-batch"));
-    assert!(home.pending().is_file());
-    let pending_disk = std::fs::read_to_string(home.pending()).unwrap();
-    assert!(!pending_disk.contains("secret.internal"));
-    assert!(!pending_disk.contains("token=abc"));
-}
-
-#[test]
 fn agent_propose_skill_and_read_skill_flow_with_secret_guard() {
     let tmp = tempfile::tempdir().unwrap();
     let home = super::home::Home::new(tmp.path().join(".kibo"), None);
@@ -1707,68 +1629,6 @@ fn failed_agent_reply_cleans_up_dangling_user_turn_and_toggle_tools_clears_keep(
 }
 
 #[test]
-fn workflow_help_and_run_enforce_scope_and_auto_dispatch_turn_one() {
-    let mut app = App::default();
-    app.chat.notice_remaining = 0;
-    app.go(Tab::Chat, 0);
-
-    // 1. /workflow help opens WorkflowHelp page and renders commands + policies.
-    finish(
-        &mut app,
-        msg(A::Command(commands::Command::Run("/workflow help".into()))),
-    );
-    assert!(matches!(app.chat.page, Page::WorkflowHelp));
-    let help_layout = TestLayout::window(&app, app.main_window);
-    assert!(help_layout.has_text("Agentic Workflow Help (/workflow help)"));
-    assert!(help_layout.has_text("/workflow run <preset|objective> [target_url] [--auto]"));
-
-    // 2. /workflow run --auto is blocked when Project::scope is empty.
-    finish(
-        &mut app,
-        msg(A::Command(commands::Command::Run(
-            "/workflow run pentest-recon-scope http://127.0.0.1:9000/app --auto".into(),
-        ))),
-    );
-    assert!(
-        app.chat.sessions[0]
-            .status
-            .contains("Hardline safety floor")
-    );
-    assert_eq!(app.chat.sessions[0].autonomy_policy, AutonomyPolicy::Manual);
-
-    // 3. Add scope rule; out-of-scope target is still blocked.
-    app.project
-        .scope
-        .add("http://127.0.0.1:9000", false, false)
-        .unwrap();
-    finish(
-        &mut app,
-        msg(A::Command(commands::Command::Run(
-            "/workflow run pentest-recon-scope https://outside.example/ --auto".into(),
-        ))),
-    );
-    assert!(
-        app.chat.sessions[0]
-            .status
-            .contains("outside Project::scope")
-    );
-
-    // 4. In-scope /workflow run --auto enables InScopeAuto, starts workflow goal, and dispatches Send.
-    finish(
-        &mut app,
-        msg(A::Command(commands::Command::Run(
-            "/workflow run pentest-recon-scope http://127.0.0.1:9000/app --auto".into(),
-        ))),
-    );
-    let s = &app.chat.sessions[0];
-    assert_eq!(s.autonomy_policy, AutonomyPolicy::InScopeAuto);
-    assert!(s.workflow_active);
-    assert_eq!(s.record.plan.goals.len(), 1);
-    assert!(matches!(app.chat.page, Page::Chat));
-    assert!(s.editor.text().contains("http://127.0.0.1:9000/app"));
-}
-
-#[test]
 fn skill_blueprints_install_enable_and_trigger_on_live_passive_and_schedule() {
     let mut app = App::default();
     app.chat.notice_remaining = 0;
@@ -1777,28 +1637,25 @@ fn skill_blueprints_install_enable_and_trigger_on_live_passive_and_schedule() {
         .add("https://app.authorized.test", false, true)
         .unwrap();
 
-    finish(
-        &mut app,
-        msg(A::Command(commands::Command::Run(
-            "/workflow blueprints install".into(),
-        ))),
-    );
+    app.chat.sessions[0]
+        .record
+        .library
+        .install_builtin_blueprints()
+        .unwrap();
     let installed = app.chat.sessions[0].record.library.list_blueprints();
     assert_eq!(installed.len(), 3);
     assert!(installed.iter().all(|(_, cfg, _)| !cfg.enabled));
 
-    finish(
-        &mut app,
-        msg(A::Command(commands::Command::Run(
-            "/workflow blueprints enable auto-verify-passive-high".into(),
-        ))),
-    );
-    finish(
-        &mut app,
-        msg(A::Command(commands::Command::Run(
-            "/workflow blueprints enable scheduled-regression-audit".into(),
-        ))),
-    );
+    app.chat.sessions[0]
+        .record
+        .library
+        .set_blueprint_enabled("auto-verify-passive-high", true)
+        .unwrap();
+    app.chat.sessions[0]
+        .record
+        .library
+        .set_blueprint_enabled("scheduled-regression-audit", true)
+        .unwrap();
 
     // Live passive finding triggers auto-verify-passive-high (queued as pending since no API key is configured).
     let mut high_issue = kibo::Issue::default();
@@ -1914,46 +1771,14 @@ fn kiss_provider_settings_quick_pentest_workflow_and_tool_browser() {
     assert!(filtered_ui.has_text(&format!("Showing 1 of {total_tools} tools")));
     assert!(filtered_ui.has_text("read_web_memory"));
 
-    // 3. Workflows page opens directly to clean Quick Pentest with Advanced collapsed by default.
+    // 3. Goals page opens cleanly without removed /workflow presets and with Advanced collapsed by default.
     act(&mut app, A::Page(Page::Goals));
     let wf_ui = TestLayout::window(&app, app.main_window);
-    assert!(wf_ui.has_text("Quick Pentest"));
-    assert!(wf_ui.has_text("Start Full Pentest (5-Phase)"));
+    assert!(wf_ui.has_text("Agent Goals"));
     assert!(wf_ui.has_text("YOLO Mode"));
-    assert!(wf_ui.has_text("Advanced (Blueprints, Automation, Writing Goal)"));
-    assert!(!wf_ui.has_text("SKILL.md Auto-Workflow Blueprints"));
-    assert!(!wf_ui.has_text("In-App Automation Testing & Scorecard"));
-
-    // 4. Entering a Target URL + switching to Auto in scope + 1-click Start auto-adds Scope and launches!
-    assert!(app.project.scope.rules().is_empty());
-    act(
-        &mut app,
-        A::WorkflowTarget("http://127.0.0.1:9090/app".into()),
-    );
-    act(&mut app, A::SetAutonomyPolicy(AutonomyPolicy::InScopeAuto));
-    finish(
-        &mut app,
-        msg(A::QuickStartWorkflow("pentest-full-engagement".into())),
-    );
-
-    assert_eq!(app.project.scope.rules().len(), 1);
-    assert!(
-        app.project
-            .scope
-            .contains(&url::Url::parse("http://127.0.0.1:9090/app").unwrap())
-    );
-    assert!(matches!(app.chat.page, Page::Chat));
-    assert_eq!(
-        app.chat.sessions[0].autonomy_policy,
-        AutonomyPolicy::InScopeAuto
-    );
-    assert_eq!(app.chat.sessions[0].record.plan.goals.len(), 1);
-    assert!(
-        app.chat.sessions[0]
-            .editor
-            .text()
-            .contains("http://127.0.0.1:9090/app")
-    );
+    assert!(wf_ui.has_text("Advanced (Options, Self-Check, Writing Goal)"));
+    assert!(!wf_ui.has_text("Start Full Pentest (5-Phase)"));
+    assert!(!wf_ui.has_text("pentest-full-engagement"));
 }
 
 #[test]
@@ -3898,12 +3723,10 @@ fn recon_workflow_preset_sets_passive_phase_blocks_raw_body_dumps_and_handles_ht
         .add("http://target.local", false, false)
         .unwrap();
 
-    // Launching pentest-recon-scope automatically switches Phase to ReconPassive (10 tools).
-    finish(
+    // Switching Phase to ReconPassive enables the Recon Stage State Machine.
+    act(
         &mut app,
-        msg(A::Command(commands::Command::Run(
-            "/workflow run pentest-recon-scope http://target.local/ --auto".into(),
-        ))),
+        A::SetPhase(kibo::agents::orchestrator::OrchestratorPhase::ReconPassive),
     );
     assert_eq!(
         app.chat.sessions[0].phase_guard.phase,
@@ -3995,12 +3818,10 @@ fn testing_loop_coverage_lists_cells_enforces_evidence_supports_graphql_and_caps
         .add("https://shop.example.test", false, false)
         .unwrap();
 
-    // 1. Workflow presets auto-select Testing and DiscoveryExpansion phases.
-    finish(
+    // 1. Setting Testing phase activates Testing Loop State in system prompt.
+    act(
         &mut app,
-        msg(A::Command(commands::Command::Run(
-            "/workflow run pentest-full-engagement https://shop.example.test/ --auto".into(),
-        ))),
+        A::SetPhase(kibo::agents::orchestrator::OrchestratorPhase::Testing),
     );
     assert_eq!(
         app.chat.sessions[0].phase_guard.phase,
@@ -4129,6 +3950,7 @@ fn testing_loop_coverage_lists_cells_enforces_evidence_supports_graphql_and_caps
     // 5. Intruder: static out-of-scope Host header override is surfaced in resolve_tool_target_urls,
     //    baseline_request=false emits a soft-404 warning, and autonomous start_intruder without
     //    max_requests enforces the default 2000-request cap.
+    app.chat.sessions[0].autonomy_policy = kibo::agents::runtime::AutonomyPolicy::InScopeAuto;
     let (itab, _) = call_sync_tool(
         &mut app,
         "set_http_to_intruder",
@@ -4418,19 +4240,14 @@ fn examples_tab_renders_english_commands_substitutes_target_and_inserts_into_com
     let layout = TestLayout::window(&app, app.main_window);
     assert!(layout.has_text("Prompts"));
     assert!(layout.has_text("My Prompts"));
-    assert!(layout.has_text("1. Orchestrator loop (full & phased)"));
-    assert!(layout.has_text("2. Manual /goal template (all-in-one)"));
-    assert!(layout.has_text("3. Execution mode & workflow helpers"));
-    assert!(layout.has_text("4. Session & context helpers"));
-    assert!(layout.has_text("/workflow run pentest-full-engagement https://shop.example --auto"));
-    assert!(layout.has_text("/workflow run pentest-recon-scope https://shop.example --auto"));
-    assert!(layout.has_text("/workflow run pentest-recon-fetch https://shop.example --auto"));
-    assert!(layout.has_text("/workflow run pentest-full-engagement https://shop.example --auto"));
-    assert!(layout.has_text("/workflow run pentest-discovery-expansion https://shop.example --auto"));
-    assert!(layout.has_text("/workflow policy in_scope_auto"));
+    assert!(layout.has_text("1. Manual /goal template (all-in-one)"));
+    assert!(layout.has_text("2. Session & context helpers"));
+    assert!(!layout.has_text("/workflow run"));
+    assert!(!layout.has_text("/workflow policy"));
+    assert!(!layout.has_text("pentest-full-engagement"));
 
     // "Use in chat" inserts into composer and switches to Chat without auto-sending.
-    let cmd = "/workflow run pentest-recon-fetch https://shop.example --auto".to_owned();
+    let cmd = "/goal Audit https://shop.example".to_owned();
     act(&mut app, A::UseExampleCommand(cmd.clone()));
     assert!(matches!(app.chat.page, Page::Chat));
     assert_eq!(app.chat.sessions[app.chat.index].editor.text(), cmd);
@@ -4841,19 +4658,20 @@ fn workflow_state_store_tracks_real_agent_progress_and_persists() {
         msg(A::Journal(super::journal::Event::TestHome(home.clone()))),
     );
 
-    let mut goal = pentest::build_workflow_goal("api-scan https://api.example.test");
+    let mut goal = plan::Goal::new_running("api-scan https://api.example.test".into(), Vec::new(), Vec::new(), Vec::new(), "");
     goal.transition(plan::Phase::Running, "");
     {
         let s = &mut app.chat.sessions[0];
         s.workflow_active = true;
         s.record.plan.goals.push(goal);
         s.mark_goal_started();
-        s.workflow_store.reset_for_goal(
-            OrchestratorPhase::Testing,
-            ReconStage::Stage6VerificationHandoff,
-            "api.example.test",
-            24,
-        );
+        s.workflow_store = pentest::WorkflowStateStore {
+            phase: OrchestratorPhase::Testing,
+            recon_stage: ReconStage::Stage6VerificationHandoff,
+            target_host: "api.example.test".to_owned(),
+            max_rounds: 24,
+            ..pentest::WorkflowStateStore::default()
+        };
 
         s.workflow_store.record_tool_start(
             "save_web_memory",

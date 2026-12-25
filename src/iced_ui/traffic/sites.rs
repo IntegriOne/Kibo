@@ -23,13 +23,24 @@ pub enum Action {
     Fold(Node),
     ExpandAll,
     CollapseAll,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Flat(bool),
     Issues(bool),
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     References(bool),
     ReferenceSource(usize),
 }
+impl Action {
+    pub(super) fn changes_nodes(&self) -> bool {
+        match self {
+            Self::Choose(_) => true,
+            #[cfg(test)]
+            Self::Flat(_) => true,
+            _ => false,
+        }
+    }
+}
+
 fn send(action: Action) -> M {
     M::Traffic(E::Site(action))
 }
@@ -55,6 +66,7 @@ impl Tree {
             }
             Action::ExpandAll => {}
             Action::CollapseAll => self.open.clear(),
+            #[cfg(test)]
             Action::Flat(value) => {
                 if self.flat != value {
                     self.flat = value;
@@ -70,6 +82,7 @@ impl Tree {
                 }
             }
             Action::Issues(show) => self.show_issues = Some(show),
+            #[cfg(test)]
             Action::References(show) => self.references = show,
             Action::ReferenceSource(id) => self.reference_source = Some(id),
         }
@@ -144,27 +157,26 @@ impl Tree {
         let root_children: Vec<(&'a Node, usize)> =
             map.children_with_counts(&root, self.flat).collect();
         let root_len = root_children.len();
-        let mut stack: Vec<(&'a Node, usize, usize, bool)> = root_children
+        let mut stack: Vec<(&'a Node, usize, bool)> = root_children
             .into_iter()
             .enumerate()
             .rev()
-            .map(|(idx, (node, count))| (node, 0, count, idx + 1 == root_len))
+            .map(|(idx, (node, _count))| (node, 0, idx + 1 == root_len))
             .collect();
-        while let Some((node, depth, count, is_last)) = stack.pop() {
+        while let Some((node, depth, is_last)) = stack.pop() {
             let branch = map.children(node, self.flat).next().is_some();
             rows.push(TreeRow {
                 node,
                 depth,
                 branch,
-                count,
                 is_last,
             });
             if branch && self.open.contains(node) {
                 let children: Vec<(&'a Node, usize)> =
                     map.children_with_counts(node, self.flat).collect();
                 let child_len = children.len();
-                for (idx, (child, child_count)) in children.into_iter().enumerate().rev() {
-                    stack.push((child, depth + 1, child_count, idx + 1 == child_len));
+                for (idx, (child, _child_count)) in children.into_iter().enumerate().rev() {
+                    stack.push((child, depth + 1, idx + 1 == child_len));
                 }
             }
         }
@@ -946,8 +958,6 @@ struct TreeRow<'a> {
     node: &'a Node,
     depth: usize,
     branch: bool,
-    #[allow(dead_code)]
-    count: usize,
     is_last: bool,
 }
 

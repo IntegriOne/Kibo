@@ -653,7 +653,7 @@ enum Message {
     ScanSeedChanged(String),
     ScanModeSelected(kibo::engine::rust_scanner::ScanMode),
     ScanExternalUrlChanged(String),
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     StartAutoScan,
     TogglePauseAutoScan,
     CancelAutoScan,
@@ -777,7 +777,7 @@ pub(crate) enum WizardEvent {
     BaseUrlChanged(String),
     EndpointSearch(String),
     PickApiFile,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     LoadApiText(String, String),
     ApiParsed(Result<kibo::dashboard::api_details_panel::ApiDetailsPanel, String>),
     ClearApiDefinition,
@@ -2274,6 +2274,7 @@ impl App {
                 self.auto_scan.external_zap_url = value;
                 self.auto_scan.error = None;
             }
+            #[cfg(test)]
             M::StartAutoScan => {
                 let config_snapshot = self.scan_wizard.draft.active_config_panel().config();
                 self.start_auto_scan_with_config(Some(config_snapshot));
@@ -3193,6 +3194,7 @@ impl App {
                     },
                 );
             }
+            #[cfg(test)]
             WizardEvent::LoadApiText(source, body) => {
                 return Task::perform(
                     async move {

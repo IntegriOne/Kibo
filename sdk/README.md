@@ -14,6 +14,7 @@ Included ready-to-use example extensions:
 - `sdk/examples/header_auditor_py` (Python) — Passive Security Header Auditor with live filterable table, toggler, `issues.add`, and per-project state persistence.
 - `sdk/examples/secret_hunter_py` (Python) — Secret & JWT Leak Hunter with `SplitPane` inspector, redacted `CodeBlock`, **Send to Repeater** (`repeater.send`), **Save to Organizer** (`organizer.add`), and `issues.add`.
 - `sdk/examples/api_mapper_node` (Node.js ESM) — JSON/REST API Endpoint & Parameter Mapper with `KeyValue`, `Progress`, and delta table streaming (`ui.append_table_rows`).
+- `sdk/examples/cors_auditor_go` (Go) — Passive CORS & Cookie Misconfiguration Auditor using the zero-dependency Go SDK (`sdk/go`), with `SplitPane` inspector, redacted cookie evidence, **Send CORS PoC to Repeater** (`repeater.send`), `organizer.add`, `issues.add`, and per-project state persistence. Runs out-of-the-box via `go run .` (or compile to a native binary with `go build -o cors_auditor .` and update `command` in `extension.json`).
 
 ## Manifest (`extension.json`)
 

@@ -66,8 +66,6 @@ pub(crate) enum Event {
     Loaded(Arc<()>, Result<Arc<Workspace>, &'static str>),
     Saved(Arc<()>, Result<(), &'static str>),
     Filter(String),
-    #[allow(dead_code)]
-    ShowArchive(bool),
     Archive,
     Rename,
     Title(String),
@@ -541,10 +539,6 @@ impl State {
                 self.journal.extra_rows = 0;
                 self.refresh_saved_sessions();
                 return Self::newest_history();
-            }
-            Event::ShowArchive(on) => {
-                self.journal.archived = on;
-                return Task::none();
             }
             Event::Archive => {
                 let archived = !s.record.archived;

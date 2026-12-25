@@ -27,7 +27,6 @@ impl std::fmt::Display for Page {
             Page::History => "Sessions",
             Page::Help => "Help",
             Page::Permissions => "Tool permissions",
-            Page::WorkflowHelp => "Workflow help",
             Page::Goals => "Workflow",
             Page::Orchestrator => "Orchestrator",
             Page::Examples => "Prompts",
@@ -59,7 +58,6 @@ impl Page {
         match self {
             Self::Notes => Self::Library,
             Self::Permissions => Self::Help,
-            Self::WorkflowHelp => Self::Goals,
             page => page,
         }
     }
@@ -2861,7 +2859,7 @@ impl Session {
                             .on_input(|v| msg(A::SetPromptTitle(v)))
                             .padding([7, 9])
                             .size(14),
-                        text_input("Prompt text (or /goal /workflow command)", &state.prompt_draft_body)
+                        text_input("Prompt text (or /goal command)", &state.prompt_draft_body)
                             .on_input(|v| msg(A::SetPromptBody(v)))
                             .on_submit(msg(A::SavePromptTemplate))
                             .padding([7, 9])
@@ -2928,30 +2926,7 @@ Safety: every automated send stays strictly inside Target Scope; out-of-scope ho
             setup,
             custom_section,
             hline(),
-            title("1. Orchestrator loop (full & phased)").size(16),
-            label("Each /workflow run preset automatically switches the active Orchestrator phase and tool allowlist.").size(12).tone(MUTED),
-            command_card(
-                "Full engagement (all phases)",
-                "Runs the complete preset across recon, testing, and verification.",
-                format!("/workflow run pentest-full-engagement {target} --auto"),
-            ),
-            command_card(
-                "Phase 1A — Passive recon (12 tools)",
-                "Zero outbound network requests: Memory, Proxy, Web Memory, and Skills only.",
-                format!("/workflow run pentest-recon-scope {target} --auto"),
-            ),
-            command_card(
-                "Phase 1B — Recon + fetch JS/CDN (13 tools)",
-                "Adds unauthenticated fetch_web_assets (no Cookie/Authorization) for bundles, chunk maps, and bootloaders.",
-                format!("/workflow run pentest-recon-fetch {target} --auto"),
-            ),
-            command_card(
-                "Phase 3 — Discovery expansion (22 tools)",
-                "Optional passive subdomain extraction and contextual hidden-path Intruder fuzzing with soft-404 baseline.",
-                format!("/workflow run pentest-discovery-expansion {target} --auto"),
-            ),
-            hline(),
-            title("2. Manual /goal template (all-in-one)").size(16),
+            title("1. Manual /goal template (all-in-one)").size(16),
             label("Use when the phase selector is set to Full (All tools) or Testing (Matrix).").size(12).tone(MUTED),
             command_card(
                 "All-in-one autonomous loop",
@@ -2959,34 +2934,7 @@ Safety: every automated send stays strictly inside Target Scope; out-of-scope ho
                 full_goal_prompt,
             ),
             hline(),
-            title("3. Execution mode & workflow helpers").size(16),
-            command_card(
-                "Auto in scope",
-                "Runs tools automatically inside Target Scope while blocking out-of-scope and destructive routes.",
-                "/workflow policy in_scope_auto".to_owned(),
-            ),
-            command_card(
-                "YOLO mode (auto_test)",
-                "Maximum autonomous execution inside Target Scope with Hardline Safety Floor and budgets enabled.",
-                "/workflow policy auto_test".to_owned(),
-            ),
-            command_card(
-                "Ask first (manual)",
-                "Safe default: read-only tools run automatically; active actions ask for approval.",
-                "/workflow policy manual".to_owned(),
-            ),
-            command_card(
-                "List workflow presets",
-                "Shows all available pentest workflow preset names.",
-                "/workflow list".to_owned(),
-            ),
-            command_card(
-                "Workflow help",
-                "Opens the workflow reference and self-check view.",
-                "/workflow help".to_owned(),
-            ),
-            hline(),
-            title("4. Session & context helpers").size(16),
+            title("2. Session & context helpers").size(16),
             command_card(
                 "Compact context",
                 "Summarizes older turns locally while keeping the full history.",

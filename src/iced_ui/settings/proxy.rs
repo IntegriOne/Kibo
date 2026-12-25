@@ -176,9 +176,9 @@ pub enum Action {
     Tab(usize),
     BindMode(Bind),
     BindAddress(String),
-    #[allow(dead_code)]
+    #[cfg(test)]
     Address(IpAddr),
-    #[allow(dead_code)]
+    #[cfg(test)]
     Service(IpAddr),
     RedirectHost(String),
     Invisible(bool),
@@ -856,6 +856,7 @@ impl State {
                             *address = ip;
                         }
                     }
+                    #[cfg(test)]
                     A::Address(ip) => {
                         if *hostname != "localhost" {
                             *hostname = ip.to_string();
@@ -871,6 +872,7 @@ impl State {
                             Bind::Specific
                         };
                     }
+                    #[cfg(test)]
                     A::Service(ip) => {
                         *service = ip;
                         *redirect_host = ip.to_string();

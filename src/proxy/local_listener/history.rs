@@ -88,16 +88,6 @@ impl FormNames {
         template_parameter_names(&self.0)
     }
 
-    #[allow(dead_code)]
-    pub(super) fn append_to(&self, request: &mut String) {
-        use std::fmt::Write;
-        let _ = write!(
-            request,
-            "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
-            self.0.len(),
-            self.0
-        );
-    }
 }
 
 /// A buffered reply has already been read from the service. A streamed reply

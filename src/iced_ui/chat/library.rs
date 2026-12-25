@@ -7,9 +7,9 @@ use iced::{
     Fill,
     widget::{checkbox, column, row, scrollable},
 };
-use kibo::agents::blueprint::{
-    BlueprintConfig, builtin_blueprints, parse_blueprint_frontmatter,
-};
+#[cfg(test)]
+use kibo::agents::blueprint::builtin_blueprints;
+use kibo::agents::blueprint::{BlueprintConfig, parse_blueprint_frontmatter};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -283,50 +283,12 @@ impl Library {
             .collect()
     }
 
-    #[allow(dead_code)]
     pub(super) fn pending_names(&self) -> Vec<String> {
         self.pending.iter().map(|p| p.name.clone()).collect()
     }
 
-    #[allow(dead_code)]
-    pub(super) fn view_skill_or_preset(
-        &mut self,
-        name: &str,
-    ) -> Option<(String, String, Vec<String>, String)> {
-        if !self.disabled
-            && let Some(i) = self
-                .skills
-                .iter()
-                .position(|s| !s.archived && !s.expired(now()) && s.name == name)
-        {
-            let s = &mut self.skills[i];
-            let body = s.versions.last()?.clone();
-            s.uses = s.uses.saturating_add(1);
-            s.last = Local::now().timestamp();
-            let scope = if s.global { "global" } else { "project" }.to_owned();
-            return Some((s.name.clone(), scope, s.versions.clone(), body));
-        }
-        let preset = super::pentest::find_preset(name)?;
-        Some((
-            preset.name.to_owned(),
-            "builtin-preset".to_owned(),
-            vec![preset.procedure.to_owned()],
-            preset.procedure.to_owned(),
-        ))
-    }
 
-    pub(super) fn stage_pentest_presets(&mut self) -> Result<usize, &'static str> {
-        let mut staged = 0usize;
-        for preset in super::pentest::presets() {
-            let before = self.pending.len();
-            self.propose(preset.name, preset.procedure, false)?;
-            if self.pending.len() > before {
-                staged += 1;
-            }
-        }
-        Ok(staged)
-    }
-
+    #[cfg(test)]
     pub(super) fn install_builtin_blueprints(&mut self) -> Result<usize, &'static str> {
         if self.disabled {
             return Err("Library disabled.");
@@ -369,6 +331,7 @@ impl Library {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn set_blueprint_enabled(
         &mut self,
         name: &str,
@@ -380,7 +343,7 @@ impl Library {
             .iter_mut()
             .find(|s| s.name == clean && !s.archived)
         else {
-            return Err("Blueprint skill not found. Run /workflow blueprints install first.");
+            return Err("Blueprint skill not found.");
         };
         let Some(bp) = skill.blueprint.as_mut() else {
             return Err("That skill does not define a blueprint trigger.");
@@ -423,20 +386,6 @@ impl Library {
             .collect()
     }
 
-    #[allow(dead_code)]
-    pub(super) fn rollback_by_name(&mut self, name: &str) -> Result<usize, &'static str> {
-        let Some(skill) = self.skills.iter_mut().find(|s| s.name == name) else {
-            return Err("Skill not found in active library.");
-        };
-        if skill.locked {
-            return Err("Skill is locked.");
-        }
-        if skill.versions.len() <= 1 {
-            return Err("No previous version to roll back to.");
-        }
-        skill.versions.pop();
-        Ok(skill.versions.len())
-    }
 
     pub(super) fn read_approved_skill(
         &mut self,
@@ -490,13 +439,7 @@ impl Library {
                 let _ = writeln!(out, "- `{name}` ({scope}): {preview}");
             }
         }
-        let _ = writeln!(
-            out,
-            "### Built-in workflow presets (run via /workflow run <preset> [url])"
-        );
-        for preset in super::pentest::presets() {
-            let _ = writeln!(out, "- `{}`: {}", preset.name, preset.summary);
-        }
+
         out
     }
     // Only learn the structure of checked prose. Never copy section names,
@@ -766,88 +709,7 @@ impl Library {
             }
         }
     }
-    pub(super) fn has_skill(&self, name: &str) -> bool {
-        !self.disabled
-            && self
-                .skills
-                .iter()
-                .any(|s| !s.archived && !s.expired(now()) && s.name == name)
-    }
 
-    #[allow(dead_code)]
-    pub(super) fn manage_skill(
-        &mut self,
-        action: &str,
-        name: Option<&str>,
-        body: Option<&str>,
-        temporary: bool,
-        tool_names: &[String],
-    ) -> Result<serde_json::Value, String> {
-        use serde_json::json;
-        match action {
-            "install_pentest_presets" => {
-                let staged = self.stage_pentest_presets().map_err(|e| e.to_owned())?;
-                Ok(json!({
-                    "action": "install_pentest_presets",
-                    "staged": staged,
-                    "pending_count": self.pending.len(),
-                    "note": "Review and approve staged pentest workflows in Skills (/skills).",
-                }))
-            }
-            "rollback" => {
-                let name = name
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Missing skill name for rollback.")?;
-                let versions_left = self.rollback_by_name(name).map_err(|e| e.to_owned())?;
-                Ok(json!({
-                    "action": "rollback",
-                    "name": name,
-                    "versions_remaining": versions_left,
-                }))
-            }
-            "propose" | "patch" => {
-                let skill_name = name
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Missing skill name.")?;
-                let template = body
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Missing skill template body.")?;
-                if action == "patch"
-                    && !self.skills.iter().any(|s| s.name == skill_name)
-                    && !self.pending.iter().any(|p| p.name == skill_name)
-                {
-                    return Err(format!("Skill '{skill_name}' does not exist to patch."));
-                }
-                self.propose(skill_name, template, temporary)
-                    .map_err(|e| e.to_owned())?;
-                Ok(json!({
-                    "action": action,
-                    "name": skill_name,
-                    "staged": true,
-                    "pending_count": self.pending.len(),
-                }))
-            }
-            "learn_recent" => {
-                let mut staged = 0usize;
-                for (pname, pbody) in super::pentest::learn_from_tool_log(tool_names) {
-                    let before = self.pending.len();
-                    self.stage(pname, pbody).map_err(|e| e.to_owned())?;
-                    if self.pending.len() > before {
-                        staged += 1;
-                    }
-                }
-                Ok(json!({
-                    "action": "learn_recent",
-                    "staged": staged,
-                    "pending_count": self.pending.len(),
-                }))
-            }
-            other => Err(format!("Unknown skill_manage action '{other}'.")),
-        }
-    }
 
     #[cfg(test)]
     pub fn command(
@@ -896,9 +758,7 @@ impl Library {
                 for (name, body) in review(&inputs) {
                     self.stage(&name, &body)?
                 }
-                for (name, body) in super::pentest::learn_from_tool_log(tool_names) {
-                    self.stage(name, body)?
-                }
+                let _ = tool_names;
                 self.reviews += 1;
             }
             _ => {}
@@ -935,21 +795,9 @@ impl State {
             .take(10)
             .map(|t| t.input.clone())
             .collect();
-        let tool_names = if is_plain {
-            Vec::new()
-        } else {
-            l.session_tool_names.clone()
-        };
+        let _ = is_plain;
         Task::perform(
-            crate::workers::run(move || {
-                let mut found = review(&inputs);
-                for (name, body) in super::pentest::learn_from_tool_log(&tool_names) {
-                    if !found.iter().any(|(existing, _)| existing == name) {
-                        found.push((name.to_owned(), body.to_owned()));
-                    }
-                }
-                found
-            }),
+            crate::workers::run(move || review(&inputs)),
             move |result| send(Action::Reviewed(id.clone(), result.unwrap_or_default())),
         )
     }

@@ -50,9 +50,7 @@ pub struct PendingAgentToolCall {
     pub reply: mpsc::Sender<Result<Value, String>>,
 }
 
-#[allow(dead_code)]
 pub struct DesktopMcpBridge {
-    context: Arc<SuiteContext>,
     scope: Arc<RwLock<Scope>>,
     upstream_proxies: Arc<RwLock<Vec<UpstreamProxy>>>,
     auto_approve_targets: Arc<RwLock<Vec<String>>>,
@@ -68,11 +66,9 @@ pub struct DesktopMcpBridge {
     pending_agent_calls: Arc<Mutex<VecDeque<PendingAgentToolCall>>>,
 }
 
-#[allow(dead_code)]
 impl DesktopMcpBridge {
-    pub fn new(context: Arc<SuiteContext>, scope: Scope) -> Self {
+    pub fn new(_context: Arc<SuiteContext>, scope: Scope) -> Self {
         Self {
-            context,
             scope: Arc::new(RwLock::new(scope)),
             upstream_proxies: Arc::new(RwLock::new(Vec::new())),
             auto_approve_targets: Arc::new(RwLock::new(Vec::new())),
@@ -96,10 +92,6 @@ impl DesktopMcpBridge {
 
     pub fn allow_active_http(&self) -> bool {
         self.allow_active_http.load(Ordering::Acquire)
-    }
-
-    pub fn allow_active_http_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.allow_active_http)
     }
 
     pub fn set_scope(&self, next: Scope) {
@@ -126,12 +118,7 @@ impl DesktopMcpBridge {
         }
     }
 
-    pub fn set_active_editor_snapshot(&self, raw: Option<Vec<u8>>) {
-        if let Ok(mut guard) = self.active_editor_raw.write() {
-            *guard = raw;
-        }
-    }
-
+    #[cfg(test)]
     pub fn set_collaborator_state(&self, state: Option<CollaboratorBridgeState>) {
         if let Ok(mut guard) = self.collaborator.write() {
             *guard = state;
@@ -146,6 +133,7 @@ impl DesktopMcpBridge {
         self.pending_intercept.lock().ok()?.take()
     }
 
+    #[cfg(test)]
     pub fn take_pending_editor_text(&self) -> Option<String> {
         self.pending_editor_text.lock().ok()?.take()
     }
@@ -157,9 +145,6 @@ impl DesktopMcpBridge {
             .unwrap_or_default()
     }
 
-    pub fn context(&self) -> &Arc<SuiteContext> {
-        &self.context
-    }
 
     fn check_in_scope_or_approved(&self, service: &HttpService) -> Result<Option<Scope>, String> {
         let url_str = format!(
