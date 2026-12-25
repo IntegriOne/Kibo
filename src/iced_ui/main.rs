@@ -1708,7 +1708,15 @@ impl App {
                 if let Some(running) = self.tools.mcp.take_pending_task_running() {
                     self.paused = !running;
                 }
-                return task;
+                let pending_calls = self.tools.mcp.drain_pending_agent_calls();
+                if pending_calls.is_empty() {
+                    return task;
+                }
+                let mut tasks = vec![task];
+                for call in pending_calls {
+                    tasks.push(self.execute_mcp_agent_tool(call));
+                }
+                return Task::batch(tasks);
             }
             M::AttackRun(id, event) => return self.attack_event(id, event),
             M::AttackPump => {

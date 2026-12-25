@@ -214,7 +214,7 @@ fn every_rust_tab_and_secondary_page_can_build_an_iced_view() {
             "Extensions",
             "MCP",
             "Discover",
-            "Chat"
+            "Agents"
         ]
     );
     assert_eq!(

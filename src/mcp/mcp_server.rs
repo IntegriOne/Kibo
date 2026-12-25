@@ -17,12 +17,10 @@ use crate::{
         http_service::HttpService,
         issue::Issue,
         log_entry::{Retention, lock as lock_entry},
-        message_store::Entry,
         project_options,
         scope_rules::{Match, Rule},
-        suite_context::{Exchange, SuiteContext},
+        suite_context::SuiteContext,
         web_socket_message::{Direction, Op, lock as lock_ws},
-        web_socket_store::Frame,
     },
     oast::interaction::Interaction,
     organizer::organizer_item::OrganizerItem,
@@ -35,11 +33,12 @@ use base64::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io::{self, BufRead, BufReader, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, LazyLock, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -310,13 +309,13 @@ pub fn hydrate_context_from_project(context: &SuiteContext, project: &crate::Pro
 pub struct ToolDef {
     pub name: &'static str,
     pub description: &'static str,
-    pub schema_json: &'static str,
+    pub schema_json: Cow<'static, str>,
     pub read_only: bool,
 }
 
 impl ToolDef {
     pub fn definition_value(&self) -> Result<Value, String> {
-        let schema: Value = serde_json::from_str(self.schema_json)
+        let schema: Value = serde_json::from_str(&self.schema_json)
             .map_err(|err| format!("invalid schema for {}: {err}", self.name))?;
         Ok(json!({
             "name": self.name,
@@ -335,15 +334,9 @@ const EMPTY_SCHEMA: &str = r#"{"type":"object","properties":{},"additionalProper
 const PROJECT_OPTIONS_SCHEMA: &str = r#"{"type":"object","properties":{"advancedScopeEditor":{"type":"boolean"},"keepAuditBodies":{"type":"boolean"},"bodyCapBytes":{"type":"integer","minimum":0,"maximum":1073741824,"multipleOf":1024},"auditMemoryBytes":{"type":"integer","minimum":1048576,"maximum":1073741824,"multipleOf":1048576},"webSocketMemoryBytes":{"type":"integer","minimum":1048576,"maximum":1073741824,"multipleOf":1048576},"logOutOfScope":{"type":"boolean"},"json":{"type":"string"}},"minProperties":1,"additionalProperties":false}"#;
 const USER_OPTIONS_SCHEMA: &str = r#"{"type":"object","properties":{"editorFontFamily":{"type":"string","minLength":1},"editorFontSize":{"type":"integer","minimum":6,"maximum":40},"releaseChannel":{"type":"string","enum":["Stable","Early Adopter"]},"json":{"type":"string"}},"anyOf":[{"required":["json"]},{"required":["editorFontFamily","editorFontSize"]},{"required":["releaseChannel"]}],"dependentRequired":{"editorFontFamily":["editorFontSize"],"editorFontSize":["editorFontFamily"]},"additionalProperties":false}"#;
 const PAGE_SCHEMA: &str = r#"{"type":"object","properties":{"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50},"count":{"type":"integer","minimum":1,"maximum":200,"description":"Alternative to limit."},"search":{"type":"string","description":"Case-insensitive search in the listed metadata."},"regex":{"type":"boolean","default":false,"description":"Interpret search as a regular expression."},"searchContent":{"type":"boolean","default":false,"description":"Also search recorded text when available."}},"additionalProperties":false}"#;
-const COMPAT_PAGE_SCHEMA: &str = r#"{"type":"object","properties":{"count":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0}},"required":["count","offset"],"additionalProperties":false}"#;
 const COMPAT_REGEX_SCHEMA: &str = r#"{"type":"object","properties":{"count":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0},"regex":{"type":"string"}},"required":["count","offset","regex"],"additionalProperties":false}"#;
-const ID_SCHEMA: &str = r#"{"type":"object","properties":{"id":{"type":"integer","minimum":1}},"required":["id"],"additionalProperties":false}"#;
 const FRAME_SCHEMA: &str = r#"{"type":"object","properties":{"index":{"type":"integer","minimum":0}},"required":["index"],"additionalProperties":false}"#;
-const REPEATER_TAB_SCHEMA: &str = r#"{"type":"object","properties":{"content":{"type":"string"},"targetHostname":{"type":"string","minLength":1},"targetPort":{"type":"integer","minimum":1,"maximum":65535},"usesHttps":{"type":"boolean"},"tabName":{"type":"string"}},"required":["content","targetHostname","targetPort","usesHttps"],"additionalProperties":false}"#;
 const EDITOR_CONTENT_SCHEMA: &str = r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#;
-const REPEATER_HTTP2_SCHEMA: &str = r#"{"type":"object","properties":{"pseudoHeaders":{"type":"object","additionalProperties":{"type":"string"}},"headers":{"type":"object","additionalProperties":{"type":"string"}},"requestBody":{"type":"string"},"targetHostname":{"type":"string","minLength":1},"targetPort":{"type":"integer","minimum":1,"maximum":65535},"usesHttps":{"type":"boolean"},"tabName":{"type":"string"}},"required":["pseudoHeaders","headers","requestBody","targetHostname","targetPort","usesHttps"],"additionalProperties":false}"#;
-const SEND_HTTP1_SCHEMA: &str = r#"{"type":"object","properties":{"content":{"type":"string"},"targetHostname":{"type":"string","minLength":1},"targetPort":{"type":"integer","minimum":1,"maximum":65535},"usesHttps":{"type":"boolean"}},"required":["content","targetHostname","targetPort","usesHttps"],"additionalProperties":false}"#;
-const SEND_HTTP2_SCHEMA: &str = r#"{"type":"object","properties":{"pseudoHeaders":{"type":"object","additionalProperties":{"type":"string"}},"headers":{"type":"object","additionalProperties":{"type":"string"}},"requestBody":{"type":"string"},"targetHostname":{"type":"string","minLength":1},"targetPort":{"type":"integer","minimum":1,"maximum":65535},"usesHttps":{"type":"boolean"}},"required":["pseudoHeaders","headers","requestBody","targetHostname","targetPort","usesHttps"],"additionalProperties":false}"#;
 const COLLABORATOR_PAYLOAD_SCHEMA: &str = r#"{"type":"object","properties":{"customData":{"type":"string","maxLength":29,"pattern":"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$"}},"additionalProperties":false}"#;
 const COLLABORATOR_INTERACTIONS_SCHEMA: &str = r#"{"type":"object","properties":{"payloadId":{"type":"string","minLength":1},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50},"count":{"type":"integer","minimum":1,"maximum":200}},"additionalProperties":false}"#;
 const TASK_STATE_SCHEMA: &str = r#"{"type":"object","properties":{"running":{"type":"boolean"}},"required":["running"],"additionalProperties":false}"#;
@@ -351,212 +344,167 @@ const INTERCEPT_SCHEMA: &str = r#"{"type":"object","properties":{"intercepting":
 const TEXT_SCHEMA: &str = r#"{"type":"object","properties":{"text":{"type":"string"},"content":{"type":"string"}},"oneOf":[{"required":["text"]},{"required":["content"]}],"additionalProperties":false}"#;
 const RANDOM_SCHEMA: &str = r#"{"type":"object","properties":{"length":{"type":"integer","minimum":1},"characters":{"type":"string","minLength":1},"characterSet":{"type":"string","minLength":1}},"required":["length"],"oneOf":[{"required":["characters"]},{"required":["characterSet"]}],"additionalProperties":false}"#;
 
-pub const TOOLS: &[ToolDef] = &[
-    ToolDef {
-        name: "get_http_traffics",
-        description: "List HTTP history metadata. Use nextOffset to continue.",
-        schema_json: PAGE_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_websocket_traffics",
-        description: "List captured WebSocket frame metadata. Use nextOffset to continue.",
-        schema_json: PAGE_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_http_traffic",
-        description: "Read one captured HTTP exchange by history ID.",
-        schema_json: ID_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_websocket_traffic",
-        description: "Read one captured WebSocket frame by its current history index.",
-        schema_json: FRAME_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_organizer_items",
-        description: "List saved Organizer items. Use nextOffset to continue.",
-        schema_json: PAGE_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_organizer_item",
-        description: "Read a saved Organizer item by its current list index.",
-        schema_json: FRAME_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_proxy_http_history",
-        description: "Read captured HTTP history with messages.",
-        schema_json: COMPAT_PAGE_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_proxy_http_history_regex",
-        description: "Search HTTP history and include matching messages.",
-        schema_json: COMPAT_REGEX_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_proxy_websocket_history",
-        description: "Read WebSocket history with frame payloads.",
-        schema_json: COMPAT_PAGE_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_proxy_websocket_history_regex",
-        description: "Search WebSocket history and include matching payloads.",
-        schema_json: COMPAT_REGEX_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_organizer_items_regex",
-        description: "Search Organizer items and include matching messages.",
-        schema_json: COMPAT_REGEX_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_scanner_issues",
-        description: "List recorded scanner findings. Use nextOffset to continue.",
-        schema_json: PAGE_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_scanner_issue",
-        description: "Read the description and remediation of a recorded finding by list index.",
-        schema_json: FRAME_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "generate_collaborator_payload",
-        description: "Generate a Collaborator payload host and ID from the running session.",
-        schema_json: COLLABORATOR_PAYLOAD_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "get_collaborator_interactions",
-        description: "Poll for and read Collaborator callbacks, optionally filtered by payloadId.",
-        schema_json: COLLABORATOR_INTERACTIONS_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "output_project_options",
-        description: "Read project storage and scope options.",
-        schema_json: EMPTY_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "output_user_options",
-        description: "Read editor font and release channel preferences.",
-        schema_json: EMPTY_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "set_project_options",
-        description: "Save allowlisted project storage, logging, and scope-editor options.",
-        schema_json: PROJECT_OPTIONS_SCHEMA,
-        read_only: false,
-    },
-    ToolDef {
-        name: "set_user_options",
-        description: "Save the message editor font or release channel preference.",
-        schema_json: USER_OPTIONS_SCHEMA,
-        read_only: false,
-    },
-    ToolDef {
-        name: "set_task_execution_engine_state",
-        description: "Pause or resume all running Kibo tasks.",
-        schema_json: TASK_STATE_SCHEMA,
-        read_only: false,
-    },
-    ToolDef {
-        name: "set_proxy_intercept_state",
-        description: "Enable or disable HTTP and WebSocket interception in the proxy.",
-        schema_json: INTERCEPT_SCHEMA,
-        read_only: false,
-    },
-    ToolDef {
-        name: "get_active_editor_contents",
-        description: "Read the most recently focused HTTP message editor in the main window.",
-        schema_json: EMPTY_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "set_active_editor_contents",
-        description: "Replace the contents of the focused editable HTTP message editor.",
-        schema_json: EDITOR_CONTENT_SCHEMA,
-        read_only: false,
-    },
-    ToolDef {
-        name: "url_encode",
-        description: "Form-URL encode UTF-8 text.",
-        schema_json: TEXT_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "url_decode",
-        description: "Decode form-URL encoded UTF-8 text.",
-        schema_json: TEXT_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "base64_encode",
-        description: "Base64 encode UTF-8 text.",
-        schema_json: TEXT_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "base64_decode",
-        description: "Decode Base64 as UTF-8 text, preserving binary as Base64.",
-        schema_json: TEXT_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "generate_random_string",
-        description: "Generate random text from the supplied characters.",
-        schema_json: RANDOM_SCHEMA,
-        read_only: true,
-    },
-    ToolDef {
-        name: "create_repeater",
-        description: "Open an existing HTTP history entry as an unsent Repeater draft.",
-        schema_json: ID_SCHEMA,
-        read_only: false,
-    },
-    ToolDef {
-        name: "create_repeater_tab",
-        description: "Open the supplied HTTP/1.1 request as an unsent Repeater draft.",
-        schema_json: REPEATER_TAB_SCHEMA,
-        read_only: false,
-    },
-    ToolDef {
-        name: "create_repeater_tab_http2",
-        description: "Open the supplied HTTP/2 request as an unsent HTTP/2 Repeater draft.",
-        schema_json: REPEATER_HTTP2_SCHEMA,
-        read_only: false,
-    },
-    ToolDef {
-        name: "send_to_intruder",
-        description: "Open an Intruder attack tab with the supplied HTTP/1.1 request.",
-        schema_json: REPEATER_TAB_SCHEMA,
-        read_only: false,
-    },
-    ToolDef {
-        name: "send_http1_request",
-        description: "Send an HTTP/1.1 request and return its response.",
-        schema_json: SEND_HTTP1_SCHEMA,
-        read_only: false,
-    },
-    ToolDef {
-        name: "send_http2_request",
-        description: "Send an HTTP/2 request and return its response.",
-        schema_json: SEND_HTTP2_SCHEMA,
-        read_only: false,
-    },
+/// MCP-only tools that have no equivalent in Kibo Agents.
+/// Overlapping HTTP/WebSocket proxy, Repeater, Intruder, and active HTTP tools
+/// are replaced directly by Kibo Agent tools in [`TOOLS`].
+const MCP_UNIQUE_TOOLS: &[(&str, &str, &str, bool)] = &[
+    (
+        "get_organizer_items",
+        "List saved Organizer items. Use nextOffset to continue.",
+        PAGE_SCHEMA,
+        true,
+    ),
+    (
+        "get_organizer_item",
+        "Read a saved Organizer item by its current list index.",
+        FRAME_SCHEMA,
+        true,
+    ),
+    (
+        "get_organizer_items_regex",
+        "Search Organizer items and include matching messages.",
+        COMPAT_REGEX_SCHEMA,
+        true,
+    ),
+    (
+        "get_scanner_issues",
+        "List recorded scanner findings. Use nextOffset to continue.",
+        PAGE_SCHEMA,
+        true,
+    ),
+    (
+        "get_scanner_issue",
+        "Read the description and remediation of a recorded finding by list index.",
+        FRAME_SCHEMA,
+        true,
+    ),
+    (
+        "generate_collaborator_payload",
+        "Generate a Collaborator payload host and ID from the running session.",
+        COLLABORATOR_PAYLOAD_SCHEMA,
+        true,
+    ),
+    (
+        "get_collaborator_interactions",
+        "Poll for and read Collaborator callbacks, optionally filtered by payloadId.",
+        COLLABORATOR_INTERACTIONS_SCHEMA,
+        true,
+    ),
+    (
+        "output_project_options",
+        "Read project storage and scope options.",
+        EMPTY_SCHEMA,
+        true,
+    ),
+    (
+        "output_user_options",
+        "Read editor font and release channel preferences.",
+        EMPTY_SCHEMA,
+        true,
+    ),
+    (
+        "set_project_options",
+        "Save allowlisted project storage, logging, and scope-editor options.",
+        PROJECT_OPTIONS_SCHEMA,
+        false,
+    ),
+    (
+        "set_user_options",
+        "Save the message editor font or release channel preference.",
+        USER_OPTIONS_SCHEMA,
+        false,
+    ),
+    (
+        "set_task_execution_engine_state",
+        "Pause or resume all running Kibo tasks.",
+        TASK_STATE_SCHEMA,
+        false,
+    ),
+    (
+        "set_proxy_intercept_state",
+        "Enable or disable HTTP and WebSocket interception in the proxy.",
+        INTERCEPT_SCHEMA,
+        false,
+    ),
+    (
+        "get_active_editor_contents",
+        "Read the most recently focused HTTP message editor in the main window.",
+        EMPTY_SCHEMA,
+        true,
+    ),
+    (
+        "set_active_editor_contents",
+        "Replace the contents of the focused editable HTTP message editor.",
+        EDITOR_CONTENT_SCHEMA,
+        false,
+    ),
+    (
+        "url_encode",
+        "Form-URL encode UTF-8 text.",
+        TEXT_SCHEMA,
+        true,
+    ),
+    (
+        "url_decode",
+        "Decode form-URL encoded UTF-8 text.",
+        TEXT_SCHEMA,
+        true,
+    ),
+    (
+        "base64_encode",
+        "Base64 encode UTF-8 text.",
+        TEXT_SCHEMA,
+        true,
+    ),
+    (
+        "base64_decode",
+        "Decode Base64 as UTF-8 text, preserving binary as Base64.",
+        TEXT_SCHEMA,
+        true,
+    ),
+    (
+        "generate_random_string",
+        "Generate random text from the supplied characters.",
+        RANDOM_SCHEMA,
+        true,
+    ),
 ];
+
+/// Returns true if `name` is a Kibo Agent tool exposed through MCP.
+pub fn is_agent_tool(name: &str) -> bool {
+    crate::agents::tools::find_tool_spec(name).is_some()
+        || name == crate::agents::tools::test_endpoint_tool_spec().name
+}
+
+/// Unified MCP runtime tool catalog: unique MCP-only tools plus all Kibo Agent
+/// tools pulled directly from `crate::agents::tools` with zero duplication.
+pub static TOOLS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
+    let mut defs: Vec<ToolDef> = MCP_UNIQUE_TOOLS
+        .iter()
+        .map(|&(name, description, schema_json, read_only)| ToolDef {
+            name,
+            description,
+            schema_json: Cow::Borrowed(schema_json),
+            read_only,
+        })
+        .collect();
+    let mut seen: std::collections::HashSet<&'static str> =
+        defs.iter().map(|d| d.name).collect();
+    let agent_specs = crate::agents::tools::all_tool_specs()
+        .iter()
+        .chain(std::iter::once(crate::agents::tools::test_endpoint_tool_spec()));
+    for spec in agent_specs {
+        if seen.insert(spec.name) {
+            defs.push(ToolDef {
+                name: spec.name,
+                description: spec.description,
+                schema_json: Cow::Owned(spec.schema.to_string()),
+                read_only: spec.risk == crate::agents::tools::RiskTier::ReadOnly,
+            });
+        }
+    }
+    defs
+});
 
 pub fn tool_summaries() -> Vec<String> {
     TOOLS
@@ -620,6 +568,11 @@ pub trait McpBridge: Send + Sync {
     }
     /// Optional live Organizer item projection supplied by an attached workspace/project.
     fn organizer_items(&self) -> Option<Vec<OrganizerItem>> {
+        None
+    }
+    /// Execute a Kibo Agent tool against the live desktop workspace (`App`).
+    /// Returning `None` falls back to headless library execution when supported.
+    fn call_agent_tool(&self, _name: &str, _arguments: &Value) -> Option<Result<Value, String>> {
         None
     }
     fn available_font_families(&self) -> Vec<String> {
@@ -1207,26 +1160,6 @@ impl McpServer {
 
         let args_map = arguments.and_then(Value::as_object);
         let outcome: Result<Value, String> = match name {
-            "get_http_traffics" => self.get_http_traffics(args_map, false),
-            "get_proxy_http_history" => {
-                let compat = compat_page(args_map, false);
-                compat.and_then(|m| self.get_http_traffics(Some(&m), true))
-            }
-            "get_proxy_http_history_regex" => {
-                let compat = compat_page(args_map, true);
-                compat.and_then(|m| self.get_http_traffics(Some(&m), true))
-            }
-            "get_websocket_traffics" => self.get_websocket_traffics(args_map, false),
-            "get_proxy_websocket_history" => {
-                let compat = compat_page(args_map, false);
-                compat.and_then(|m| self.get_websocket_traffics(Some(&m), true))
-            }
-            "get_proxy_websocket_history_regex" => {
-                let compat = compat_page(args_map, true);
-                compat.and_then(|m| self.get_websocket_traffics(Some(&m), true))
-            }
-            "get_http_traffic" => self.http_details(args_map),
-            "get_websocket_traffic" => self.websocket_details(args_map),
             "get_organizer_items" => {
                 let include_details = uses_count(args_map);
                 self.get_organizer_items(args_map, include_details)
@@ -1266,12 +1199,7 @@ impl McpServer {
                 })
                 .map(|raw| tool_result(mcp_content::payload_value(&raw, Some(TextEncoding::Utf8)))),
             "generate_random_string" => self.random_string(args_map),
-            "create_repeater" => self.create_repeater(args_map),
-            "create_repeater_tab" => self.create_http_tab(args_map, "repeater"),
-            "create_repeater_tab_http2" => self.create_repeater_http2_tab(args_map),
-            "send_to_intruder" => self.create_http_tab(args_map, "intruder"),
-            "send_http1_request" => self.send_http1_request(args_map),
-            "send_http2_request" => self.send_http2_request(args_map),
+            other if is_agent_tool(other) => self.call_agent_tool(other, args_map),
             _ => return tool_error("Unknown tool."),
         };
 
@@ -1281,84 +1209,423 @@ impl McpServer {
         }
     }
 
-    fn get_http_traffics(
+    fn call_agent_tool(
         &self,
+        name: &str,
         args: Option<&Map<String, Value>>,
-        include_details: bool,
     ) -> Result<Value, String> {
-        if !self.access_policy().allow_http_history {
+        let policy = self.access_policy();
+        if matches!(name, "search_http_proxy" | "get_http_full") && !policy.allow_http_history {
             return Err("HTTP history access denied by Kibo MCP policy.".to_string());
         }
+        if matches!(name, "search_websocket_proxy" | "get_websocket_full")
+            && !policy.allow_websocket_history
+        {
+            return Err("WebSocket history access denied by Kibo MCP policy.".to_string());
+        }
+        let args_val = Value::Object(args.cloned().unwrap_or_default());
+        if let Some(res) = self.bridge.call_agent_tool(name, &args_val) {
+            return res.map(tool_result);
+        }
+        self.call_agent_tool_headless(name, &args_val)
+            .map(tool_result)
+    }
+
+    /// Headless/offline fallback for Kibo Agent tools that can run directly
+    /// against `SuiteContext`, `~/.kibo` memory stores, or `McpBridge::send_http`.
+    fn call_agent_tool_headless(&self, name: &str, args: &Value) -> Result<Value, String> {
+        match name {
+            "search_http_proxy" => self.headless_search_http_proxy(args),
+            "search_websocket_proxy" => self.headless_search_websocket_proxy(args),
+            "get_http_full" => self.headless_get_http_full(args),
+            "get_websocket_full" => self.headless_get_websocket_full(args),
+            "read_web_memory" => self.headless_read_web_memory(args),
+            "find_web_memory" => self.headless_find_web_memory(args),
+            "test_endpoint" => self.headless_test_endpoint(args),
+            _ => Err(format!(
+                "Agent tool '{name}' requires an active Kibo desktop session (enable Project access in Kibo)."
+            )),
+        }
+    }
+
+    fn headless_search_http_proxy(&self, args: &Value) -> Result<Value, String> {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let host_filter = args
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let method_filter = args
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let status_filter = args.get("status").and_then(Value::as_u64).map(|s| s as u16);
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 200) as usize;
+        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+
         let entries = self
             .context
             .store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .all();
-        paginate(
-            args,
-            &entries,
-            http_row,
-            |entry, filter| {
-                let Ok(item) = lock_entry(entry) else {
-                    return Ok(false);
-                };
-                let req = item.request().ok().flatten();
-                let resp = item.response().ok().flatten();
-                Ok(mcp_content::matches_http(filter, req.as_deref())?
-                    || mcp_content::matches_http(filter, resp.as_deref())?)
-            },
-            if include_details {
-                Some(|entry: &Entry| {
-                    let Ok(item) = lock_entry(entry) else {
-                        return Vec::new();
-                    };
-                    let req = item.request().ok().flatten();
-                    let resp = item.response().ok().flatten();
-                    exchange_fields(req.as_deref(), resp.as_deref())
-                })
-            } else {
-                None
-            },
-        )
+        let mut matched = Vec::new();
+        for entry in entries {
+            let Ok(item) = lock_entry(&entry) else {
+                continue;
+            };
+            let req_info = item.request_info();
+            let resp_info = item.response_info();
+            let host = item.meta.service.host().to_ascii_lowercase();
+            if !host_filter.is_empty() && !host.contains(&host_filter) {
+                continue;
+            }
+            if !method_filter.is_empty() && !req_info.method.eq_ignore_ascii_case(&method_filter) {
+                continue;
+            }
+            if let Some(st) = status_filter
+                && resp_info.status != st
+            {
+                continue;
+            }
+            let url = format!("{}{}", item.meta.service.url(), req_info.path);
+            if !query.is_empty() {
+                let req_text = item
+                    .request()
+                    .ok()
+                    .flatten()
+                    .map(|m| String::from_utf8_lossy(m.raw()).to_ascii_lowercase())
+                    .unwrap_or_default();
+                let resp_text = item
+                    .response()
+                    .ok()
+                    .flatten()
+                    .map(|m| String::from_utf8_lossy(m.raw()).to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !url.to_ascii_lowercase().contains(&query)
+                    && !req_text.contains(&query)
+                    && !resp_text.contains(&query)
+                {
+                    continue;
+                }
+            }
+            matched.push(json!({
+                "id": item.meta.number,
+                "host": item.meta.service.host(),
+                "method": req_info.method,
+                "url": url,
+                "status": resp_info.status,
+                "response_bytes": item.response_len(),
+            }));
+        }
+        let total = matched.len();
+        let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
+        Ok(json!({
+            "total": total,
+            "offset": offset,
+            "count": page.len(),
+            "entries": page,
+        }))
     }
 
-    fn get_websocket_traffics(
-        &self,
-        args: Option<&Map<String, Value>>,
-        include_details: bool,
-    ) -> Result<Value, String> {
-        if !self.access_policy().allow_websocket_history {
-            return Err("WebSocket history access denied by Kibo MCP policy.".to_string());
-        }
+    fn headless_search_websocket_proxy(&self, args: &Value) -> Result<Value, String> {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let host_filter = args
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 200) as usize;
+        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+
         let frames = self
             .context
             .ws_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .all();
-        paginate(
-            args,
-            &frames,
-            ws_row,
-            |frame, filter| {
-                let Ok(guard) = lock_ws(frame) else {
-                    return Ok(false);
+        let mut matched = Vec::new();
+        for (idx, frame) in frames.iter().enumerate() {
+            let Ok(guard) = lock_ws(frame) else {
+                continue;
+            };
+            if !host_filter.is_empty() && !guard.meta.host.to_ascii_lowercase().contains(&host_filter) {
+                continue;
+            }
+            let payload = guard
+                .payload()
+                .ok()
+                .map(|b| String::from_utf8_lossy(b.as_ref()).into_owned())
+                .unwrap_or_default();
+            if !query.is_empty()
+                && !guard.meta.host.to_ascii_lowercase().contains(&query)
+                && !payload.to_ascii_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let direction = match guard.meta.direction {
+                Direction::C2S => "send",
+                Direction::S2C => "receive",
+            };
+            matched.push(json!({
+                "id": idx + 1,
+                "connection_id": guard.meta.connection_id,
+                "host": guard.meta.host,
+                "direction": direction,
+                "length": guard.len(),
+                "preview": payload.chars().take(180).collect::<String>(),
+            }));
+        }
+        let total = matched.len();
+        let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
+        Ok(json!({
+            "total": total,
+            "offset": offset,
+            "count": page.len(),
+            "entries": page,
+        }))
+    }
+
+    fn headless_get_http_full(&self, args: &Value) -> Result<Value, String> {
+        let id = args
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "Missing required integer 'id'.".to_string())? as u32;
+        let entries = self
+            .context
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .all();
+        for entry in entries {
+            let Ok(item) = lock_entry(&entry) else {
+                continue;
+            };
+            if item.meta.number == id {
+                let req = item.request().ok().flatten();
+                let resp = item.response().ok().flatten();
+                let req_info = item.request_info();
+                let resp_info = item.response_info();
+                let (dropped, truncated) = match item.meta.retention {
+                    Retention::HeadersOnly { .. } => (true, false),
+                    Retention::Truncated { .. } => (false, true),
+                    Retention::Complete => (false, false),
                 };
-                mcp_content::matches_ws(filter, &guard)
-            },
-            if include_details {
-                Some(|frame: &Frame| {
-                    let payload = lock_ws(frame)
-                        .ok()
-                        .map(|g| frame_payload_value(&g))
-                        .unwrap_or(Value::Null);
-                    vec![("payload", payload)]
-                })
-            } else {
-                None
-            },
+                return Ok(json!({
+                    "id": id,
+                    "host": item.meta.service.host(),
+                    "method": req_info.method,
+                    "url": format!("{}{}", item.meta.service.url(), req_info.path),
+                    "status": resp_info.status,
+                    "request": mcp_content::format_message(req.as_deref()),
+                    "response": mcp_content::format_message(resp.as_deref()),
+                    "body_dropped": dropped,
+                    "body_truncated": truncated,
+                }));
+            }
+        }
+        Err("No HTTP history entry found for this ID.".to_string())
+    }
+
+    fn headless_get_websocket_full(&self, args: &Value) -> Result<Value, String> {
+        let id = args
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "Missing required integer 'id'.".to_string())? as usize;
+        if id == 0 {
+            return Err("WebSocket id must be >= 1.".to_string());
+        }
+        let frame = self
+            .context
+            .ws_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id - 1)
+            .cloned();
+        let Some(frame) = frame else {
+            return Err("No WebSocket frame found for this ID.".to_string());
+        };
+        let guard = lock_ws(&frame).map_err(|err| err.to_string())?;
+        let direction = match guard.meta.direction {
+            Direction::C2S => "send",
+            Direction::S2C => "receive",
+        };
+        let payload = guard
+            .payload()
+            .ok()
+            .map(|b| String::from_utf8_lossy(b.as_ref()).into_owned())
+            .unwrap_or_default();
+        Ok(json!({
+            "id": id,
+            "connection_id": guard.meta.connection_id,
+            "host": guard.meta.host,
+            "direction": direction,
+            "payload": payload,
+        }))
+    }
+
+    fn headless_web_memory_dir() -> Result<std::path::PathBuf, String> {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .ok_or_else(|| "Home directory is unavailable for web memory.".to_string())?;
+        Ok(std::path::PathBuf::from(home).join(".kibo").join("web_memory"))
+    }
+
+    fn headless_read_web_memory(&self, args: &Value) -> Result<Value, String> {
+        let dir = Self::headless_web_memory_dir()?;
+        let target = args
+            .get("target")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing required 'target'.".to_string())?;
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("summary");
+        let manifest = crate::agents::kibo::web_memory::load_manifest(&dir, target)?;
+        match action {
+            "summary" => Ok(manifest.stats_json()),
+            "index" => crate::agents::kibo::web_memory::index_manifest(
+                &manifest,
+                args.get("kind").and_then(Value::as_str).unwrap_or("all"),
+                args.get("host").and_then(Value::as_str),
+                args.get("asset_kind").and_then(Value::as_str),
+                args.get("discovery").and_then(Value::as_str),
+                args.get("status").and_then(Value::as_str),
+                args.get("url_contains").and_then(Value::as_str),
+                args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize,
+            ),
+            "extract_routes" => crate::agents::kibo::web_memory::extract_routes(
+                &dir,
+                &manifest,
+                args.get("asset_id").and_then(Value::as_u64),
+            ),
+            "search" => {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing 'query' for search.".to_string())?;
+                let scopes: Vec<String> = args
+                    .get("scopes")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                crate::agents::kibo::web_memory::search_blobs(
+                    &dir,
+                    &manifest,
+                    query,
+                    args.get("regex").and_then(Value::as_bool).unwrap_or(false),
+                    &scopes,
+                    args.get("case_sensitive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize,
+                    args.get("context_chars")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(120) as usize,
+                )
+            }
+            other => Err(format!(
+                "Action '{other}' requires an active Kibo desktop session."
+            )),
+        }
+    }
+
+    fn headless_find_web_memory(&self, args: &Value) -> Result<Value, String> {
+        let dir = Self::headless_web_memory_dir()?;
+        let query = args.get("query").and_then(Value::as_str);
+        let asset_kind = args.get("asset_kind").and_then(Value::as_str);
+        let discovery = args.get("discovery").and_then(Value::as_str);
+        let status = args.get("status").and_then(Value::as_str);
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
+        crate::agents::kibo::web_memory::find_across_targets(
+            &dir, query, asset_kind, discovery, status, limit,
         )
+    }
+
+    fn headless_test_endpoint(&self, args: &Value) -> Result<Value, String> {
+        let url_str = args
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Headless test_endpoint requires 'url'.".to_string())?;
+        let parsed = url::Url::parse(url_str).map_err(|e| format!("Invalid url: {e}"))?;
+        let secure = parsed.scheme().eq_ignore_ascii_case("https");
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| "URL missing host.".to_string())?;
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| "URL missing port.".to_string())?;
+        let service = HttpService::new(host, port, secure);
+        let method = args
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("GET");
+        let mut path = parsed.path().to_string();
+        if path.is_empty() {
+            path.push('/');
+        }
+        if let Some(q) = parsed.query() {
+            path.push('?');
+            path.push_str(q);
+        }
+        let body = args.get("body").and_then(Value::as_str).unwrap_or("");
+        let mut raw = format!("{method} {path} HTTP/1.1
+Host: {host}
+");
+        if let Some(headers) = args.get("headers").and_then(Value::as_object) {
+            for (k, v) in headers {
+                if let Some(val) = v.as_str() {
+                    raw.push_str(&format!("{k}: {val}
+"));
+                }
+            }
+        }
+        if !body.is_empty() {
+            raw.push_str(&format!("Content-Length: {}
+", body.len()));
+        }
+        raw.push_str("Connection: close
+
+");
+        raw.push_str(body);
+        let result = self
+            .bridge
+            .send_http(&service, &HttpMessage::new(raw.into_bytes()), HttpMode::Http1)?;
+        Ok(json!({
+            "url": url_str,
+            "status": result.response.status_code(),
+            "duration_ms": result.duration_ms,
+            "note": result.note,
+            "response": mcp_content::format_message(Some(&result.response)),
+        }))
     }
 
     fn organizer_snapshot(&self) -> Vec<OrganizerItem> {
@@ -1421,64 +1688,6 @@ impl McpServer {
                 None
             },
         )
-    }
-
-    fn http_details(&self, args: Option<&Map<String, Value>>) -> Result<Value, String> {
-        if !self.access_policy().allow_http_history {
-            return Err("HTTP history access denied by Kibo MCP policy.".to_string());
-        }
-        let id = required_integer(args, "id", 1)? as u32;
-        let entries = self
-            .context
-            .store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .all();
-        for entry in entries {
-            let Ok(item) = lock_entry(&entry) else {
-                continue;
-            };
-            if item.meta.number == id {
-                let req = item.request().ok().flatten();
-                let resp = item.response().ok().flatten();
-                let (dropped, truncated) = match item.meta.retention {
-                    Retention::HeadersOnly { .. } => (true, false),
-                    Retention::Truncated { .. } => (false, true),
-                    Retention::Complete => (false, false),
-                };
-                return Ok(tool_result(json!({
-                    "id": id,
-                    "request": mcp_content::format_message(req.as_deref()),
-                    "response": mcp_content::format_message(resp.as_deref()),
-                    "bodyDropped": dropped,
-                    "bodyTruncated": truncated,
-                })));
-            }
-        }
-        Err("No HTTP history entry found for this ID.".to_string())
-    }
-
-    fn websocket_details(&self, args: Option<&Map<String, Value>>) -> Result<Value, String> {
-        if !self.access_policy().allow_websocket_history {
-            return Err("WebSocket history access denied by Kibo MCP policy.".to_string());
-        }
-        let index = required_integer(args, "index", 0)? as usize;
-        let frame = self
-            .context
-            .ws_store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(index)
-            .cloned();
-        let Some(frame) = frame else {
-            return Err("No WebSocket frame found for this index.".to_string());
-        };
-        let guard = lock_ws(&frame).map_err(|err| err.to_string())?;
-        Ok(tool_result(json!({
-            "index": index,
-            "frame": ws_row_inner(&guard),
-            "payload": frame_payload_value(&guard),
-        })))
     }
 
     fn organizer_details(&self, args: Option<&Map<String, Value>>) -> Result<Value, String> {
@@ -1888,188 +2097,6 @@ impl McpServer {
         Ok(text_result(&out))
     }
 
-    fn create_repeater(&self, args: Option<&Map<String, Value>>) -> Result<Value, String> {
-        let id = required_integer(args, "id", 1)? as u32;
-        let entries = self
-            .context
-            .store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .all();
-        for entry in entries {
-            let Ok(item) = lock_entry(&entry) else {
-                continue;
-            };
-            if item.meta.number != id {
-                continue;
-            }
-            if let Ok(Some(req)) = item.request() {
-                let service = item.meta.service.clone();
-                drop(item);
-                self.context.send_to(
-                    "repeater",
-                    Exchange {
-                        service: Some(service),
-                        request: Some(req),
-                        response: None,
-                        caption: Some(format!("History #{id}")),
-                        mode: None,
-                    },
-                );
-                return Ok(tool_result(json!({
-                    "historyId": id,
-                    "status": "queued",
-                })));
-            }
-        }
-        Err("No HTTP request found for this history ID.".to_string())
-    }
-
-    fn create_http_tab(
-        &self,
-        args: Option<&Map<String, Value>>,
-        tool: &str,
-    ) -> Result<Value, String> {
-        const ALLOWED: &[&str] = &[
-            "content",
-            "targetHostname",
-            "targetPort",
-            "usesHttps",
-            "tabName",
-        ];
-        let map = args.ok_or_else(|| "Invalid tool arguments.".to_string())?;
-        if map.keys().any(|k| !ALLOWED.contains(&k.as_str())) {
-            return Err("Invalid tool arguments.".to_string());
-        }
-        let content = map
-            .get("content")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "Invalid tool arguments.".to_string())?;
-        let service = request_service(map)?;
-        let caption = match map.get("tabName") {
-            None => None,
-            Some(v) => Some(
-                v.as_str()
-                    .ok_or_else(|| "Invalid tool arguments.".to_string())?
-                    .to_string(),
-            ),
-        };
-        let req = Arc::new(HttpMessage::new(
-            normalize_http_content(content).into_bytes(),
-        ));
-        let target = service.url();
-        self.context.send_to(
-            tool,
-            Exchange {
-                service: Some(service),
-                request: Some(req),
-                response: None,
-                caption,
-                mode: None,
-            },
-        );
-        Ok(tool_result(json!({
-            "status": "queued",
-            "target": target,
-        })))
-    }
-
-    fn create_repeater_http2_tab(
-        &self,
-        args: Option<&Map<String, Value>>,
-    ) -> Result<Value, String> {
-        const ALLOWED: &[&str] = &[
-            "pseudoHeaders",
-            "headers",
-            "requestBody",
-            "targetHostname",
-            "targetPort",
-            "usesHttps",
-            "tabName",
-        ];
-        let map = args.ok_or_else(|| "Invalid tool arguments.".to_string())?;
-        if map.keys().any(|k| !ALLOWED.contains(&k.as_str())) {
-            return Err("Invalid tool arguments.".to_string());
-        }
-        let service = request_service(map)?;
-        let caption = match map.get("tabName") {
-            None => None,
-            Some(v) => Some(
-                v.as_str()
-                    .ok_or_else(|| "Invalid tool arguments.".to_string())?
-                    .to_string(),
-            ),
-        };
-        let raw = build_http2_raw(map, &service, true)?;
-        let target = service.url();
-        self.context.send_to(
-            "repeater",
-            Exchange {
-                service: Some(service),
-                request: Some(Arc::new(HttpMessage::new(raw))),
-                response: None,
-                caption,
-                mode: Some(HttpMode::Http2),
-            },
-        );
-        Ok(tool_result(json!({
-            "status": "queued",
-            "target": target,
-            "mode": "HTTP/2",
-        })))
-    }
-
-    fn send_http1_request(&self, args: Option<&Map<String, Value>>) -> Result<Value, String> {
-        let map = args.ok_or_else(|| "Invalid tool arguments.".to_string())?;
-        if map.len() != 4 || map.contains_key("tabName") {
-            return Err("Invalid tool arguments.".to_string());
-        }
-        let content = map
-            .get("content")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "Invalid tool arguments.".to_string())?;
-        let service = request_service(map)?;
-        let req = HttpMessage::new(normalize_http_content(content).into_bytes());
-        self.send_request(&service, &req, HttpMode::Http1)
-    }
-
-    fn send_http2_request(&self, args: Option<&Map<String, Value>>) -> Result<Value, String> {
-        let map = args.ok_or_else(|| "Invalid tool arguments.".to_string())?;
-        if map.len() != 6 || map.contains_key("tabName") {
-            return Err("Invalid tool arguments.".to_string());
-        }
-        let service = request_service(map)?;
-        let raw = build_http2_raw(map, &service, false)?;
-        let req = HttpMessage::new(raw);
-        self.send_request(&service, &req, HttpMode::Http2)
-    }
-
-    fn send_request(
-        &self,
-        service: &HttpService,
-        request: &HttpMessage,
-        mode: HttpMode,
-    ) -> Result<Value, String> {
-        let result = self
-            .bridge
-            .send_http(service, request, mode)
-            .map_err(|err| format!("HTTP request failed: {err}"))?;
-        let version = result
-            .response
-            .start_line()
-            .split(' ')
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        Ok(tool_result(json!({
-            "request": mcp_content::format_message(Some(request)),
-            "response": mcp_content::format_message(Some(&result.response)),
-            "status": result.response.status_code(),
-            "httpVersion": version,
-            "durationMs": result.duration_ms,
-            "note": result.note,
-        })))
-    }
 }
 
 impl Drop for McpServer {
@@ -2498,55 +2525,6 @@ fn system_time_ms(time: SystemTime) -> i64 {
         .min(i64::MAX as u128) as i64
 }
 
-fn http_row(entry: &Entry) -> Value {
-    let Ok(item) = lock_entry(entry) else {
-        return json!({});
-    };
-    let req_info = item.request_info();
-    let resp_info = item.response_info();
-    json!({
-        "id": item.meta.number,
-        "tool": item.meta.tool,
-        "method": req_info.method,
-        "origin": item.meta.service.url(),
-        "path": req_info.path,
-        "status": resp_info.status,
-        "responseBytes": item.response_len(),
-        "time": system_time_ms(item.meta.time),
-    })
-}
-
-fn ws_row(frame: &Frame) -> Value {
-    let Ok(guard) = lock_ws(frame) else {
-        return json!({});
-    };
-    ws_row_inner(&guard)
-}
-
-fn ws_row_inner(frame: &crate::core::web_socket_message::WebSocketMessage) -> Value {
-    let direction = match frame.meta.direction {
-        Direction::C2S => "C2S",
-        Direction::S2C => "S2C",
-    };
-    let op = match frame.meta.op {
-        Op::Continuation => "CONTINUATION",
-        Op::Text => "TEXT",
-        Op::Binary => "BINARY",
-        Op::Close => "CLOSE",
-        Op::Ping => "PING",
-        Op::Pong => "PONG",
-        Op::Other => "OTHER",
-    };
-    json!({
-        "connectionId": frame.meta.connection_id,
-        "host": frame.meta.host,
-        "direction": direction,
-        "opcode": op,
-        "payloadBytes": frame.len(),
-        "time": system_time_ms(frame.meta.time),
-    })
-}
-
 fn organizer_row(item: &OrganizerItem) -> Value {
     let mut row = json!({
         "caption": item.caption,
@@ -2629,14 +2607,6 @@ fn issue_fields(issue: &Issue) -> Vec<(&'static str, Value)> {
     ]
 }
 
-fn frame_payload_value(frame: &crate::core::web_socket_message::WebSocketMessage) -> Value {
-    let Ok(bytes) = frame.payload() else {
-        return Value::Null;
-    };
-    let charset = (frame.meta.op == Op::Text).then_some(TextEncoding::Utf8);
-    mcp_content::payload_value(bytes.as_ref(), charset)
-}
-
 fn scope_rule_json(rule: &Rule) -> Value {
     match &rule.condition {
         Match::Prefix { url, subdomains } => json!({
@@ -2675,165 +2645,6 @@ fn text_argument(args: Option<&Map<String, Value>>) -> Result<String, String> {
         return Err("Invalid tool arguments.".to_string());
     }
     Ok(text.or(content).unwrap_or_default().to_string())
-}
-
-fn request_service(map: &Map<String, Value>) -> Result<HttpService, String> {
-    let host = map
-        .get("targetHostname")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Invalid tool arguments.".to_string())?;
-    let port = map
-        .get("targetPort")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| "Invalid tool arguments.".to_string())?;
-    let secure = map
-        .get("usesHttps")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| "Invalid tool arguments.".to_string())?;
-    if host.trim().is_empty()
-        || host.contains(['/', '\\', ' ', '\r', '\n'])
-        || !(1..=65535).contains(&port)
-    {
-        return Err("Invalid tool arguments.".to_string());
-    }
-    Ok(HttpService::new(host, port as u16, secure))
-}
-
-fn is_tchar(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'a'..=b'z'
-    )
-}
-
-fn build_http2_raw(
-    map: &Map<String, Value>,
-    service: &HttpService,
-    relaxed_token: bool,
-) -> Result<Vec<u8>, String> {
-    let mut pseudo = string_map(map.get("pseudoHeaders"))?;
-    let headers = string_map(map.get("headers"))?;
-    let body = map
-        .get("requestBody")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Invalid tool arguments.".to_string())?;
-    let method = take_pseudo(&mut pseudo, "method", relaxed_token)?;
-    let path = take_pseudo(&mut pseudo, "path", relaxed_token)?;
-    let scheme = take_pseudo(&mut pseudo, "scheme", relaxed_token)?;
-    let authority = take_pseudo(&mut pseudo, "authority", relaxed_token)?;
-    if relaxed_token && !pseudo.is_empty() {
-        return Err("Invalid tool arguments.".to_string());
-    }
-    let Some(method) = method else {
-        return Err("Invalid tool arguments.".to_string());
-    };
-    let Some(path) = path else {
-        return Err("Invalid tool arguments.".to_string());
-    };
-    let method_ok = if relaxed_token {
-        !method.trim().is_empty() && !method.chars().any(|c| c.is_whitespace() || c.is_control())
-    } else {
-        !method.is_empty() && method.bytes().all(is_tchar)
-    };
-    let path_ok = !path.trim().is_empty()
-        && (path.starts_with('/') || path == "*")
-        && !path.contains('#')
-        && !path.bytes().any(|b| b <= 32 || b == 127);
-    if !method_ok || !path_ok {
-        return Err("Invalid tool arguments.".to_string());
-    }
-    if let Some(ref s) = scheme {
-        if !s.eq_ignore_ascii_case(service.protocol()) {
-            return Err("HTTP/2 scheme must match the target TLS setting.".to_string());
-        }
-    }
-    let expected_authority = if service.is_default_port() {
-        service.host().to_string()
-    } else {
-        format!("{}:{}", service.host(), service.port())
-    };
-    if let Some(ref auth) = authority {
-        if !auth.eq_ignore_ascii_case(&expected_authority) {
-            return Err("HTTP/2 :authority must match targetHostname and targetPort.".to_string());
-        }
-    }
-
-    let mut raw = format!("{method} {path} HTTP/1.1\r\n");
-    if relaxed_token {
-        raw.push_str(&format!("Host: {expected_authority}\r\n"));
-    }
-    for (key, value) in headers {
-        let key_ok = if relaxed_token {
-            !key.trim().is_empty()
-                && !key
-                    .chars()
-                    .any(|c| c.is_whitespace() || c == ':' || c.is_control())
-        } else {
-            !key.is_empty() && key.bytes().all(is_tchar)
-        };
-        if !key_ok || value.contains(['\r', '\n']) {
-            return Err("Invalid tool arguments.".to_string());
-        }
-        if relaxed_token && key.eq_ignore_ascii_case("host") {
-            if !value.eq_ignore_ascii_case(&expected_authority) {
-                return Err("Invalid tool arguments.".to_string());
-            }
-            continue;
-        }
-        raw.push_str(&format!("{key}: {value}\r\n"));
-    }
-    raw.push_str("\r\n");
-    raw.push_str(body);
-    Ok(raw.into_bytes())
-}
-
-fn string_map(val: Option<&Value>) -> Result<Vec<(String, String)>, String> {
-    let obj = val
-        .and_then(Value::as_object)
-        .ok_or_else(|| "Invalid tool arguments.".to_string())?;
-    let mut out = Vec::with_capacity(obj.len());
-    for (k, v) in obj {
-        let s = v
-            .as_str()
-            .ok_or_else(|| "Invalid tool arguments.".to_string())?;
-        out.push((k.clone(), s.to_string()));
-    }
-    Ok(out)
-}
-
-fn take_pseudo(
-    pseudo: &mut Vec<(String, String)>,
-    name: &str,
-    strict_unique: bool,
-) -> Result<Option<String>, String> {
-    let colon = format!(":{name}");
-    let idx_short = pseudo.iter().position(|(k, _)| k == name);
-    let idx_full = pseudo.iter().position(|(k, _)| k == &colon);
-    if strict_unique && idx_short.is_some() && idx_full.is_some() {
-        return Err("Invalid tool arguments.".to_string());
-    }
-    let full = idx_full.map(|i| pseudo.remove(i).1);
-    let short = pseudo
-        .iter()
-        .position(|(k, _)| k == name)
-        .map(|i| pseudo.remove(i).1);
-    Ok(full.or(short))
 }
 
 fn form_url_encode(input: &str) -> String {
@@ -2961,8 +2772,10 @@ mod tests {
             let reply = server.dispatch(&req, &HashMap::new());
             serde_json::from_str::<Value>(&reply.body.unwrap()).unwrap()["result"].take()
         };
+        assert_eq!(call("search_http_proxy", json!({}))["isError"], true);
+        assert_eq!(call("search_websocket_proxy", json!({}))["isError"], true);
         assert_eq!(call("get_http_traffics", json!({}))["isError"], true);
-        assert_eq!(call("get_websocket_traffics", json!({}))["isError"], true);
+        assert_eq!(call("send_http1_request", json!({}))["isError"], true);
         assert_eq!(call("get_organizer_items", json!({}))["isError"], true);
         assert_eq!(
             call("set_project_options", json!({"logOutOfScope": true}))["isError"],
@@ -3058,5 +2871,93 @@ mod tests {
         assert_eq!(ctx.store.lock().unwrap().all().len(), 1);
         assert_eq!(ctx.ws_store.lock().unwrap().all().len(), 1);
         assert_eq!(ctx.issues().len(), 1);
+    }
+
+    #[test]
+    fn agent_tools_replace_overlapping_mcp_tools_and_are_callable() {
+        let mut project = crate::Project::from_har(
+            br#"{"log":{"entries":[{"request":{"method":"GET","url":"https://app.example/api/ping"},"response":{"status":200,"content":{"text":"pong"}}}]}}"#,
+        )
+        .unwrap();
+        project.entries[0].frames.push(crate::core::WebSocketFrame {
+            direction: "send".into(),
+            opcode: 1,
+            data: "hello-ws".into(),
+            ..Default::default()
+        });
+        let ctx = Arc::new(SuiteContext::new(Arc::default()).unwrap());
+        hydrate_context_from_project(&ctx, &project);
+        let server = McpServer::new_offline(ctx, Arc::new(DefaultMcpBridge));
+
+        let list_req = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string();
+        let list_body = server.dispatch(&list_req, &HashMap::new()).body.unwrap();
+        let tools = serde_json::from_str::<Value>(&list_body).unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let names: std::collections::HashSet<&str> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+
+        // Kibo Agent tools are exposed in MCP.
+        for expected in [
+            "save_memory",
+            "read_memory",
+            "find_memory",
+            "save_web_memory",
+            "fetch_web_assets",
+            "read_web_memory",
+            "find_web_memory",
+            "search_http_proxy",
+            "search_websocket_proxy",
+            "get_http_full",
+            "get_websocket_full",
+            "set_http_to_repeater",
+            "edit_repeater_request",
+            "send_repeater_http",
+            "set_http_to_intruder",
+            "configure_intruder",
+            "test_endpoint",
+        ] {
+            assert!(names.contains(expected), "missing agent tool {expected}");
+        }
+        // Overlapping legacy MCP duplicates are removed.
+        for removed in [
+            "get_http_traffics",
+            "get_proxy_http_history",
+            "get_proxy_http_history_regex",
+            "get_websocket_traffics",
+            "get_http_traffic",
+            "get_websocket_traffic",
+            "create_repeater",
+            "create_repeater_tab",
+            "create_repeater_tab_http2",
+            "send_to_intruder",
+            "send_http1_request",
+            "send_http2_request",
+        ] {
+            assert!(!names.contains(removed), "duplicate tool {removed} should be removed");
+        }
+
+        // Calling Agent tools via MCP executes cleanly.
+        let search_req = json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"search_http_proxy","arguments":{"query":"ping"}}
+        })
+        .to_string();
+        let search_body = server.dispatch(&search_req, &HashMap::new()).body.unwrap();
+        let search_res = &serde_json::from_str::<Value>(&search_body).unwrap()["result"]["structuredContent"];
+        assert_eq!(search_res["total"], 1);
+        assert_eq!(search_res["entries"][0]["id"], 1);
+
+        let full_req = json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"get_http_full","arguments":{"id":1}}
+        })
+        .to_string();
+        let full_body = server.dispatch(&full_req, &HashMap::new()).body.unwrap();
+        let full_res = &serde_json::from_str::<Value>(&full_body).unwrap()["result"]["structuredContent"];
+        assert_eq!(full_res["status"], 200);
     }
 }

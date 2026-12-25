@@ -519,6 +519,131 @@ impl App {
                 session.tool_budget.max_rounds(),
             );
         }
+        self.dispatch_agent_tool_unchecked(session_idx, call)
+    }
+
+    /// Execute a Kibo Agent tool call queued by the local MCP server without
+    /// mutating chat session phase guards or workflow state.
+    pub(crate) fn execute_mcp_agent_tool(
+        &mut self,
+        pending: crate::tools::mcp::bridge::PendingAgentToolCall,
+    ) -> Task<M> {
+        let call_id = self.tools.mcp.alloc_agent_call_id();
+        let req = ToolCallRequest {
+            id: call_id.clone(),
+            name: pending.name.clone(),
+            arguments: pending.arguments.clone(),
+        };
+        let mut all_specs: Vec<kibo::agents::tools::ToolSpec> =
+            kibo::agents::tools::all_tool_specs().to_vec();
+        all_specs.push(kibo::agents::tools::test_endpoint_tool_spec().clone());
+        if let Err(err) = kibo::agents::tools::validate_tool_call_against_registry(&req, &all_specs)
+        {
+            let _ = pending.reply.send(Err(err));
+            return Task::none();
+        }
+        if req.name == "test_endpoint" {
+            let snap = SubagentSnapshot {
+                project: Arc::new(self.project.clone()),
+                project_name: self.name.clone(),
+                web_memory_dir: self.web_memory_dir().ok(),
+                target_memory_dir: self.target_memory_dir().ok(),
+                library: std::sync::Mutex::new(
+                    self.chat
+                        .sessions
+                        .get(self.chat.index)
+                        .map(|s| s.record.library.clone())
+                        .unwrap_or_default(),
+                ),
+                intruder_tabs: self.tool_list_intruder_tabs().unwrap_or_else(|_| json!({})),
+                intruder_attacks: self
+                    .tool_list_intruder_attacks()
+                    .unwrap_or_else(|_| json!({})),
+                allow_memory_write: true,
+                allow_network_test: true,
+                allow_out_of_scope: false,
+                api_key: None,
+                active_requests_budget: Arc::new(std::sync::atomic::AtomicUsize::new(10)),
+                active_requests_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            };
+            let args = req.arguments.clone();
+            let cid = call_id.clone();
+            self.tools
+                .mcp
+                .register_pending_agent_reply(call_id, pending.reply);
+            return Task::perform(
+                async move {
+                    let res = kibo::core::resource_pool::spawn_blocking_managed(
+                        kibo::core::resource_pool::ThreadClass::Io,
+                        "mcp-test-endpoint",
+                        move || execute_subagent_test_endpoint(&snap, &args),
+                    )
+                    .await;
+                    let result = match res {
+                        Ok((true, body)) => serde_json::from_str::<Value>(&body)
+                            .map(AsyncToolPayload::Json)
+                            .map_err(|e| format!("Invalid test_endpoint JSON: {e}")),
+                        Ok((false, body)) => {
+                            let err = serde_json::from_str::<Value>(&body)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("error").and_then(Value::as_str).map(str::to_owned)
+                                })
+                                .unwrap_or(body);
+                            Err(err)
+                        }
+                        Err(err) => Err(format!("test_endpoint worker failed: {err}")),
+                    };
+                    AsyncToolOutcome {
+                        call_id: cid,
+                        tool_name: "test_endpoint".into(),
+                        result,
+                    }
+                },
+                |outcome| super::msg(super::Action::ToolDone(outcome)),
+            );
+        }
+        let session_idx = self.chat.index;
+        match self.dispatch_agent_tool_unchecked(session_idx, &req) {
+            ToolDispatch::Ready { item, ui_task } => {
+                let parsed = if item.ok {
+                    serde_json::from_str::<Value>(&item.content)
+                        .map_err(|e| format!("Invalid tool JSON: {e}"))
+                } else {
+                    let err = serde_json::from_str::<Value>(&item.content)
+                        .ok()
+                        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+                        .unwrap_or(item.content);
+                    Err(err)
+                };
+                let _ = pending.reply.send(parsed);
+                ui_task.unwrap_or_else(Task::none)
+            }
+            ToolDispatch::Pending { task, ui_task } => {
+                self.tools
+                    .mcp
+                    .register_pending_agent_reply(call_id, pending.reply);
+                if let Some(ui) = ui_task {
+                    Task::batch([ui, task])
+                } else {
+                    task
+                }
+            }
+            ToolDispatch::AwaitEngine { wait, ui_task } => {
+                self.tools
+                    .mcp
+                    .register_pending_agent_reply(call_id, pending.reply);
+                self.chat.engine_waits.push(wait);
+                ui_task.unwrap_or_else(Task::none)
+            }
+        }
+    }
+
+    fn dispatch_agent_tool_unchecked(
+        &mut self,
+        session_idx: usize,
+        call: &ToolCallRequest,
+    ) -> ToolDispatch {
         let sync_ui_task = if Self::tool_needs_live_workspace_sync(&call.name) {
             self.sync_live_workspace_for_agent()
         } else {

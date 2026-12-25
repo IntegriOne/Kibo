@@ -24,10 +24,14 @@ use kibo::{
         settings::RepeaterSettings,
     },
 };
+use serde_json::Value;
+use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, Ordering},
+    mpsc,
 };
+use std::time::Duration;
 use url::Url;
 
 const MCP_CONNECT_TIMEOUT_MS: u64 = 10_000;
@@ -38,6 +42,12 @@ pub struct CollaboratorBridgeState {
     pub server: String,
     pub correlation_id: String,
     pub interactions: Vec<Interaction>,
+}
+
+pub struct PendingAgentToolCall {
+    pub name: String,
+    pub arguments: Value,
+    pub reply: mpsc::Sender<Result<Value, String>>,
 }
 
 #[allow(dead_code)]
@@ -55,6 +65,7 @@ pub struct DesktopMcpBridge {
     pending_editor_text: Arc<Mutex<Option<String>>>,
     organizer: Arc<RwLock<Vec<OrganizerItem>>>,
     collaborator: Arc<RwLock<Option<CollaboratorBridgeState>>>,
+    pending_agent_calls: Arc<Mutex<VecDeque<PendingAgentToolCall>>>,
 }
 
 #[allow(dead_code)]
@@ -74,6 +85,7 @@ impl DesktopMcpBridge {
             pending_editor_text: Arc::new(Mutex::new(None)),
             organizer: Arc::new(RwLock::new(Vec::new())),
             collaborator: Arc::new(RwLock::new(None)),
+            pending_agent_calls: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -136,6 +148,13 @@ impl DesktopMcpBridge {
 
     pub fn take_pending_editor_text(&self) -> Option<String> {
         self.pending_editor_text.lock().ok()?.take()
+    }
+
+    pub fn drain_pending_agent_calls(&self) -> Vec<PendingAgentToolCall> {
+        self.pending_agent_calls
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
     }
 
     pub fn context(&self) -> &Arc<SuiteContext> {
@@ -285,6 +304,37 @@ impl McpBridge for DesktopMcpBridge {
 
     fn organizer_items(&self) -> Option<Vec<OrganizerItem>> {
         self.organizer.read().ok().map(|v| v.clone())
+    }
+
+    fn call_agent_tool(&self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
+        let is_active_network = kibo::agents::tools::find_tool_spec(name)
+            .map(|s| s.risk == kibo::agents::tools::RiskTier::NetworkActive)
+            .unwrap_or(name == "test_endpoint");
+        if is_active_network && !self.allow_active_http() {
+            return Some(Err(
+                "MCP_HTTP_DISABLED: enable active HTTP tools in the MCP tab first.".to_string(),
+            ));
+        }
+        let (tx, rx) = mpsc::channel();
+        {
+            let Ok(mut q) = self.pending_agent_calls.lock() else {
+                return Some(Err("MCP bridge queue lock poisoned.".to_string()));
+            };
+            q.push_back(PendingAgentToolCall {
+                name: name.to_owned(),
+                arguments: arguments.clone(),
+                reply: tx,
+            });
+        }
+        match rx.recv_timeout(Duration::from_secs(90)) {
+            Ok(res) => Some(res),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Some(Err(format!("Agent tool '{name}' timed out waiting for Kibo UI.")))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Some(Err(format!("Kibo desktop session closed before '{name}' completed.")))
+            }
+        }
     }
 }
 

@@ -3010,6 +3010,25 @@ impl App {
                 if outcome.call_id.starts_with(memory_console::MANUAL_CALL_PREFIX) {
                     return self.finish_manual_memory_tool(outcome);
                 }
+                if let Some(reply) = self.tools.mcp.take_pending_agent_reply(&outcome.call_id) {
+                    let (item, ui_task) = self.finalize_async_tool(outcome);
+                    let parsed = if item.ok {
+                        serde_json::from_str::<serde_json::Value>(&item.content)
+                            .map_err(|e| format!("Invalid tool JSON: {e}"))
+                    } else {
+                        let err = serde_json::from_str::<serde_json::Value>(&item.content)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("error")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or(item.content);
+                        Err(err)
+                    };
+                    let _ = reply.send(parsed);
+                    return ui_task;
+                }
                 let target_call = outcome.call_id.clone();
                 let Some(si) = self.chat.sessions.iter().position(|s| {
                     s.pending_tools

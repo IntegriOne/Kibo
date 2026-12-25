@@ -1089,6 +1089,7 @@ struct NativeRunner<'a> {
     seen_forms: HashSet<String>,
     forms: Vec<DiscoveredForm>,
     seen_issue_keys: HashSet<String>,
+    technologies: std::sync::Mutex<BTreeMap<String, super::checks::fingerprint::Technology>>,
     skipped_urls: HashMap<&'static str, Vec<String>>,
     issues_found: usize,
     requests_sent: usize,
@@ -1145,6 +1146,7 @@ impl<'a> NativeRunner<'a> {
             seen_forms: HashSet::new(),
             forms: Vec::new(),
             seen_issue_keys: HashSet::new(),
+            technologies: std::sync::Mutex::new(BTreeMap::new()),
             skipped_urls: HashMap::new(),
             issues_found: 0,
             requests_sent: 0,
@@ -1383,6 +1385,7 @@ impl<'a> NativeRunner<'a> {
             self.config.mode,
             ScanMode::CrawlAndAudit | ScanMode::ActiveAuditOnly
         ) {
+            self.run_sensitive_file_probe();
             self.run_active_audit();
         }
 
@@ -1455,6 +1458,7 @@ impl<'a> NativeRunner<'a> {
             seen_forms: HashSet<String>,
             forms: Vec<DiscoveredForm>,
             seen_issue_keys: HashSet<String>,
+            technologies: std::sync::Mutex<BTreeMap<String, super::checks::fingerprint::Technology>>,
             skipped_urls: HashMap<&'static str, Vec<String>>,
             issues_found: usize,
             active_workers: usize,
@@ -1495,6 +1499,7 @@ impl<'a> NativeRunner<'a> {
             seen_forms: std::mem::take(&mut self.seen_forms),
             forms: std::mem::take(&mut self.forms),
             seen_issue_keys: std::mem::take(&mut self.seen_issue_keys),
+            technologies: std::mem::take(&mut self.technologies),
             skipped_urls: std::mem::take(&mut self.skipped_urls),
             issues_found: self.issues_found,
             active_workers: 0,
@@ -1836,6 +1841,20 @@ impl<'a> NativeRunner<'a> {
                                     &resp,
                                     &body_text,
                                 ));
+                                {
+                                    let mut known = guard
+                                        .technologies
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    page_issues.extend(technology_issues(
+                                        &final_url,
+                                        &service,
+                                        &req,
+                                        &resp,
+                                        &body_text,
+                                        &mut known,
+                                    ));
+                                }
                                 let fresh: Vec<Issue> = page_issues
                                     .into_iter()
                                     .filter(|i| guard.seen_issue_keys.insert(i.dedupe_key()))
@@ -2036,6 +2055,7 @@ impl<'a> NativeRunner<'a> {
         self.seen_forms = final_state.seen_forms;
         self.forms = final_state.forms;
         self.seen_issue_keys = final_state.seen_issue_keys;
+        self.technologies = final_state.technologies;
         self.skipped_urls = final_state.skipped_urls;
         self.issues_found = final_state.issues_found;
         self.requests_sent = requests_sent.load(Ordering::Relaxed);
@@ -2350,6 +2370,7 @@ impl<'a> NativeRunner<'a> {
         let resp_text = resp.raw_utf8_lossy();
         let mut found_issues = passive_issues_for(url, service, req, resp, &resp_text);
         found_issues.extend(scan_secrets_for_response(url, service, req, resp, body));
+        found_issues.extend(technology_issues(url, service, req, resp, body, &mut self.technologies.lock().unwrap_or_else(|e| e.into_inner())));
         let fresh: Vec<Issue> = found_issues
             .into_iter()
             .filter(|i| seen_issue_keys.insert(i.dedupe_key()))
@@ -2544,6 +2565,14 @@ impl<'a> NativeRunner<'a> {
         passive.extend(scan_secrets_for_response(
             &final_url, &service, &req, &resp, &body_text,
         ));
+        passive.extend(technology_issues(
+            &final_url,
+            &service,
+            &req,
+            &resp,
+            &body_text,
+            &mut self.technologies.lock().unwrap_or_else(|e| e.into_inner()),
+        ));
         self.emit_issues(passive);
 
         Some((resp, body_text, final_str))
@@ -2557,6 +2586,92 @@ impl<'a> NativeRunner<'a> {
         if !fresh.is_empty() {
             self.issues_found += fresh.len();
             let _ = self.tx.send(ScanUpdate::Issues(fresh));
+        }
+    }
+
+    /// Low-volume sensitive-file probe: ~25 well-known paths on the scan
+    /// origin, GET only, each finding requiring a distinctive content marker.
+    fn run_sensitive_file_probe(&mut self) {
+        let custom_ua = self.scan_cfg.options().user_agent.trim().to_owned();
+        let timeouts = timeouts_for_secs(self.scan_cfg.options().crawl_timeout_secs);
+        let base = format!("{}/", self.scope.origin.trim_end_matches('/'));
+        self.log("Probing a small list of common sensitive file and debug panel paths...");
+        for path in super::checks::exposure::SENSITIVE_PATHS {
+            if self.cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let url_str = format!("{base}{path}");
+            if !self.scope.allows(&url_str) {
+                continue;
+            }
+            if !self.wait_if_paused(ScanPhase::Auditing, 1) {
+                return;
+            }
+            let Ok(url) = Url::parse(&url_str) else {
+                continue;
+            };
+            self.requests_sent += 1;
+            let started = Instant::now();
+            let Ok((sent_url, service, req, resp, ip)) = send_http_with_options(
+                self.config,
+                &custom_ua,
+                timeouts,
+                &self.scope,
+                &self.pacer,
+                Some(self.cancelled),
+                url,
+                "GET",
+                None,
+                None,
+                &[],
+                &HashSet::new(),
+                false,
+            ) else {
+                continue;
+            };
+            let body = String::from_utf8_lossy(resp.body()).into_owned();
+            let content_type = resp.header("Content-Type").unwrap_or_default();
+            let Some(finding) = super::checks::exposure::sensitive_file_finding(
+                path,
+                resp.status_code(),
+                &content_type,
+                &body,
+            ) else {
+                continue;
+            };
+            if let Some(entry) = make_entry(
+                &mut self.seq,
+                self.run_id,
+                "Rust active scan",
+                &req,
+                &resp,
+                sent_url.as_str(),
+                &ip,
+                started.elapsed().as_secs_f64() * 1000.0,
+            ) {
+                let _ = self.tx.send(ScanUpdate::Entries(vec![entry]));
+            }
+            let mut d = Issue::builder(finding.title.clone());
+            d.severity = finding.severity;
+            d.confidence = finding.confidence;
+            d.service = Some(service);
+            d.path = path_with_query(&sent_url);
+            d.dedupe = Dedupe::Site;
+            d.detail = format!(
+                "Probing `{}` on the scan origin returned HTTP 200 with a distinctive marker ({}).",
+                finding.path, finding.evidence
+            );
+            d.remediation = "Remove or restrict access to sensitive, backup, and debug files at the web server level.".to_owned();
+            d.evidence = finding.evidence.clone();
+            d.cwe = finding.cwe;
+            d.wasc = 15;
+            d.request = Some(req);
+            d.response = Some(resp);
+            let mut issue = d.build();
+            issue.set_source("Rust active scan");
+            self.issues_found += 1;
+            self.log(format!("Found exposed sensitive path: {}", finding.path));
+            let _ = self.tx.send(ScanUpdate::Issues(vec![issue]));
         }
     }
 
@@ -4414,10 +4529,68 @@ fn passive_issues_for(
         );
     }
 
+    // 5. HTML body reviews: mixed content, password transport/autocomplete,
+    //    missing SRI, exposed source maps, email leakage.
+    let page_host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    for finding in super::checks::body_audit::audit_body(https, &page_host, &body) {
+        push_passive(
+            &mut out,
+            &format!("Passive: {}", finding.title),
+            finding.severity,
+            finding.confidence,
+            finding.cwe,
+            15,
+            finding.detail,
+            finding.evidence,
+            finding.remediation,
+        );
+    }
+
     out
 }
 
 pub use super::checks::secrets::{SecretMatch, find_secrets_in_text, should_scan_for_secrets};
+
+/// Fingerprints technologies from a crawled response, stores each new one in
+/// `known`, and emits one Information issue per newly discovered technology.
+fn technology_issues(
+    url: &Url,
+    service: &HttpService,
+    req: &HttpMessage,
+    resp: &HttpMessage,
+    body: &str,
+    known: &mut BTreeMap<String, super::checks::fingerprint::Technology>,
+) -> Vec<Issue> {
+    let mut out = Vec::new();
+    for tech in super::checks::fingerprint::detect_technologies(resp, body) {
+        let key = tech.name.to_ascii_lowercase();
+        if known.contains_key(&key) {
+            continue;
+        }
+        known.insert(key, tech.clone());
+        let path = path_with_query(url);
+        let mut d = Issue::builder(format!("Technology detected: {}", tech.name));
+        d.severity = Severity::Information;
+        d.confidence = Confidence::Certain;
+        d.service = Some(service.clone());
+        d.path = path.clone();
+        d.dedupe = Dedupe::Site;
+        d.detail = format!(
+            "Fingerprint classified this target as {} based on {} at {}.",
+            tech.name, tech.category, path
+        );
+        d.remediation = "Keep framework and library versions patched and limit version disclosure to reduce targeted-attack surface.".to_owned();
+        d.evidence = tech.evidence.clone();
+        d.cwe = 200;
+        d.wasc = 13;
+        d.request = Some(req.clone());
+        d.response = Some(resp.clone());
+        let mut issue = d.build();
+        issue.set_source("Rust fingerprinter");
+        out.push(issue);
+    }
+    out
+}
 
 fn scan_secrets_for_response(
     url: &Url,
@@ -7050,6 +7223,114 @@ mod tests {
                 .any(|i| i.details().title == "Open redirection" && i.details().cwe == 601)
         );
         assert!(issues.iter().any(|i| i.source() == "Rust passive audit"));
+    }
+
+    #[test]
+    fn sensitive_file_probe_and_fingerprinter_report_exposure_and_technologies() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = thread::spawn(move || {
+            drop(listener.set_nonblocking(true));
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                drop(conn.set_nonblocking(false));
+                let mut buf = [0u8; 4096];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let target = first.split_whitespace().nth(1).unwrap_or("/");
+
+                let (status, ctype, body) = if target == "/" {
+                    (
+                        "200 OK",
+                        "text/html",
+                        r#"<html><head><meta name="generator" content="WordPress 6.4"></head>
+<body><a href="/about">About</a><!-- admin: ops@corp.example --></body></html>"#
+                            .to_owned(),
+                    )
+                } else if target == "/.env" {
+                    (
+                        "200 OK",
+                        "text/plain",
+                        "APP_KEY=live_secret_value\nDB_HOST=internal.db\nDB_PASSWORD=hunter2\n".to_owned(),
+                    )
+                } else {
+                    ("404 Not Found", "text/plain", "not found".to_owned())
+                };
+
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = conn.write_all(reply.as_bytes());
+            }
+        });
+
+        let mut cfg =
+            LiveScanConfig::new(format!("http://127.0.0.1:{port}/"), ScanMode::CrawlAndAudit);
+        cfg.poll_interval = Duration::from_millis(5);
+        let handle = LiveScanHandle::start(cfg).unwrap();
+
+        let mut entries = Vec::new();
+        let mut issues = Vec::new();
+        let mut final_phase = None;
+        for ev in &handle.receiver {
+            match ev {
+                ScanUpdate::Entries(batch) => entries.extend(batch),
+                ScanUpdate::Issues(batch) => issues.extend(batch),
+                ScanUpdate::Done(phase) => {
+                    final_phase = Some(phase);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        handle.join();
+        stop.store(true, Ordering::Release);
+        drop(srv.join());
+
+        assert_eq!(final_phase, Some(ScanPhase::Finished));
+
+        // Sensitive-file probe: /.env returned real assignments -> High finding;
+        // every other probed path 404s and stays silent.
+        assert!(
+            entries.iter().any(|e| e.url.path() == "/.env"),
+            "the probe must have requested /.env"
+        );
+        let env_issue = issues.iter().find(|i| i.details().title.contains(".env"));
+        assert!(
+            env_issue.is_some(),
+            "no .env exposure issue among: {:?}",
+            issues
+                .iter()
+                .map(|i| i.details().title.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(env_issue.unwrap().details().severity, Severity::High);
+        assert_eq!(env_issue.unwrap().details().cwe, 538);
+        assert!(
+            !issues.iter().any(|i| i.details().title.contains("backup.zip")),
+            "404 paths must stay silent"
+        );
+
+        // Fingerprinter: generator meta -> WordPress; comment email -> passive finding.
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.source() == "Rust fingerprinter"
+                    && i.details().title == "Technology detected: WordPress 6.4")
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.details().title.contains("Email address"))
+        );
     }
 
     #[test]

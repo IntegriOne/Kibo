@@ -10,7 +10,8 @@ use kibo::{
     },
     organizer::organizer_item::OrganizerItem,
 };
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, mpsc};
 
 const DEFAULT_PORT: u16 = 9877;
 
@@ -44,6 +45,7 @@ pub enum Event {
     AllowOrganizer(bool),
     AllowConfigEdit(bool),
     AutoApproveTargets(String),
+    PollAgentCalls,
 }
 
 pub struct Panel {
@@ -62,6 +64,8 @@ pub struct Panel {
     cached_scope: Scope,
     cached_proxies: Vec<UpstreamProxy>,
     cached_organizer: Vec<OrganizerItem>,
+    pending_agent_replies: HashMap<String, mpsc::Sender<Result<serde_json::Value, String>>>,
+    next_agent_call_id: u64,
 }
 
 impl Default for Panel {
@@ -82,6 +86,8 @@ impl Default for Panel {
             cached_scope: Scope::default(),
             cached_proxies: Vec::new(),
             cached_organizer: Vec::new(),
+            pending_agent_replies: HashMap::new(),
+            next_agent_call_id: 1,
         }
     }
 }
@@ -114,7 +120,10 @@ impl Panel {
     }
 
     pub fn subscription(&self, visible: bool) -> Subscription<M> {
-        if visible && self.server.is_some() {
+        if self.server.is_some() && self.bridge.is_some() {
+            iced::time::every(std::time::Duration::from_millis(50))
+                .map(|_| M::Mcp(Event::PollAgentCalls))
+        } else if visible && self.server.is_some() {
             iced::time::every(std::time::Duration::from_millis(500)).map(|_| M::Ignore)
         } else {
             Subscription::none()
@@ -154,6 +163,34 @@ impl Panel {
     #[allow(dead_code)]
     pub fn take_pending_editor_text(&self) -> Option<String> {
         self.bridge.as_ref()?.take_pending_editor_text()
+    }
+
+    pub fn drain_pending_agent_calls(&self) -> Vec<bridge::PendingAgentToolCall> {
+        self.bridge
+            .as_ref()
+            .map(|b| b.drain_pending_agent_calls())
+            .unwrap_or_default()
+    }
+
+    pub fn alloc_agent_call_id(&mut self) -> String {
+        let id = self.next_agent_call_id;
+        self.next_agent_call_id = self.next_agent_call_id.saturating_add(1);
+        format!("mcp-{id}")
+    }
+
+    pub fn register_pending_agent_reply(
+        &mut self,
+        call_id: String,
+        reply: mpsc::Sender<Result<serde_json::Value, String>>,
+    ) {
+        self.pending_agent_replies.insert(call_id, reply);
+    }
+
+    pub fn take_pending_agent_reply(
+        &mut self,
+        call_id: &str,
+    ) -> Option<mpsc::Sender<Result<serde_json::Value, String>>> {
+        self.pending_agent_replies.remove(call_id)
     }
 
     fn apply_policy_live(&self) {
@@ -515,13 +552,13 @@ mod tests {
         let mut app = App::default();
         app.go(Tab::Mcp, 0);
         app.tools.mcp.start(0);
-        app.height = 2400. * app.zoom;
+        app.height = 4200. * app.zoom;
         let view = TestLayout::window(&app, app.main_window);
         assert!(view.has_exact("Running"));
         assert!(view.has_exact("Copy endpoint"));
         assert!(!view.has_exact("Copy access token"));
         assert!(view.has_exact(&format!("Tools ({})", TOOLS.len())));
-        for tool in TOOLS {
+        for tool in TOOLS.iter() {
             assert!(view.has_exact(tool.name), "missing {}", tool.name);
         }
         for (width, height) in [(360., 460.), (1280., 720.)] {
@@ -674,7 +711,8 @@ mod tests {
         };
         let list = call("tools/list", json!({}));
         assert_eq!(list["tools"].as_array().unwrap().len(), TOOLS.len());
-        // Least privilege default: HTTP history denied until toggled on.
+        // Least privilege default: HTTP history (now via Agent's search_http_proxy)
+        // is denied until toggled on, and removed duplicates return an error.
         assert_eq!(
             call(
                 "tools/call",
@@ -682,14 +720,53 @@ mod tests {
             )["isError"],
             true
         );
-        let _ = panel.update(Event::AllowHttpHistory(true));
-        assert!(
+        assert_eq!(
             call(
                 "tools/call",
-                json!({"name":"get_http_traffics","arguments":{}})
-            )["isError"]
-                .is_null()
+                json!({"name":"search_http_proxy","arguments":{}})
+            )["isError"],
+            true
         );
+        let _ = panel.update(Event::AllowHttpHistory(true));
+        let token_bg = token.clone();
+        let handle = std::thread::spawn(move || {
+            let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let body = json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"search_http_proxy","arguments":{"query":"example"}}
+            })
+            .to_string();
+            let raw = format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {token_bg}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(raw.as_bytes()).unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            let reply_body = response.split_once("\r\n\r\n").unwrap().1;
+            serde_json::from_str::<Value>(reply_body).unwrap()["result"].take()
+        });
+        let mut app = App::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let calls = panel.drain_pending_agent_calls();
+            if !calls.is_empty() {
+                for pending in calls {
+                    let _ = app.execute_mcp_agent_tool(pending);
+                }
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for bridged MCP agent tool call"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let res = handle.join().unwrap();
+        assert!(res["isError"].is_null(), "unexpected MCP error: {res}");
         let _ = panel.update(Event::Toggle);
     }
 }

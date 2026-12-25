@@ -731,6 +731,10 @@ pub fn subagent_tool_specs(allow_memory_write: bool, allow_network_test: bool) -
     specs
 }
 
+pub fn test_endpoint_tool_spec() -> &'static ToolSpec {
+    &SUBAGENT_TEST_ENDPOINT_SPEC
+}
+
 pub fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
     TOOL_SPECS.iter().find(|spec| spec.name == name)
 }

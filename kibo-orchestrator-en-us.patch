@@ -1,631 +1,1379 @@
-diff --git a/src/iced_ui/chat/view.rs b/src/iced_ui/chat/view.rs
-index fd97635..ea6b777 100644
---- a/src/iced_ui/chat/view.rs
-+++ b/src/iced_ui/chat/view.rs
-@@ -476,32 +476,291 @@ fn tools_block<'a>(
-     col.width(Fill).into()
+diff --git a/src/core/mod.rs b/src/core/mod.rs
+index 6ee0382..231f860 100644
+--- a/src/core/mod.rs
++++ b/src/core/mod.rs
+@@ -137,8 +137,73 @@ pub struct HistoryColumn {
+     pub source: Option<String>,
  }
  
--/// Wraps the active session entry inside a `SELECTED` box with compact vertical
--/// icon-only actions (`Edit`, `Archive`/`Restore`, `Delete`) and hover tooltips.
--fn session_box_with_actions<'a>(entry: View<'a>, archived: bool) -> View<'a> {
--    let icon_btn = |glyph: &'static str, tip: &'static str, action: M| -> View<'a> {
--        iced::widget::tooltip(
--            control(label(glyph).size(12).tone(MUTED), action, CLEAR).padding([1, 4]),
--            paper(label(tip).size(12), HEAD).padding([4, 8]),
--            iced::widget::tooltip::Position::Right,
--        )
--        .into()
-+fn session_shadow(theme: &Theme, elevated: bool, hovered: bool) -> iced::Shadow {
-+    let dark = theme.extended_palette().is_dark;
-+    let base = if dark {
-+        Color::BLACK
-+    } else {
-+        Color::from_rgb8(0x24, 0x1C, 0x16)
-+    };
-+    let (alpha, blur, y) = match (elevated, hovered) {
-+        (true, true) => (if dark { 0.48 } else { 0.14 }, 13.0, 3.0),
-+        (true, false) => (if dark { 0.38 } else { 0.10 }, 10.0, 2.0),
-+        (false, true) => (if dark { 0.36 } else { 0.10 }, 7.0, 2.0),
-+        (false, false) => (if dark { 0.24 } else { 0.06 }, 4.0, 1.0),
-+    };
-+    iced::Shadow {
-+        color: base.scale_alpha(alpha),
-+        offset: iced::Vector::new(0.0, y),
-+        blur_radius: blur,
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum ProjectProfile {
++    #[default]
++    Standard,
++    BugBounty,
++    Pentester,
++    SecurityEngineer,
++}
++
++impl ProjectProfile {
++    pub const ALL: [Self; 4] = [
++        Self::Standard,
++        Self::BugBounty,
++        Self::Pentester,
++        Self::SecurityEngineer,
++    ];
++
++    pub fn is_default(&self) -> bool {
++        *self == Self::Standard
++    }
++
++    pub fn label(self) -> &'static str {
++        match self {
++            Self::Standard => "Standard",
++            Self::BugBounty => "Bug Bounty",
++            Self::Pentester => "Pentester",
++            Self::SecurityEngineer => "Security Engineer",
++        }
++    }
++
++    pub fn description(self) -> &'static str {
++        match self {
++            Self::Standard => "Blank workspace with default proxy and tool settings.",
++            Self::BugBounty => "Pre-seeded Organizer folders (Recon, JS & Assets, Candidates, Submitted) for bounty hunting.",
++            Self::Pentester => "Pre-seeded Organizer folders (Auth, IDOR, Business Logic, Confirmed, Evidence) for engagements.",
++            Self::SecurityEngineer => "Pre-seeded Organizer folders (Regression, API Security, Release Review, Fixed) for AppSec reviews.",
++        }
++    }
++
++    pub fn default_collections(self) -> &'static [&'static str] {
++        match self {
++            Self::Standard => &[],
++            Self::BugBounty => &["Recon", "JS & Assets", "Candidates", "Submitted"],
++            Self::Pentester => &["Auth", "IDOR", "Business Logic", "Confirmed", "Evidence"],
++            Self::SecurityEngineer => &["Regression", "API Security", "Release Review", "Fixed"],
++        }
++    }
++
++    pub fn apply_defaults(self, project: &mut Project) {
++        project.profile = self;
++        for &name in self.default_collections() {
++            if !project
++                .organizer_collections
++                .iter()
++                .any(|existing| existing.eq_ignore_ascii_case(name))
++            {
++                project.organizer_collections.push(name.to_owned());
++            }
++        }
 +    }
 +}
 +
-+fn session_pill_btn<'a>(caption: &'static str, action: M) -> iced::widget::Button<'a, M> {
-+    iced::widget::button(label(caption).size(12.5))
-+        .on_press(action)
-+        .padding([5, 10])
-+        .style(|theme: &Theme, status| {
-+            let hot = matches!(
-+                status,
-+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-+            );
-+            iced::widget::button::Style {
-+                background: Some(surface(theme, if hot { SELECTED } else { WHITE }).into()),
-+                text_color: theme.palette().text,
-+                border: Border::default()
-+                    .rounded(7)
-+                    .width(1)
-+                    .color(surface(theme, LINE)),
-+                shadow: session_shadow(theme, false, hot),
-+                ..Default::default()
-+            }
-+        })
-+}
+ #[derive(Clone, Default, Serialize, Deserialize)]
+ pub struct Project {
++    #[serde(default, skip_serializing_if = "ProjectProfile::is_default")]
++    pub profile: ProjectProfile,
+     pub entries: Vec<Entry>,
+     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+     pub history_columns: Vec<HistoryColumn>,
+@@ -247,6 +312,12 @@ pub struct Project {
+ }
+ 
+ impl Project {
++    pub fn with_profile(profile: ProjectProfile) -> Self {
++        let mut project = Self::default();
++        profile.apply_defaults(&mut project);
++        project
++    }
 +
-+fn session_icon_btn<'a>(
-+    glyph_str: &'static str,
-+    tip: &'static str,
-+    action: M,
-+    danger: bool,
-+) -> View<'a> {
-+    let btn_widget = iced::widget::button(
-+        container(label(glyph_str).size(12).tone(if danger { MUTED } else { INK }))
-+            .width(24)
-+            .height(22)
-+            .center_x(24)
-+            .center_y(22),
-+    )
-+    .on_press(action)
-+    .padding(0)
-+    .style(move |theme: &Theme, status| {
-+        let hot = matches!(
-+            status,
-+            iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-+        );
-+        let dark = theme.extended_palette().is_dark;
-+        let (bg, border_color) = if hot && danger {
-+            let tint = if dark {
-+                Color::from_rgb8(0x4A, 0x24, 0x22)
-+            } else {
-+                Color::from_rgb8(0xFA, 0xE6, 0xE4)
-+            };
-+            let edge = Color::from_rgb8(0xC8, 0x4B, 0x3E).scale_alpha(if dark { 0.65 } else { 0.55 });
-+            (tint, edge)
-+        } else if hot {
-+            (surface(theme, SELECTED), surface(theme, LINE))
-+        } else {
-+            (surface(theme, BG), surface(theme, LINE))
+     // Opening a legacy project alone must not change its saved metadata.
+     pub fn ensure_draft_numbers(&mut self) {
+         let p = self;
+diff --git a/src/iced_ui/files.rs b/src/iced_ui/files.rs
+index 98eeb58..120bcca 100644
+--- a/src/iced_ui/files.rs
++++ b/src/iced_ui/files.rs
+@@ -59,7 +59,7 @@ pub(super) enum ProjectFilePhase {
+ pub(super) enum ProjectLoad {
+     Direct,
+     FromChooser { pause: bool },
+-    Create,
++    Create(kibo::core::ProjectProfile),
+ }
+ 
+ fn save_destination(path: &Path) -> Result<PathBuf> {
+@@ -651,6 +651,11 @@ impl App {
+                 return self.finish_session();
+             }
+         }
++        if let Some(target) = self.projects.pending_switch.take()
++            && (ok || !same_project)
++        {
++            return self.load_disk_project(target, ProjectLoad::Direct);
++        }
+         Task::none()
+     }
+ 
+@@ -690,7 +695,7 @@ impl App {
+     pub(super) fn load_disk_project(&mut self, path: PathBuf, mode: ProjectLoad) -> Task<Message> {
+         self.project_file_phase = ProjectFilePhase::Loading(mode);
+         let defaults = self.settings.interception_defaults();
+-        self.status = if mode == ProjectLoad::Create {
++        self.status = if matches!(mode, ProjectLoad::Create(_)) {
+             "Creating project…"
+         } else {
+             "Opening project…"
+@@ -702,14 +707,12 @@ impl App {
+                     kibo::core::resource_pool::ThreadClass::Io,
+                     "ui-files-open-project",
+                     move || {
+-                    let project = if mode == ProjectLoad::Create {
++                    let project = if let ProjectLoad::Create(profile) = mode {
+                         if path.try_exists().map_err(|err| err.to_string())? {
+                             return Err("That file already exists. Choose another name or open it as an existing project.".into());
+                         }
+-                        let project = Project {
+-                            proxy_interception: Some(defaults),
+-                            ..Project::default()
+-                        };
++                        let mut project = Project::with_profile(profile);
++                        project.proxy_interception = Some(defaults);
+                         project.create(&path).map_err(|err| err.to_string())?;
+                         project
+                     } else {
+@@ -750,7 +753,7 @@ impl App {
+                         return self.finish_project_start(
+                             Arc::unwrap_or_clone(project),
+                             Some(path),
+-                            mode != ProjectLoad::Create,
++                            !matches!(mode, ProjectLoad::Create(_)),
+                             pause,
+                         );
+                     }
+diff --git a/src/iced_ui/main.rs b/src/iced_ui/main.rs
+index 3315559..5ef535e 100644
+--- a/src/iced_ui/main.rs
++++ b/src/iced_ui/main.rs
+@@ -197,6 +197,9 @@ impl App {
+         let mut app = Self::default();
+         app.load_settings();
+         app.tools.mcp.restore(app.settings.store.mcp);
++        if let Some(err) = app.tools.mcp.error_message() {
++            app.status = format!("MCP server error: {err}");
++        }
+         app.init_suite();
+         if let Some(home) = user_home() {
+             kibo::core::debug::keep_errors_on_disk(&home);
+@@ -1531,7 +1534,11 @@ impl App {
+             return self.sequence_action(action);
+         }
+         if let Message::Mcp(event @ tools::mcp::Event::Stopped) = message {
+-            return self.tools.mcp.update(event);
++            let task = self.tools.mcp.update(event);
++            if let Some(err) = self.tools.mcp.error_message() {
++                self.status = format!("MCP server error: {err}");
++            }
++            return task;
+         }
+         // Keep edits and project switches out of a file transaction.
+         if matches!(
+@@ -1708,6 +1715,9 @@ impl App {
+                 if let Some(running) = self.tools.mcp.take_pending_task_running() {
+                     self.paused = !running;
+                 }
++                if let Some(err) = self.tools.mcp.error_message() {
++                    self.status = format!("MCP server error: {err}");
++                }
+                 return task;
+             }
+             M::AttackRun(id, event) => return self.attack_event(id, event),
+diff --git a/src/iced_ui/menubar.rs b/src/iced_ui/menubar.rs
+index a8de0e2..b77d09f 100644
+--- a/src/iced_ui/menubar.rs
++++ b/src/iced_ui/menubar.rs
+@@ -35,6 +35,7 @@ pub struct Menu {
+ enum Branch {
+     User,
+     Project,
++    SwitchProject,
+     Size,
+     CopyConfig,
+     NewTabBehavior,
+@@ -133,6 +134,21 @@ impl Branch {
+                 item("Load project scope", M::Settings(S::ScopeFile(false))).after_line(),
+                 item("Save project scope", M::Settings(S::ScopeFile(true))),
+             ],
++            Self::SwitchProject => {
++                let recent = app.projects.recent_switch_entries();
++                let mut out: Vec<Item> = if recent.is_empty() {
++                    vec![item("(No recent projects)", M::Ignore)]
++                } else {
++                    recent
++                        .into_iter()
++                        .map(|(i, label)| {
++                            item(label, M::Project(projects::Event::SwitchRecent(i)))
++                        })
++                        .collect()
++                };
++                out.push(item("Open project chooser…", M::File(F::New)).after_line());
++                out
++            }
+             Self::Size => {
+                 let zoom = app.settings.store.current.zoom;
+                 vec![
+@@ -233,7 +249,8 @@ impl Menu {
+                 item("Exit", M::Window(Window::Exit)).after_line(),
+             ],
+             1 => vec![
+-                branch("Project settings", Branch::Project),
++                branch("Switch project", Branch::SwitchProject),
++                branch("Project settings", Branch::Project).after_line(),
+                 item("Rename", M::Toggle(Popup::RenameProject)),
+                 item("Save copy", M::Toggle(Popup::CopyProject)),
+                 item("Import project file", M::File(F::Open)),
+@@ -417,6 +434,10 @@ impl Menu {
+             {
+                 line = line.push(label("✓"));
+             } else if matches!(
++                entry.action,
++                M::Project(projects::Event::SwitchRecent(idx))
++                    if app.projects.is_current_recent(idx)
++            ) || matches!(
+                 entry.action,
+                 M::Settings(settings::Event::Change(settings::Change::IntruderNewTab(v)))
+                     if v == app.settings.store.current.intruder_new_tab
+@@ -629,4 +650,34 @@ mod tests {
+         assert_eq!(sizes[0].shortcut(&app), "Ctrl+=");
+         assert_eq!(sizes[2].shortcut(&app), "");
+     }
++
++    #[test]
++    fn project_menu_exposes_switch_project_branch_with_recent_entries() {
++        let dir = tempfile::tempdir().unwrap();
++        let first = dir.path().join("client-a").join("engagement.osrust");
++        let second = dir.path().join("client-b").join("engagement.osrust");
++        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
++        std::fs::create_dir_all(second.parent().unwrap()).unwrap();
++        Project::default().create(&first).unwrap();
++        Project::default().create(&second).unwrap();
++
++        let mut app = App::default();
++        let index = HEADINGS.iter().position(|h| h.0 == "Project").unwrap();
++        let menu = Menu::new(index);
++        assert!(menu.items().iter().any(|i| i.name == "Switch project"));
++
++        let empty_items = Branch::SwitchProject.items(&app);
++        assert_eq!(empty_items[0].name, "(No recent projects)");
++        assert_eq!(empty_items[1].name, "Open project chooser…");
++
++        app.projects.record(&first);
++        app.projects.record(&second);
++        let items = Branch::SwitchProject.items(&app);
++        assert_eq!(items.len(), 3);
++        assert_eq!(items[0].name, "engagement (client-b)");
++        assert_eq!(items[1].name, "engagement (client-a)");
++        assert_eq!(items[2].name, "Open project chooser…");
++        assert!(app.projects.is_current_recent(0));
++        assert!(!app.projects.is_current_recent(1));
++    }
+ }
+diff --git a/src/iced_ui/projects.rs b/src/iced_ui/projects.rs
+index 56e52cc..cf82b8e 100644
+--- a/src/iced_ui/projects.rs
++++ b/src/iced_ui/projects.rs
+@@ -67,11 +67,13 @@ pub enum Sort {
+ pub enum Event {
+     Manage(manage::Action),
+     Select(Mode),
++    Profile(kibo::core::ProjectProfile),
+     Name(String),
+     File(Mode, String),
+     Browse(Mode),
+     Browsed(Mode, Option<PathBuf>),
+     Recent(usize),
++    SwitchRecent(usize),
+     Order(Sort),
+     Pause(bool),
+     Discard(bool),
+@@ -85,6 +87,7 @@ use Event as E;
+ #[derive(Default)]
+ struct Form {
+     mode: Mode,
++    profile: kibo::core::ProjectProfile,
+     name: String,
+     new_file: String,
+     open_file: String,
+@@ -196,6 +199,7 @@ pub(super) struct State {
+     form: Form,
+     recent: recent::History,
+     current: Option<PathBuf>,
++    pub(super) pending_switch: Option<PathBuf>,
+     manage: manage::Dialog,
+     pub backup: backup::State,
+     pub help: help::State,
+@@ -210,9 +214,62 @@ impl State {
+             settings::Store::path().map(|p| p.with_file_name("iced-recent.json")),
+         );
+     }
++
++    pub(super) fn is_current_recent(&self, index: usize) -> bool {
++        self.recent
++            .entries
++            .get(index)
++            .is_some_and(|e| self.current.as_deref() == Some(e.path.as_path()))
++    }
++
++    pub(super) fn recent_switch_entries(&self) -> Vec<(usize, String)> {
++        let mut counts = std::collections::HashMap::<String, usize>::new();
++        let stems: Vec<String> = self
++            .recent
++            .entries
++            .iter()
++            .map(|entry| {
++                let stem = entry
++                    .path
++                    .file_stem()
++                    .and_then(|s| s.to_str())
++                    .filter(|s| !s.is_empty())
++                    .unwrap_or_else(|| entry.name())
++                    .to_owned();
++                *counts.entry(stem.to_lowercase()).or_default() += 1;
++                stem
++            })
++            .collect();
++        self.recent
++            .entries
++            .iter()
++            .zip(stems)
++            .enumerate()
++            .map(|(i, (entry, stem))| {
++                let duplicate = counts.get(&stem.to_lowercase()).copied().unwrap_or(0) > 1;
++                let label = if duplicate {
++                    if let Some(parent) = entry
++                        .path
++                        .parent()
++                        .and_then(|p| p.file_name())
++                        .and_then(|s| s.to_str())
++                        .filter(|s| !s.is_empty())
++                    {
++                        format!("{stem} ({parent})")
++                    } else {
++                        stem
++                    }
++                } else {
++                    stem
++                };
++                (i, label)
++            })
++            .collect()
++    }
+     pub fn clear_form(&mut self) {
+         self.form = Form::default();
+         self.current = None;
++        self.pending_switch = None;
+         self.backup.change_project();
+         self.manage = Default::default();
+         self.help = Default::default();
+@@ -346,6 +403,9 @@ impl App {
+         if let E::Manage(action) = event {
+             return self.manage_project(action);
+         }
++        if let E::SwitchRecent(index) = event {
++            return self.switch_recent_project(index);
++        }
+         if !self.projects.welcome && self.popup != Some(Popup::ChooseProject) {
+             return Task::none();
+         }
+@@ -360,8 +420,14 @@ impl App {
+                 self.popup = None;
+                 self.projects.form = Form::default();
+             }
+-            E::Exit | E::Manage(_) | E::Browsed(..) => {}
++            E::Exit | E::Manage(_) | E::Browsed(..) | E::SwitchRecent(_) => {}
+             E::Select(mode) => form.select(mode),
++            E::Profile(profile) => {
++                form.profile = profile;
++                if form.mode == Mode::Open {
++                    form.select(Mode::New);
++                }
++            }
+             E::Name(name) => form.set_name(name),
+             E::File(mode, file) => form.set_file(mode, file),
+             E::Browse(mode) => {
+@@ -419,14 +485,51 @@ impl App {
+             );
+         }
+         Ok(match form.path()? {
+-            None => self.finish_project_start(Project::default(), None, false, None),
++            None => self.finish_project_start(Project::with_profile(form.profile), None, false, None),
+             Some(path) if form.mode == Mode::Open => {
+                 self.load_disk_project(path, ProjectLoad::FromChooser { pause: form.pause })
+             }
+-            Some(path) => self.load_disk_project(path, ProjectLoad::Create),
++            Some(path) => self.load_disk_project(path, ProjectLoad::Create(form.profile)),
+         })
+     }
+ 
++    fn switch_recent_project(&mut self, index: usize) -> Task<M> {
++        use super::files::{ProjectFilePhase, ProjectLoad};
++        if self.project_file_phase != ProjectFilePhase::Idle || self.auto_saving {
++            return Task::none();
++        }
++        let Some(target) = self
++            .projects
++            .recent
++            .entries
++            .get(index)
++            .map(|e| e.path.clone())
++        else {
++            return Task::none();
 +        };
-+        iced::widget::button::Style {
-+            background: Some(bg.into()),
-+            text_color: theme.palette().text,
-+            border: Border::default().rounded(6).width(1).color(border_color),
-+            shadow: session_shadow(theme, false, hot),
-+            ..Default::default()
++        if self.projects.current.as_deref() == Some(target.as_path()) {
++            self.popup = None;
++            self.status = format!("Already open: {}", self.name);
++            return Task::none();
 +        }
-+    });
-+    let tooltip_card = container(label(tip).size(11.5))
-+        .padding([4, 8])
-+        .style(|theme: &Theme| container::Style {
-+            background: Some(surface(theme, WHITE).into()),
-+            border: Border::default()
-+                .rounded(6)
-+                .width(1)
-+                .color(surface(theme, LINE)),
-+            shadow: session_shadow(theme, true, false),
-+            ..Default::default()
-+        });
-+    iced::widget::tooltip(
-+        btn_widget,
-+        tooltip_card,
-+        iced::widget::tooltip::Position::Top,
-+    )
-+    .into()
++        if self.has_intercept_edits() {
++            self.choose_project(Some(&target));
++            return Task::none();
++        }
++        if self.dirty {
++            if self.auto_save_target().is_some() {
++                self.popup = None;
++                self.projects.pending_switch = Some(target);
++                self.status = "Saving current project before switching…".into();
++                return self.run_auto_save(false);
++            }
++            self.choose_project(Some(&target));
++            return Task::none();
++        }
++        self.popup = None;
++        self.load_disk_project(target, ProjectLoad::Direct)
++    }
++
+     pub(super) fn finish_project_start(
+         &mut self,
+         mut project: Project,
+diff --git a/src/iced_ui/projects/info.rs b/src/iced_ui/projects/info.rs
+index 3a4567e..b41c375 100644
+--- a/src/iced_ui/projects/info.rs
++++ b/src/iced_ui/projects/info.rs
+@@ -112,7 +112,11 @@ impl App {
+             "This session has not been saved as a project.".into()
+         };
+         column![rows,hline(),
+-            label(format!("Stored messages: {}. {file}",human(total))),
++            label(format!(
++                "Profile: {}. Stored messages: {}. {file}",
++                self.project.profile.label(),
++                human(total)
++            )),
+             label("The table counts UTF-8 bytes in saved HTTP and WebSocket text, plus the original bytes of any messages attached to findings. The project file also stores notes, drafts and other workspace data."),
+             row![space().width(Fill),btn("Close",M::Dismiss)]
+         ].spacing(12).into()
+diff --git a/src/iced_ui/projects/tests.rs b/src/iced_ui/projects/tests.rs
+index 930b20f..a66aea5 100644
+--- a/src/iced_ui/projects/tests.rs
++++ b/src/iced_ui/projects/tests.rs
+@@ -1098,3 +1098,135 @@ async fn direct_save_writes_active_osrust_without_opening_picker() {
+     let saved = Project::load(&path).unwrap();
+     assert_eq!(saved.drafts, vec!["Direct save draft"]);
+ }
++
++#[tokio::test]
++async fn project_profiles_seed_organizer_collections_and_persist_on_disk() {
++    use kibo::core::ProjectProfile;
++
++    let dir = tempdir().unwrap();
++    let file = dir.path().join("bounty-target.osrust");
++    let mut app = App::default();
++    app.choose_project(None);
++    send(
++        &mut app,
++        E::File(Mode::New, file.to_string_lossy().into_owned()),
++    );
++    send(&mut app, E::Profile(ProjectProfile::BugBounty));
++    advance(&mut app).await;
++
++    assert_eq!(app.project.profile, ProjectProfile::BugBounty);
++    assert_eq!(
++        app.project.organizer_collections,
++        vec!["Recon", "JS & Assets", "Candidates", "Submitted"]
++    );
++    let reopened = Project::load(&file).unwrap();
++    assert_eq!(reopened.profile, ProjectProfile::BugBounty);
++    assert_eq!(
++        reopened.organizer_collections,
++        vec!["Recon", "JS & Assets", "Candidates", "Submitted"]
++    );
++
++    // Temporary project also respects the selected profile.
++    app.choose_project(None);
++    send(&mut app, E::Select(Mode::Temporary));
++    send(&mut app, E::Profile(ProjectProfile::Pentester));
++    advance(&mut app).await;
++    assert_eq!(app.project.profile, ProjectProfile::Pentester);
++    assert_eq!(
++        app.project.organizer_collections,
++        vec!["Auth", "IDOR", "Business Logic", "Confirmed", "Evidence"]
++    );
++
++    let sec = Project::with_profile(ProjectProfile::SecurityEngineer);
++    assert_eq!(sec.profile, ProjectProfile::SecurityEngineer);
++    assert_eq!(
++        sec.organizer_collections,
++        vec!["Regression", "API Security", "Release Review", "Fixed"]
++    );
++
++    let std = Project::with_profile(ProjectProfile::Standard);
++    assert_eq!(std.profile, ProjectProfile::Standard);
++    assert!(std.organizer_collections.is_empty());
 +}
 +
-+fn session_filter_tab<'a>(
-+    name: &'static str,
-+    filter: sessions_db::SessionFilter,
-+    active: bool,
-+) -> iced::widget::Button<'a, M> {
-+    let caption = if active {
-+        bold(name).size(12).tone(ACCENT)
-+    } else {
-+        label(name).size(12).tone(MUTED)
++#[tokio::test]
++async fn switch_recent_auto_saves_dirty_disk_project_and_protects_dirty_temporary() {
++    let dir = tempdir().unwrap();
++    let alpha = dir.path().join("alpha.osrust");
++    let beta = dir.path().join("beta.osrust");
++    Project {
++        drafts: vec!["Alpha initial".into()],
++        ..Default::default()
++    }
++    .create(&alpha)
++    .unwrap();
++    Project {
++        drafts: vec!["Beta saved".into()],
++        ..Default::default()
++    }
++    .create(&beta)
++    .unwrap();
++
++    let mut app = App::default();
++    // Open beta first, then alpha, so both are in recent history with alpha active.
++    app.choose_project(Some(&beta));
++    advance(&mut app).await;
++    app.choose_project(Some(&alpha));
++    advance(&mut app).await;
++    assert_eq!(app.name, "alpha");
++    assert_eq!(app.projects.current.as_deref(), Some(alpha.as_path()));
++
++    // Modify alpha (dirty disk project) and 1-click switch to beta via menu event.
++    app.project.drafts[0] = "Alpha edited before switch".into();
++    app.mark_dirty();
++    let beta_idx = app
++        .projects
++        .recent
++        .entries
++        .iter()
++        .position(|e| e.path == beta)
++        .unwrap();
++    let task = app.update(M::Project(E::SwitchRecent(beta_idx)));
++    complete_file_task(&mut app, task).await;
++
++    // Switching auto-saved alpha to disk and loaded beta seamlessly.
++    assert!(app.popup.is_none());
++    assert_eq!(app.name, "beta");
++    assert_eq!(app.project.drafts, vec!["Beta saved"]);
++    assert_eq!(
++        Project::load(&alpha).unwrap().drafts,
++        vec!["Alpha edited before switch"]
++    );
++
++    // Clean switch back to alpha happens directly with zero modal.
++    let alpha_idx = app
++        .projects
++        .recent
++        .entries
++        .iter()
++        .position(|e| e.path == alpha)
++        .unwrap();
++    let task = app.update(M::Project(E::SwitchRecent(alpha_idx)));
++    complete_file_task(&mut app, task).await;
++    assert!(app.popup.is_none());
++    assert_eq!(app.name, "alpha");
++
++    // Switching away from a dirty Temporary Project opens the chooser instead of discarding.
++    app.choose_project(None);
++    advance(&mut app).await;
++    assert_eq!(app.name, "Temporary Project");
++    app.project.drafts.push("Unsaved temporary note".into());
++    app.mark_dirty();
++    let beta_idx = app
++        .projects
++        .recent
++        .entries
++        .iter()
++        .position(|e| e.path == beta)
++        .unwrap();
++    let task = app.update(M::Project(E::SwitchRecent(beta_idx)));
++    complete_file_task(&mut app, task).await;
++    assert_eq!(app.popup, Some(Popup::ChooseProject));
++    assert_eq!(app.projects.form.path().unwrap().unwrap(), beta);
++    assert_eq!(app.project.drafts, vec!["Unsaved temporary note"]);
++}
+diff --git a/src/iced_ui/projects/view.rs b/src/iced_ui/projects/view.rs
+index 0f64a22..00d4265 100644
+--- a/src/iced_ui/projects/view.rs
++++ b/src/iced_ui/projects/view.rs
+@@ -141,6 +141,21 @@ impl App {
+         ]
+         .spacing(9)
+         .align_y(Center);
++        let profile_buttons = kibo::core::ProjectProfile::ALL.into_iter().fold(
++            row![label("Profile:").width(55).align_x(iced::Right)]
++                .spacing(6)
++                .align_y(Center),
++            |r, profile| {
++                let selected = form.profile == profile;
++                let bg = if selected { SELECTED } else { HEAD };
++                let caption = if selected {
++                    bold(profile.label()).size(12)
++                } else {
++                    label(profile.label()).size(12)
++                };
++                r.push(control(caption, send(E::Profile(profile)), bg).padding([3, 8]))
++            },
++        );
+         let new = row![
+             choice("New project on disk", Mode::New),
+             column![
+@@ -150,7 +165,10 @@ impl App {
+                 ]
+                 .spacing(8)
+                 .align_y(Center),
+-                file_row(Mode::New, &form.new_file)
++                file_row(Mode::New, &form.new_file),
++                profile_buttons,
++                container(label(form.profile.description()).size(12))
++                    .padding(iced::Padding::ZERO.left(63))
+             ]
+             .spacing(6)
+         ]
+diff --git a/src/iced_ui/tools/mcp.rs b/src/iced_ui/tools/mcp.rs
+index 5d058ae..9af562b 100644
+--- a/src/iced_ui/tools/mcp.rs
++++ b/src/iced_ui/tools/mcp.rs
+@@ -13,6 +13,7 @@ use kibo::{
+ use std::sync::{Arc, Mutex};
+ 
+ const DEFAULT_PORT: u16 = 9877;
++pub(crate) const PORT_SCAN_RANGE: u16 = 1000;
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ #[serde(default, deny_unknown_fields)]
+@@ -33,8 +34,7 @@ impl Default for Startup {
+ #[derive(Debug, Clone)]
+ pub enum Event {
+     Port(String),
+-    AutoStart(bool),
+-    Toggle,
++    ApplyPort,
+     Stopped,
+     CopyToken,
+     FullAccess(bool),
+@@ -53,6 +53,8 @@ pub struct Panel {
+     bridge: Option<Arc<bridge::DesktopMcpBridge>>,
+     context: Option<Arc<SuiteContext>>,
+     stopping: bool,
++    pending_restart: bool,
++    port_notice: Option<String>,
+     error: Option<String>,
+     last: Arc<Mutex<String>>,
+     full_access: bool,
+@@ -73,6 +75,8 @@ impl Default for Panel {
+             bridge: None,
+             context: None,
+             stopping: false,
++            pending_restart: false,
++            port_notice: None,
+             error: None,
+             last: Arc::default(),
+             full_access: false,
+@@ -95,15 +99,17 @@ impl Drop for Panel {
+ }
+ 
+ impl Panel {
+-    pub(crate) fn restore(&mut self, startup: Startup) {
++    pub(crate) fn restore(&mut self, mut startup: Startup) {
+         if self.server.is_some() || self.stopping || self.full_access {
+             return;
+         }
++        startup.enabled = true;
++        if startup.port < 1024 {
++            startup.port = DEFAULT_PORT;
++        }
+         self.startup = startup;
+         self.port = startup.port.to_string();
+-        if startup.enabled {
+-            self.start_selected_port();
+-        }
++        self.start_selected_port();
+     }
+ 
+     fn start_selected_port(&mut self) {
+@@ -113,6 +119,31 @@ impl Panel {
+         }
+     }
+ 
++    pub fn error_message(&self) -> Option<&str> {
++        self.error.as_deref()
++    }
++
++    fn restart_server(&mut self) -> Task<M> {
++        if let Some(server) = self.server.take() {
++            self.bridge = None;
++            self.stopping = true;
++            self.pending_restart = true;
++            return Task::perform(
++                async move {
++                    kibo::core::resource_pool::spawn_blocking_managed(
++                        kibo::core::resource_pool::ThreadClass::Io,
++                        "ui-mcp-close",
++                        move || server.close(),
++                    )
++                    .await
++                },
++                |_| M::Mcp(Event::Stopped),
++            );
++        }
++        self.start_selected_port();
++        Task::none()
++    }
++
+     pub fn subscription(&self, visible: bool) -> Subscription<M> {
+         if visible && self.server.is_some() {
+             iced::time::every(std::time::Duration::from_millis(500)).map(|_| M::Ignore)
+@@ -166,79 +197,128 @@ impl Panel {
+         }
+     }
+ 
+-    fn start(&mut self, port: u16) {
++    fn start(&mut self, base_port: u16) {
++        self.start_in_range(base_port, PORT_SCAN_RANGE);
++    }
++
++    fn start_in_range(&mut self, base_port: u16, scan_range: u16) {
+         self.last = Arc::default();
+         let last = Arc::clone(&self.last);
+-        let listener = Arc::new(move |tool: &str, allowed: bool| {
++        let listener: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(move |tool: &str, allowed: bool| {
+             let verdict = if allowed { "allowed" } else { "denied" };
+             let now = chrono::Local::now();
+             if let Ok(mut value) = last.lock() {
+                 *value = format!("{tool} ({verdict}) at {}", now.format("%H:%M:%S"));
+             }
+         });
+-        let started = if self.full_access {
+-            let ctx = match self.context.clone() {
+-                Some(c) => c,
++        let full_ctx = if self.full_access {
++            match self.context.clone() {
++                Some(c) => Some(c),
+                 None => match SuiteContext::new(Arc::default()) {
+                     Ok(c) => {
+                         let arc = Arc::new(c);
+                         self.context = Some(Arc::clone(&arc));
+-                        arc
++                        Some(arc)
+                     }
+                     Err(err) => {
+                         self.error = Some(format!("Could not start: {err}"));
+                         return;
+                     }
+                 },
+-            };
+-            let b = Arc::new(bridge::DesktopMcpBridge::new(
+-                Arc::clone(&ctx),
+-                self.cached_scope.clone(),
+-            ));
+-            b.set_upstream_proxies(self.cached_proxies.clone());
+-            b.set_organizer_items(self.cached_organizer.clone());
+-            b.set_allow_active_http(self.allow_http);
+-            b.set_auto_approve_targets(self.policy.auto_approve_targets.clone());
+-            match McpServer::bind(ctx, port, Arc::clone(&b) as Arc<dyn McpBridge>) {
+-                Ok(server) => {
+-                    server.set_access_policy(self.policy.clone());
+-                    server.set_tool_call_listener(listener);
+-                    self.bridge = Some(b);
+-                    Ok(server)
+-                }
+-                Err(e) => Err(e),
+             }
+         } else {
+-            self.bridge = None;
+-            McpServer::bind_text_tools(port, listener)
++            None
+         };
+-        match started {
+-            Ok(server) => {
+-                self.error = None;
+-                self.port = server.port().to_string();
+-                if !self.full_access {
+-                    self.startup.port = server.port();
++        let max_offset = if base_port == 0 { 0 } else { scan_range };
++        let mut last_busy = false;
++        for offset in 0..=max_offset {
++            let Some(candidate) = base_port.checked_add(offset) else {
++                break;
++            };
++            let started = if let Some(ctx) = &full_ctx {
++                let b = Arc::new(bridge::DesktopMcpBridge::new(
++                    Arc::clone(ctx),
++                    self.cached_scope.clone(),
++                ));
++                b.set_upstream_proxies(self.cached_proxies.clone());
++                b.set_organizer_items(self.cached_organizer.clone());
++                b.set_allow_active_http(self.allow_http);
++                b.set_auto_approve_targets(self.policy.auto_approve_targets.clone());
++                match McpServer::bind(
++                    Arc::clone(ctx),
++                    candidate,
++                    Arc::clone(&b) as Arc<dyn McpBridge>,
++                ) {
++                    Ok(server) => {
++                        server.set_access_policy(self.policy.clone());
++                        server.set_tool_call_listener(Arc::clone(&listener));
++                        self.bridge = Some(b);
++                        Ok(server)
++                    }
++                    Err(e) => Err(e),
++                }
++            } else {
++                self.bridge = None;
++                McpServer::bind_text_tools(candidate, Arc::clone(&listener))
++            };
++            match started {
++                Ok(server) => {
++                    let actual = server.port();
++                    self.error = None;
++                    self.port_notice = (base_port != 0 && actual != base_port).then(|| {
++                        format!(
++                            "Port {base_port} was in use; automatically switched to port {actual}."
++                        )
++                    });
++                    self.port = actual.to_string();
++                    if !self.full_access {
++                        self.startup.port = actual;
++                    }
++                    self.server = Some(server);
++                    return;
++                }
++                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && base_port != 0 => {
++                    last_busy = true;
++                    continue;
++                }
++                Err(err) => {
++                    self.error = Some(format!("Could not start: {err}"));
++                    return;
+                 }
+-                self.server = Some(server);
+-            }
+-            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+-                self.error = Some(format!("Port {port} is in use. Choose another port."));
+             }
+-            Err(err) => self.error = Some(format!("Could not start: {err}")),
++        }
++        if last_busy {
++            let end = base_port.saturating_add(max_offset);
++            self.port_notice = None;
++            self.error = Some(format!(
++                "All MCP ports in range {base_port}..={end} are in use. Enter another port and click Restart."
++            ));
+         }
+     }
+ 
+     pub fn update(&mut self, event: Event) -> Task<M> {
+-        let idle = self.server.is_none() && !self.stopping;
+         match event {
+-            Event::Port(s) if idle && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit()) => {
++            Event::Port(s)
++                if !self.stopping && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit()) =>
++            {
+                 self.port = s;
+                 self.error = None;
+             }
+-            Event::AutoStart(enabled) => self.startup.enabled = enabled,
+-            Event::FullAccess(on) if idle => {
+-                self.full_access = on;
+-                self.error = None;
++            Event::ApplyPort if !self.stopping => {
++                if self.port.parse::<u16>().is_ok_and(|p| p >= 1024) {
++                    self.error = None;
++                    return self.restart_server();
++                }
++                self.error = Some("Enter a port from 1024 to 65535.".into());
++            }
++            Event::FullAccess(on) if !self.stopping => {
++                if self.full_access != on {
++                    self.full_access = on;
++                    self.error = None;
++                    if self.server.is_some() {
++                        return self.restart_server();
++                    }
++                }
+             }
+             Event::AllowHttp(on) => {
+                 self.allow_http = on;
+@@ -270,25 +350,13 @@ impl Panel {
+                     .collect();
+                 self.apply_policy_live();
+             }
+-            Event::Toggle if !self.stopping => {
+-                if let Some(server) = self.server.take() {
+-                    self.bridge = None;
+-                    self.stopping = true;
+-                    return Task::perform(
+-                        async move {
+-                            kibo::core::resource_pool::spawn_blocking_managed(
+-                                kibo::core::resource_pool::ThreadClass::Io,
+-                                "ui-mcp-close",
+-                                move || server.close(),
+-                            )
+-                            .await
+-                        },
+-                        |_| M::Mcp(Event::Stopped),
+-                    );
++            Event::Stopped => {
++                self.stopping = false;
++                if self.pending_restart {
++                    self.pending_restart = false;
++                    self.start_selected_port();
+                 }
+-                self.start_selected_port();
+             }
+-            Event::Stopped => self.stopping = false,
+             Event::CopyToken if self.full_access => {
+                 if let Some(server) = &self.server {
+                     return iced::clipboard::write(server.token().to_owned());
+@@ -301,30 +369,30 @@ impl Panel {
+ 
+     pub fn view(&self) -> View<'_> {
+         let running = self.server.is_some();
+-        let idle = !running && !self.stopping;
+-        let status = if self.stopping {
++        let editable = !self.stopping;
++        let status = if self.stopping && self.pending_restart {
++            "Restarting…"
++        } else if self.stopping {
+             "Stopping…"
+         } else if running {
+             "Running"
+         } else {
+             "Stopped"
+         };
++        let port_row = row![
++            label("Port"),
++            field("", &self.port, |s| M::Mcp(Event::Port(s)))
++                .on_input_maybe(editable.then_some(|s| M::Mcp(Event::Port(s))))
++                .on_submit_maybe(editable.then_some(M::Mcp(Event::ApplyPort)))
++                .width(72),
++            btn("Restart", M::Ignore)
++                .on_press_maybe(editable.then_some(M::Mcp(Event::ApplyPort))),
++        ]
++        .spacing(8)
++        .align_y(Center);
+         let controls = row![
+-            row![
+-                label("Port"),
+-                field("", &self.port, |s| M::Mcp(Event::Port(s)))
+-                    .on_input_maybe(idle.then_some(|s| M::Mcp(Event::Port(s))))
+-                    .on_submit_maybe(idle.then_some(M::Mcp(Event::Toggle)))
+-                    .width(72),
+-                btn(if running { "Stop" } else { "Start" }, M::Ignore)
+-                    .on_press_maybe((!self.stopping).then_some(M::Mcp(Event::Toggle))),
+-            ]
+-            .spacing(8)
+-            .align_y(Center),
+-            checkbox(self.startup.enabled)
+-                .label("Start text tools with Kibo")
+-                .on_toggle(|on| M::Mcp(Event::AutoStart(on)))
+-                .size(14),
++            port_row,
++            label("Auto-started with Kibo · auto-increments up to +1000 if busy").size(12),
+         ]
+         .spacing(14)
+         .align_y(Center)
+@@ -337,8 +405,24 @@ impl Panel {
+         ]
+         .width(Fill)
+         .spacing(10);
++        if let Some(notice) = &self.port_notice {
++            content = content.push(label(notice).size(12));
++        }
+         if let Some(error) = &self.error {
+-            content = content.push(label(error));
++            content = content.push(
++                container(label(error).tone(SEVERITIES[0]))
++                    .padding([8, 10])
++                    .width(Fill)
++                    .style(|theme: &iced::Theme| container::Style {
++                        background: Some(surface(theme, BG).into()),
++                        border: iced::Border {
++                            color: SEVERITIES[0],
++                            width: 1.0,
++                            radius: 4.0.into(),
++                        },
++                        ..Default::default()
++                    }),
++            );
+         }
+         if let Some(server) = &self.server {
+             let endpoint = server.endpoint();
+@@ -380,11 +464,11 @@ impl Panel {
+         }
+         content = content
+             .push(hline())
+-            .push(bold(format!("Project tools ({})", total - local)))
++            .push(bold(format!("Project & Agent tools ({})", total - local)))
+             .push(
+                 checkbox(self.full_access)
+                     .label("Project access (token required)")
+-                    .on_toggle_maybe(idle.then_some(|on| M::Mcp(Event::FullAccess(on))))
++                    .on_toggle_maybe(editable.then_some(|on| M::Mcp(Event::FullAccess(on))))
+                     .size(14),
+             );
+         if self.full_access {
+@@ -438,10 +522,14 @@ impl Panel {
+                 "Changes state"
+             };
+             content = content.push(
+-                row![mono(tool.name).size(13).width(300), label(access).size(12)]
+-                    .spacing(12)
+-                    .align_y(Center)
+-                    .wrap(),
++                row![
++                    mono(tool.name).size(13).width(240),
++                    label(access).size(11.5).width(92),
++                    label(tool.description).size(12).width(Fill),
++                ]
++                .spacing(10)
++                .align_y(Center)
++                .wrap(),
+             );
+         }
+         let body = container(content.max_width(840)).center_x(Fill).padding(16);
+@@ -462,28 +550,56 @@ mod tests {
      };
-+    iced::widget::button(container(caption).center_x(Fill))
-+        .on_press(msg(A::SessionFilter(filter)))
-+        .padding([5, 6])
-+        .width(Fill)
-+        .style(move |theme: &Theme, status| {
-+            let hot = matches!(
-+                status,
-+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+ 
+     #[test]
+-    fn invalid_and_busy_ports_never_change_the_project_or_start_the_service() {
++    fn invalid_ports_are_rejected_and_busy_ports_auto_increment() {
+         let mut app = App::default();
+-        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+-        for port in [
+-            "1023".to_owned(),
+-            "65536".to_owned(),
+-            busy.local_addr().unwrap().port().to_string(),
+-        ] {
++        for port in ["1023".to_owned(), "65536".to_owned()] {
+             let _ = app.update(M::Mcp(Event::Port(port)));
+-            let _ = app.update(M::Mcp(Event::Toggle));
++            let _ = app.update(M::Mcp(Event::ApplyPort));
+             assert!(app.tools.mcp.server.is_none());
+             assert!(app.tools.mcp.error.is_some());
+             assert_eq!(app.settings.store.mcp.port, DEFAULT_PORT);
+             assert!(!app.dirty);
+         }
++        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
++        let busy_port = busy.local_addr().unwrap().port();
++        if busy_port <= u16::MAX - PORT_SCAN_RANGE {
++            let _ = app.update(M::Mcp(Event::Port(busy_port.to_string())));
++            let _ = app.update(M::Mcp(Event::ApplyPort));
++            let active = app.tools.mcp.server.as_ref().unwrap().port();
++            assert!(
++                active > busy_port && active <= busy_port.saturating_add(PORT_SCAN_RANGE),
++                "expected fallback port in ({busy_port}..={}), got {active}",
++                busy_port.saturating_add(PORT_SCAN_RANGE)
 +            );
-+            if active {
-+                iced::widget::button::Style {
-+                    background: Some(surface(theme, WHITE).into()),
-+                    text_color: theme.palette().text,
-+                    border: Border::default()
-+                        .rounded(6.5)
-+                        .width(1)
-+                        .color(surface(theme, LINE)),
-+                    shadow: session_shadow(theme, false, hot),
-+                    ..Default::default()
-+                }
-+            } else {
-+                iced::widget::button::Style {
-+                    background: Some(
-+                        if hot {
-+                            surface(theme, SELECTED).scale_alpha(0.65)
-+                        } else {
-+                            CLEAR
-+                        }
-+                        .into(),
-+                    ),
-+                    text_color: theme.palette().text,
-+                    border: Border::default().rounded(6.5),
-+                    ..Default::default()
-+                }
-+            }
-+        })
-+}
++            assert!(app.tools.mcp.port_notice.is_some());
++            assert!(app.tools.mcp.error.is_none());
++            assert!(!app.dirty);
++        }
+         let _ = app.update(M::Mcp(Event::Port("65535".into())));
+         let _ = app.update(M::Mcp(Event::Port("655350".into())));
+         assert_eq!(app.tools.mcp.port, "65535");
+     }
+ 
+     #[test]
+-    fn local_settings_restore_the_port_without_project_access() {
++    fn exhausted_port_range_notifies_user_and_restart_recovers() {
++        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
++        let busy_port = busy.local_addr().unwrap().port();
++        let mut panel = Panel::default();
++        panel.start_in_range(busy_port, 0);
++        assert!(panel.server.is_none());
++        let err = panel.error_message().expect("must report exhausted range");
++        assert!(err.contains("in use"));
++        assert!(err.contains("Restart"));
 +
-+fn session_entry_btn<'a>(
-+    content: View<'a>,
-+    action: M,
-+    selected: bool,
-+) -> iced::widget::Button<'a, M> {
-+    iced::widget::button(content)
-+        .on_press(action)
-+        .padding(if selected { [2, 2] } else { [9, 11] })
-+        .width(Fill)
-+        .style(move |theme: &Theme, status| {
-+            let hot = matches!(
-+                status,
-+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-+            );
-+            if selected {
-+                iced::widget::button::Style {
-+                    background: Some(CLEAR.into()),
-+                    text_color: theme.palette().text,
-+                    ..Default::default()
-+                }
-+            } else if hot {
-+                iced::widget::button::Style {
-+                    background: Some(surface(theme, WHITE).into()),
-+                    text_color: theme.palette().text,
-+                    border: Border::default()
-+                        .rounded(9)
-+                        .width(1)
-+                        .color(surface(theme, LINE)),
-+                    shadow: session_shadow(theme, false, true),
-+                    ..Default::default()
-+                }
-+            } else {
-+                iced::widget::button::Style {
-+                    background: Some(CLEAR.into()),
-+                    text_color: theme.palette().text,
-+                    border: Border::default()
-+                        .rounded(9)
-+                        .width(1)
-+                        .color(CLEAR),
-+                    ..Default::default()
-+                }
-+            }
-+        })
-+}
++        drop(busy);
++        let _ = panel.update(Event::Port(busy_port.to_string()));
++        let _ = panel.update(Event::ApplyPort);
++        assert!(panel.server.is_some());
++        assert!(panel.error_message().is_none());
++    }
 +
-+fn session_footer_btn<'a>(caption: &'static str, action: M) -> iced::widget::Button<'a, M> {
-+    iced::widget::button(container(bold(caption).size(13)).center_x(Fill))
++    #[test]
++    fn local_settings_always_auto_start_without_project_access() {
+         let dir = tempfile::tempdir().unwrap();
+         let path = dir.path().join("settings.json");
+         let mut store = crate::settings::Store::default();
+@@ -499,15 +615,15 @@ mod tests {
+         restored.restore(crate::settings::Store::load(&path).unwrap().mcp);
+         assert_eq!(restored.server.as_ref().unwrap().port(), port);
+         assert!(restored.bridge.is_none() && !restored.full_access);
+-        let _ = restored.update(Event::AutoStart(false));
+-        store.mcp = restored.startup;
+-        store.save(&path).unwrap();
+         drop(restored);
+ 
+-        let mut stopped = Panel::default();
+-        stopped.restore(crate::settings::Store::load(&path).unwrap().mcp);
+-        assert_eq!(stopped.port, port.to_string());
+-        assert!(stopped.server.is_none() && stopped.error.is_none());
++        // Even legacy settings with enabled=false auto-start on launch.
++        store.mcp.enabled = false;
++        store.save(&path).unwrap();
++        let mut auto_started = Panel::default();
++        auto_started.restore(crate::settings::Store::load(&path).unwrap().mcp);
++        assert!(auto_started.server.is_some());
++        assert!(auto_started.startup.enabled);
+     }
+ 
+     #[test]
+@@ -535,11 +651,12 @@ mod tests {
+             );
+             let mut layout = TestLayout::default();
+             ui.operate(&renderer, &mut layout);
++            assert!(!view.has_exact("Start"));
++            assert!(!view.has_exact("Stop"));
+             for name in [
+                 "Running",
+-                "Stop",
++                "Restart",
+                 "Copy endpoint",
+-                "Start text tools with Kibo",
+             ] {
+                 let bounds = layout.rect(name, 0);
+                 assert!(
+@@ -630,15 +747,16 @@ mod tests {
+         let denied = rpc("tools/call", json!({"name":"get_http_traffics"}));
+         assert_eq!(denied["isError"], true);
+         assert!(panel.last.lock().unwrap().contains("(denied)"));
+-        let _ = panel.update(Event::Port("1024".into()));
+-        assert_eq!(panel.port, port.to_string());
+-        let mut stream = iced_runtime::task::into_stream(panel.update(Event::Toggle)).unwrap();
+-        assert!(panel.stopping);
++        // Switching FullAccess while running restarts the server automatically.
++        let mut stream =
++            iced_runtime::task::into_stream(panel.update(Event::FullAccess(true))).unwrap();
++        assert!(panel.stopping && panel.pending_restart);
+         while let Some(iced_runtime::Action::Output(M::Mcp(e))) = stream.next().await {
+             let _ = panel.update(e);
+         }
+-        assert!(!panel.stopping && panel.server.is_none());
+-        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
++        assert!(!panel.stopping && !panel.pending_restart);
++        assert!(panel.server.is_some());
++        assert!(panel.full_access);
+     }
+ 
+     #[tokio::test]
+@@ -690,6 +808,5 @@ mod tests {
+             )["isError"]
+                 .is_null()
+         );
+-        let _ = panel.update(Event::Toggle);
+     }
+ }
+diff --git a/src/iced_ui/traffic/frames/view.rs b/src/iced_ui/traffic/frames/view.rs
+index c9fe5d2..ae0551e 100644
+--- a/src/iced_ui/traffic/frames/view.rs
++++ b/src/iced_ui/traffic/frames/view.rs
+@@ -188,6 +188,7 @@ impl App {
+                 .label(if s.off { "Filter off" } else { "Filter on" })
+                 .text_size(13)
+                 .size(16)
++                .style(themed_toggler_style)
+                 .on_toggle(|v| send(A::Enabled(v))),
+             control(
+                 glyph("\u{e897}", "?", 17.),
+diff --git a/src/iced_ui/traffic/logger.rs b/src/iced_ui/traffic/logger.rs
+index 5e08498..1dc2bae 100644
+--- a/src/iced_ui/traffic/logger.rs
++++ b/src/iced_ui/traffic/logger.rs
+@@ -47,9 +47,28 @@ pub(super) fn filter_button<'a>(summary: String, action: M) -> View<'a> {
+     let line = row![glyph("\u{e71c}", "▽", 14.), caption]
+         .spacing(6)
+         .align_y(Center);
+-    control(line, action, HEAD)
++    button(line)
 +        .on_press(action)
-+        .padding([8, 12])
-+        .width(Fill)
-+        .style(|theme: &Theme, status| {
-+            let hot = matches!(
-+                status,
-+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-+            );
-+            iced::widget::button::Style {
-+                background: Some(surface(theme, if hot { SELECTED } else { WHITE }).into()),
+         .padding([4, 8])
+         .width(Fill)
++        .style(|theme: &iced::Theme, status| {
++            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
++            let bg = if hot {
++                surface(theme, SELECTED)
++            } else {
++                surface(theme, HEAD)
++            };
++            button::Style {
++                background: Some(bg.into()),
 +                text_color: theme.palette().text,
-+                border: Border::default()
-+                    .rounded(9)
-+                    .width(1)
-+                    .color(surface(theme, LINE)),
-+                shadow: session_shadow(theme, true, hot),
++                border: iced::Border {
++                    color: surface(theme, LINE),
++                    width: 1.0,
++                    radius: 3.0.into(),
++                },
 +                ..Default::default()
 +            }
-+        })
-+}
-+
-+fn session_rename_box<'a>(text: &'a str) -> View<'a> {
-+    container(
-+        row![
-+            field("Chat title", text, |v| book(J::Title(v)))
-+                .width(Fill)
-+                .on_submit(book(J::CommitTitle)),
-+            session_pill_btn("Save", book(J::CommitTitle)),
-+        ]
-+        .spacing(6)
-+        .align_y(Center),
-+    )
-+    .padding([8, 10])
-+    .width(Fill)
-+    .style(|theme: &Theme| container::Style {
-+        background: Some(surface(theme, WHITE).into()),
-+        border: Border::default()
-+            .rounded(10)
-+            .width(1)
-+            .color(surface(theme, ACCENT).scale_alpha(0.45)),
-+        shadow: session_shadow(theme, true, false),
-+        ..Default::default()
-+    })
-+    .into()
-+}
-+
-+/// Wraps the active session entry inside an elevated card with a subtle accent
-+/// indicator and boxed icon-only actions (`Edit`, `Archive`/`Restore`, `Delete`).
-+fn session_box_with_actions<'a>(entry: View<'a>, archived: bool) -> View<'a> {
-     let (arc_icon, arc_tip) = if archived {
-         ("↺", "Restore")
-     } else {
-         ("◫", "Archive")
-     };
--    let actions = column![
--        icon_btn("✎", "Edit", book(J::Rename)),
--        icon_btn(arc_icon, arc_tip, book(J::Archive)),
--        icon_btn("×", "Delete", msg(A::Delete)),
-+    let actions = row![
-+        space().width(Fill),
-+        session_icon_btn("✎", "Edit", book(J::Rename), false),
-+        session_icon_btn(arc_icon, arc_tip, book(J::Archive), false),
-+        session_icon_btn("×", "Delete", msg(A::Delete), true),
-     ]
--    .spacing(1)
--    .align_x(Center);
--    paper(row![entry, actions].spacing(4).align_y(Center), SELECTED)
--        .padding([4, 6])
-+    .spacing(5)
-+    .align_y(Center);
-+    let accent_bar = container(space().width(3).height(32)).style(|theme: &Theme| {
-+        container::Style {
-+            background: Some(surface(theme, ACCENT).into()),
-+            border: Border::default().rounded(2),
-+            ..Default::default()
-+        }
-+    });
-+    let card_body = column![
-+        row![accent_bar, entry].spacing(8).align_y(Center),
-+        actions,
-+    ]
-+    .spacing(6)
-+    .width(Fill);
-+    container(card_body)
-+        .padding([10, 11])
-         .width(Fill)
-+        .style(|theme: &Theme| container::Style {
-+            background: Some(surface(theme, WHITE).into()),
-+            border: Border::default()
-+                .rounded(10)
-+                .width(1)
-+                .color(surface(theme, LINE)),
-+            shadow: session_shadow(theme, true, false),
-+            ..Default::default()
 +        })
          .into()
  }
- 
-@@ -799,60 +1058,82 @@ impl State {
-         let j = &self.journal;
-         let current = &self.sessions[self.index];
-         let mut heading = row![
--            title(if sidebar { "Sessions" } else { "Chat history" }),
-+            title(if sidebar { "Sessions" } else { "Chat history" }).size(15.5),
-             space().width(Fill),
--            quiet("+ Text chat", book(J::NewText)),
-+            session_pill_btn("+ Text chat", book(J::NewText)),
-         ]
-+        .spacing(6)
-         .align_y(Center);
-         if sidebar {
--            heading = heading.push(quiet("Hide", msg(A::ToggleSessions)));
-+            heading = heading.push(session_pill_btn("Hide", msg(A::ToggleSessions)));
-         }
--        let mut search = row![field("Search chats", &j.search, |v| book(J::Filter(v))).width(Fill)]
--            .align_y(Center);
-+        let search_input = field("Search chats", &j.search, |v| book(J::Filter(v)))
-+            .width(Fill)
-+            .padding([7, 10])
-+            .style(|theme: &Theme, _| {
-+                let ink = theme.palette().text;
-+                text_input::Style {
-+                    background: CLEAR.into(),
-+                    border: Border::default(),
-+                    icon: surface(theme, MUTED),
-+                    placeholder: surface(theme, MUTED),
-+                    value: ink,
-+                    selection: surface(theme, ACCENT).scale_alpha(0.25),
-+                }
-+            });
-+        let mut search_inner = row![search_input].spacing(4).align_y(Center);
-         if !j.search.is_empty() {
--            search = search.push(quiet("Clear", book(J::Filter(String::new()))));
-+            search_inner = search_inner.push(session_pill_btn("Clear", book(J::Filter(String::new()))));
-         }
--        let filter_row = row![
--            control(
--                label("All").size(12),
--                msg(A::SessionFilter(sessions_db::SessionFilter::All)),
--                if self.session_filter == sessions_db::SessionFilter::All {
--                    SELECTED
--                } else {
--                    CLEAR
--                },
--            ),
--            control(
--                label("Agent").size(12),
--                msg(A::SessionFilter(sessions_db::SessionFilter::Agent)),
--                if self.session_filter == sessions_db::SessionFilter::Agent {
--                    SELECTED
--                } else {
--                    CLEAR
--                },
--            ),
--            control(
--                label("Text").size(12),
--                msg(A::SessionFilter(sessions_db::SessionFilter::Text)),
--                if self.session_filter == sessions_db::SessionFilter::Text {
--                    SELECTED
--                } else {
--                    CLEAR
--                },
--            ),
--            control(
--                label("Archived").size(12),
--                msg(A::SessionFilter(sessions_db::SessionFilter::Archived)),
--                if self.session_filter == sessions_db::SessionFilter::Archived {
--                    SELECTED
--                } else {
--                    CLEAR
--                },
--            ),
--        ]
--        .spacing(4);
--        let filters = column![heading, search, filter_row].spacing(8);
--        let mut sessions = column![].spacing(3).width(Fill);
-+        let search = container(search_inner)
-+            .padding([1, 4])
-+            .width(Fill)
-+            .style(|theme: &Theme| container::Style {
-+                background: Some(surface(theme, WHITE).into()),
-+                border: Border::default()
-+                    .rounded(9)
-+                    .width(1)
-+                    .color(surface(theme, LINE)),
-+                shadow: session_shadow(theme, false, false),
-+                ..Default::default()
-+            });
-+        let filter_row = container(
-+            row![
-+                session_filter_tab(
-+                    "All",
-+                    sessions_db::SessionFilter::All,
-+                    self.session_filter == sessions_db::SessionFilter::All,
-+                ),
-+                session_filter_tab(
-+                    "Agent",
-+                    sessions_db::SessionFilter::Agent,
-+                    self.session_filter == sessions_db::SessionFilter::Agent,
-+                ),
-+                session_filter_tab(
-+                    "Text",
-+                    sessions_db::SessionFilter::Text,
-+                    self.session_filter == sessions_db::SessionFilter::Text,
-+                ),
-+                session_filter_tab(
-+                    "Archived",
-+                    sessions_db::SessionFilter::Archived,
-+                    self.session_filter == sessions_db::SessionFilter::Archived,
-+                ),
-+            ]
-+            .spacing(3),
-+        )
-+        .padding(3)
-+        .width(Fill)
-+        .style(|theme: &Theme| container::Style {
-+            background: Some(surface(theme, HEAD).into()),
-+            border: Border::default()
-+                .rounded(9)
-+                .width(1)
-+                .color(surface(theme, LINE)),
-+            ..Default::default()
-+        });
-+        let filters = column![heading, search, filter_row].spacing(10);
-+        let mut sessions = column![].spacing(6).width(Fill).padding([2, 2]);
-         let mut has_sessions = false;
-         let filter = j.search.trim().to_lowercase();
-         let ascii_filter = filter.is_ascii();
-@@ -891,7 +1172,7 @@ impl State {
-             })
-             .clip(true)
-             .width(Fill);
--            let entry = control(
-+            let entry = session_entry_btn(
-                 column![
-                     title,
-                     row![
-@@ -899,34 +1180,19 @@ impl State {
-                             .size(12)
-                             .tone(MUTED)
-                             .width(Fill),
--                        label(age).size(12).tone(MUTED),
-+                        label(age).size(11.5).tone(MUTED),
-                     ]
-                     .spacing(4)
-                     .align_y(Center)
-                 ]
--                .spacing(3),
-+                .spacing(3)
-+                .into(),
-                 msg(A::OpenSavedSession(saved.id)),
--                CLEAR,
--            )
--            .padding(if selected { [4, 4] } else { [8, 10] })
--            .width(Fill);
-+                selected,
-+            );
-             if selected {
-                 if let Some(text) = &j.renaming {
--                    sessions = sessions.push(
--                        paper(
--                            row![
--                                field("Chat title", text, |v| book(J::Title(v)))
--                                    .width(Fill)
--                                    .on_submit(book(J::CommitTitle)),
--                                quiet("Save", book(J::CommitTitle)),
--                            ]
--                            .spacing(4)
--                            .align_y(Center),
--                            SELECTED,
--                        )
--                        .padding([6, 8])
--                        .width(Fill),
--                    );
-+                    sessions = sessions.push(session_rename_box(text));
-                 } else {
-                     sessions = sessions.push(session_box_with_actions(
-                         entry.into(),
-@@ -934,9 +1200,14 @@ impl State {
-                     ));
-                 }
+ pub(super) fn more() -> View<'static> {
+@@ -184,7 +203,8 @@ impl App {
+             .on_toggle(|on| M::Traffic(E::Logging(on)))
+             .text_size(13)
+             .size(15)
+-            .spacing(9);
++            .spacing(9)
++            .style(themed_toggler_style);
+         let help = control(glyph("\u{e897}", "?", 18.), M::Toggle(Popup::Logger), CLEAR).padding(2);
+         let row = row![
+             filter_button(summary, M::Toggle(Popup::Logger)),
+@@ -205,6 +225,7 @@ impl App {
+             label("Logging controls whether new imports and local listener summaries appear in Logger. Proxy history logging is configured in Proxy settings."),
+             label(format!("{} exchanges in the project. {} skipped while logging was off.",self.project.entries.len(),skipped)),
+             toggler(!log.paused).label(if log.paused{"Logging off"}else{"Logging on"}).size(16).text_size(14)
++                .style(themed_toggler_style)
+                 .on_toggle(|v|M::Traffic(E::Logging(v)))
+         ].spacing(12);
+         if skipped != 0 {
+@@ -348,6 +369,7 @@ impl App {
+                     .label("Filter on")
+                     .text_size(13)
+                     .size(16)
++                    .style(themed_toggler_style)
+                     .on_toggle(|v| M::Traffic(E::ProxyFilter(v))),
+             );
+             if let Some(c) = counts
+diff --git a/src/iced_ui/traffic/sites.rs b/src/iced_ui/traffic/sites.rs
+index e8ef2f1..de6af3a 100644
+--- a/src/iced_ui/traffic/sites.rs
++++ b/src/iced_ui/traffic/sites.rs
+@@ -708,11 +708,7 @@ impl canvas::Program<M> for FilterFunnel {
+         _: iced::mouse::Cursor,
+     ) -> Vec<canvas::Geometry> {
+         let mut frame = canvas::Frame::new(renderer, bounds.size());
+-        let color = if theme.extended_palette().is_dark {
+-            iced::Color::from_rgb8(176, 182, 192)
+-        } else {
+-            iced::Color::from_rgb8(96, 104, 118)
+-        };
++        let color = theme.palette().text.scale_alpha(0.72);
+         let funnel = canvas::Path::new(|b| {
+             b.move_to(iced::Point::new(1.5, 2.2));
+             b.line_to(iced::Point::new(11.5, 2.2));
+@@ -1136,38 +1132,17 @@ impl App {
+         .padding([4, 10])
+         .width(Fill)
+         .style(|theme: &iced::Theme, status| {
+-            let dark = theme.extended_palette().is_dark;
+-            let bg = match status {
+-                button::Status::Hovered => {
+-                    if dark {
+-                        iced::Color::from_rgb8(46, 48, 52)
+-                    } else {
+-                        iced::Color::from_rgb8(236, 239, 244)
+-                    }
+-                }
+-                _ => {
+-                    if dark {
+-                        iced::Color::from_rgb8(38, 40, 44)
+-                    } else {
+-                        iced::Color::from_rgb8(244, 246, 249)
+-                    }
+-                }
+-            };
+-            let border_color = if dark {
+-                iced::Color::from_rgb8(70, 74, 82)
+-            } else {
+-                iced::Color::from_rgb8(204, 210, 220)
+-            };
+-            let text_color = if dark {
+-                iced::Color::from_rgb8(216, 220, 226)
++            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
++            let bg = if hot {
++                surface(theme, SELECTED)
              } else {
--                let mut item = row![entry].spacing(2).align_y(Center);
-+                let mut item = row![entry].spacing(5).align_y(Center);
-                 if !self.sessions.iter().any(|s| s.db_id == Some(saved.id)) {
--                    item = item.push(quiet("×", msg(A::DeleteSavedSession(saved.id))));
-+                    item = item.push(session_icon_btn(
-+                        "×",
-+                        "Delete",
-+                        msg(A::DeleteSavedSession(saved.id)),
-+                        true,
-+                    ));
-                 }
-                 sessions = sessions.push(item);
-             }
-@@ -962,9 +1233,10 @@ impl State {
-             }
-             has_sessions = true;
-             let kind = if s.tools_enabled { "Agent" } else { "Text" };
--            let entry = control(
-+            let selected = i == self.index;
-+            let entry = session_entry_btn(
-                 column![
--                    container(if i == self.index {
-+                    container(if selected {
-                         bold(name).tone(ACCENT)
-                     } else {
-                         label(name)
-@@ -975,29 +1247,14 @@ impl State {
-                         .size(12)
-                         .tone(MUTED),
-                 ]
--                .spacing(3),
-+                .spacing(3)
-+                .into(),
-                 msg(A::Open(i)),
--                CLEAR,
--            )
--            .padding(if i == self.index { [4, 4] } else { [8, 10] })
--            .width(Fill);
--            if i == self.index {
-+                selected,
-+            );
-+            if selected {
-                 if let Some(text) = &j.renaming {
--                    sessions = sessions.push(
--                        paper(
--                            row![
--                                field("Chat title", text, |v| book(J::Title(v)))
--                                    .width(Fill)
--                                    .on_submit(book(J::CommitTitle)),
--                                quiet("Save", book(J::CommitTitle)),
--                            ]
--                            .spacing(4)
--                            .align_y(Center),
--                            SELECTED,
--                        )
--                        .padding([6, 8])
--                        .width(Fill),
--                    );
-+                    sessions = sessions.push(session_rename_box(text));
-                 } else {
-                     sessions = sessions.push(session_box_with_actions(
-                         entry.into(),
-@@ -1048,27 +1305,40 @@ impl State {
-             .height(Fill)
-             .into();
-         }
--        let storage = if current.tools_enabled {
-+        let (storage, persisted) = if current.tools_enabled {
-             if current.save_sqlite {
--                "Local saving enabled (redacted SQLite)"
-+                ("Local saving enabled (redacted SQLite)", true)
-             } else {
--                "Conversation in memory only"
-+                ("Conversation in memory only", false)
-             }
-         } else if current.record.keep && !current.private_history {
--            "Local saving enabled (plain text)"
-+            ("Local saving enabled (plain text)", true)
-         } else {
--            "Conversation in memory only"
-+            ("Conversation in memory only", false)
-         };
-+        let status_dot = container(space().width(7).height(7)).style(move |theme: &Theme| {
-+            let dot_color = if persisted {
-+                Color::from_rgb8(0x3D, 0x99, 0x70)
-+            } else {
-+                surface(theme, MUTED).scale_alpha(0.55)
-+            };
-+            container::Style {
-+                background: Some(dot_color.into()),
-+                border: Border::default().rounded(4),
-+                ..Default::default()
-+            }
-+        });
-         let body = column![
--            label(storage).size(12).tone(MUTED),
-+            row![status_dot, label(storage).size(11.5).tone(MUTED)]
-+                .spacing(6)
-+                .align_y(Center),
-             if self.page == Page::History {
--                btn("Back to chat", msg(A::Page(Page::Chat)))
-+                session_footer_btn("Back to chat", msg(A::Page(Page::Chat)))
-             } else {
--                btn("Manage chat", msg(A::Page(Page::History)))
-+                session_footer_btn("Manage chat", msg(A::Page(Page::History)))
-             }
--            .width(Fill)
-         ]
--        .spacing(8);
-+        .spacing(10);
-         column![filters, history, hline(), body]
-             .spacing(12)
-             .height(Fill)
-@@ -1084,7 +1354,7 @@ impl State {
-                 field("Chat name", text, |v| book(J::Title(v)))
-                     .width(Fill)
-                     .on_submit(book(J::CommitTitle)),
--                btn("Save name", book(J::CommitTitle)),
-+                session_pill_btn("Save name", book(J::CommitTitle)),
-             ]
-         } else {
-             let archive = if current.record.archived {
-@@ -1094,8 +1364,8 @@ impl State {
+-                iced::Color::from_rgb8(48, 54, 64)
++                surface(theme, HEAD)
              };
-             row![
-                 bold("Current session").size(12).tone(MUTED).width(Fill),
--                btn("Rename", book(J::Rename)),
--                btn(archive, book(J::Archive)),
-+                session_pill_btn("Rename", book(J::Rename)),
-+                session_pill_btn(archive, book(J::Archive)),
-             ]
-         };
-         let mut actions = column![
+             button::Style {
+                 background: Some(bg.into()),
+-                text_color,
++                text_color: theme.palette().text,
+                 border: iced::Border {
+-                    color: border_color,
++                    color: surface(theme, LINE),
+                     width: 1.0,
+                     radius: 4.0.into(),
+                 },
+diff --git a/src/iced_ui/widgets.rs b/src/iced_ui/widgets.rs
+index 575b54b..b4e1f6d 100644
+--- a/src/iced_ui/widgets.rs
++++ b/src/iced_ui/widgets.rs
+@@ -274,6 +274,52 @@ pub fn primary<'a>(name: impl text::IntoFragment<'a>, msg: Message) -> Button<'a
+     });
+     control(caption, msg, ACCENT).padding([6, 16])
+ }
++
++pub fn themed_toggler_style(
++    theme: &iced::Theme,
++    status: iced::widget::toggler::Status,
++) -> iced::widget::toggler::Style {
++    use iced::widget::toggler::Status;
++    let primary = theme.palette().primary;
++    let (is_toggled, hovered, disabled) = match status {
++        Status::Active { is_toggled } => (is_toggled, false, false),
++        Status::Hovered { is_toggled } => (is_toggled, true, false),
++        Status::Disabled { is_toggled } => (is_toggled, false, true),
++    };
++    let background = if is_toggled {
++        if hovered {
++            primary.scale_alpha(0.88)
++        } else if disabled {
++            primary.scale_alpha(0.5)
++        } else {
++            primary
++        }
++    } else if hovered {
++        surface(theme, SELECTED)
++    } else {
++        surface(theme, HEAD)
++    };
++    let foreground = if is_toggled {
++        on_accent(primary)
++    } else {
++        theme.palette().text.scale_alpha(if disabled { 0.45 } else { 0.72 })
++    };
++    iced::widget::toggler::Style {
++        background: background.into(),
++        background_border_width: 1.0,
++        background_border_color: if is_toggled {
++            primary
++        } else {
++            surface(theme, LINE)
++        },
++        foreground: foreground.into(),
++        foreground_border_width: 0.0,
++        foreground_border_color: CLEAR,
++        text_color: Some(theme.palette().text),
++        border_radius: None,
++        padding_ratio: 0.14,
++    }
++}
+ pub fn tab<'a>(name: impl text::IntoFragment<'a>, msg: Message, active: bool) -> View<'a> {
+     let item = container(label(name).wrapping(text::Wrapping::None))
+         .height(33)

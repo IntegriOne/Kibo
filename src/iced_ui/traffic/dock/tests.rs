@@ -2130,11 +2130,13 @@ fn ctrl_r_copies_the_selected_request_from_proxy_and_target_even_from_response()
             && request.contains("Content-Type: text/plain")
             && request.ends_with("Local document")
     );
-    for (tab, page, row, response) in [(Tab::Proxy, 1, 212., 451.), (Tab::Target, 0, 277., 471.)] {
+    for (tab, page, row, response_x, response_y) in
+        [(Tab::Proxy, 1, 212., 540., 451.), (Tab::Target, 0, 277., 700., 471.)]
+    {
         let _ = app.update(M::Go(tab, page));
         ui.click(&mut app, 440., row, Left);
         assert_eq!(app.message_selection(), Some(1));
-        ui.click(&mut app, 540., response, Left);
+        ui.click(&mut app, response_x, response_y, Left);
         assert!(app.traffic.active_response);
         let count = app.project.drafts.len();
         ui.ctrl(&mut app, "r");
@@ -2155,7 +2157,7 @@ fn ctrl_r_copies_the_selected_request_from_proxy_and_target_even_from_response()
     assert_eq!(app.project.drafts.len(), 3);
     assert_eq!(app.project.drafts[2], request);
     let _ = app.update(M::Go(Tab::Target, 0));
-    ui.click(&mut app, 540., 471., mouse::Button::Right);
+    ui.click(&mut app, 700., 471., mouse::Button::Right);
     ui.ctrl(&mut app, "r");
     assert_eq!(app.tab, Tab::Repeater);
     assert_eq!(app.project.drafts.len(), 4);
