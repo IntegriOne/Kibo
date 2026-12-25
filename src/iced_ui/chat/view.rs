@@ -2901,6 +2901,16 @@ fn tool_permission_note(name: &str) -> Option<&'static str> {
         "get_intruder_result_detail" => "Reads full request/response and grep values for one Intruder row (0=baseline).",
         "read_skill" => "Reads the full procedure of an approved skill saved in Memory & skills.",
         "propose_skill" => "Stages a reusable, non-sensitive procedural skill in Pending review.",
+        "create_goal" => "Creates and activates a new session goal with an empty sub-goal list.",
+        "read_goal" => "Reads the active session goal, phase, progress, and sub-goal list.",
+        "update_goal" => "Updates the active goal's title, phase, reason, or decisions.",
+        "finish_goal" => "Marks the active goal completed after all sub-goals are finished.",
+        "delete_goal" => "Deletes the active or indexed goal from the session plan.",
+        "create_sub_goals" => "Adds or replaces ordered sub-goals for the active session goal.",
+        "read_sub_goal" => "Reads one sub-goal by step number or the current pending sub-goal.",
+        "update_sub_goal" => "Updates a sub-goal's title, criteria, guidance, evidence, or status.",
+        "finish_sub_goal" => "Marks a sub-goal completed and returns the next pending sub-goal.",
+        "delete_sub_goal" => "Deletes a sub-goal by 1-based step number from the active goal.",
         _ => return None,
     })
 }

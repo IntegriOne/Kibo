@@ -1,39 +1,95 @@
-diff --git a/src/extensions/ipc/runtime.rs b/src/extensions/ipc/runtime.rs
-index 1215aa1..daeec46 100644
---- a/src/extensions/ipc/runtime.rs
-+++ b/src/extensions/ipc/runtime.rs
-@@ -1334,16 +1334,19 @@ for line in sys.stdin:
-               "command": "python3",
-               "args": ["-u", "main.py"],
-               "permissions": ["http_modify"],
--              "hook_timeout_ms": 200
-+              "hook_timeout_ms": 350
-             }"#,
-             r#"
- import json, sys, time
- for line in sys.stdin:
-     msg = json.loads(line)
--    if msg.get("method") == "hook.http_request":
-+    if msg.get("method") == "kibo.init":
-+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "log.output", "params": {"message": "hook-ready"}}) + "\n")
-+        sys.stdout.flush()
-+    elif msg.get("method") == "hook.http_request":
-         url = msg["params"]["url"]
-         if "slow" in url:
--            time.sleep(1.0)
-+            time.sleep(1.2)
-             continue
-         sys.stdout.write(json.dumps({
-             "jsonrpc": "2.0",
-@@ -1358,6 +1361,11 @@ for line in sys.stdin:
-         let id = host
-             .load_folder(dir.path(), "Demo", "standard", Value::Null)
-             .unwrap();
-+        let ready = wait_until(Duration::from_secs(5), || {
-+            let _ = host.poll_all();
-+            host.get(&id).unwrap().output_text().contains("hook-ready")
-+        });
-+        assert!(ready, "expected python hook extension to finish booting before invoking hook");
-         let inst = host.get(&id).unwrap();
+diff --git a/src/iced_ui/chat/tests.rs b/src/iced_ui/chat/tests.rs
+index 9bfb455..033ffec 100644
+--- a/src/iced_ui/chat/tests.rs
++++ b/src/iced_ui/chat/tests.rs
+@@ -120,7 +120,7 @@ fn chat_layout_permissions_guide_is_read_only_and_matches_registry() {
  
-         let fast = inst
+     // Tall viewport ensures every row inside the scrollable guide is visible for name checks.
+     app.width = 1280. * app.zoom;
+-    app.height = 2400. * app.zoom;
++    app.height = 3600. * app.zoom;
+     for source in [Page::Settings, Page::Context, Page::Help] {
+         act(&mut app, A::Page(source));
+         let layout = TestLayout::window(&app, app.main_window);
+@@ -5484,14 +5484,25 @@ fn dynamic_goal_and_sub_goal_tools_manage_lifecycle_and_render_in_ui() {
+     assert_eq!(added["added"], 3);
+     assert_eq!(added["goal"]["total"], 3);
+ 
+-    // UI activity snapshot dynamically renders all 3 sub-goals with #1 Running and #2 Pending.
++    // UI activity snapshot dynamically renders all 3 sub-goals; while idle (Ready) they are Pending,
++    // and while a turn is actively running (status == Running), the first incomplete sub-goal is Running.
+     let cfg = kibo::agents::orchestrator::ProviderOrchestratorConfig::default();
+-    let snap = app.chat.sessions[0]
++    let snap_idle = app.chat.sessions[0]
+         .activity_snapshot(&cfg)
+         .expect("activity snapshot should render active goal");
+-    assert_eq!(snap.goal_title, "Audit checkout API");
+-    assert_eq!(snap.tasks.len(), 3);
+-    assert_eq!(snap.tasks[0].title, "Map checkout endpoints");
++    assert_eq!(snap_idle.goal_title, "Audit checkout API");
++    assert_eq!(snap_idle.tasks.len(), 3);
++    assert_eq!(snap_idle.tasks[0].title, "Map checkout endpoints");
++    assert_eq!(
++        snap_idle.tasks[0].state,
++        kibo::agents::orchestrator::TaskRunState::Pending
++    );
++
++    // Simulate active execution so activity_snapshot highlights the first pending sub-goal as Running.
++    app.chat.sessions[0].writing = Some(writing::Step::Section(0));
++    let snap = app.chat.sessions[0]
++        .activity_snapshot(&cfg)
++        .expect("activity snapshot should render active goal while running");
+     assert_eq!(
+         snap.tasks[0].state,
+         kibo::agents::orchestrator::TaskRunState::Running
+@@ -5500,6 +5511,7 @@ fn dynamic_goal_and_sub_goal_tools_manage_lifecycle_and_render_in_ui() {
+         snap.tasks[1].state,
+         kibo::agents::orchestrator::TaskRunState::Pending
+     );
++    app.chat.sessions[0].writing = None;
+ 
+     // 4. read_sub_goal (omitting step) reads current sub-goal #1.
+     let sg1 = app
+@@ -5538,10 +5550,13 @@ fn dynamic_goal_and_sub_goal_tools_manage_lifecycle_and_render_in_ui() {
+     assert_eq!(fin1["all_sub_goals_done"], false);
+     assert_eq!(fin1["next_sub_goal"]["step"], 2);
+ 
++    app.chat.sessions[0].writing = Some(writing::Step::Section(1));
+     let snap2 = app.chat.sessions[0]
+         .activity_snapshot(&cfg)
+         .expect("activity snapshot should update dynamically");
+     assert_eq!(snap2.tasks.len(), 2);
++    assert_eq!(snap2.done, 1);
++    assert_eq!(snap2.total, 2);
+     assert_eq!(
+         snap2.tasks[0].state,
+         kibo::agents::orchestrator::TaskRunState::Completed
+@@ -5550,6 +5565,7 @@ fn dynamic_goal_and_sub_goal_tools_manage_lifecycle_and_render_in_ui() {
+         snap2.tasks[1].state,
+         kibo::agents::orchestrator::TaskRunState::Running
+     );
++    app.chat.sessions[0].writing = None;
+ 
+     // 7. finish_goal still blocked while #2 is incomplete.
+     let err2 = app
+diff --git a/src/iced_ui/chat/view.rs b/src/iced_ui/chat/view.rs
+index ea6b777..ab53cec 100644
+--- a/src/iced_ui/chat/view.rs
++++ b/src/iced_ui/chat/view.rs
+@@ -2901,6 +2901,16 @@ fn tool_permission_note(name: &str) -> Option<&'static str> {
+         "get_intruder_result_detail" => "Reads full request/response and grep values for one Intruder row (0=baseline).",
+         "read_skill" => "Reads the full procedure of an approved skill saved in Memory & skills.",
+         "propose_skill" => "Stages a reusable, non-sensitive procedural skill in Pending review.",
++        "create_goal" => "Creates and activates a new session goal with an empty sub-goal list.",
++        "read_goal" => "Reads the active session goal, phase, progress, and sub-goal list.",
++        "update_goal" => "Updates the active goal's title, phase, reason, or decisions.",
++        "finish_goal" => "Marks the active goal completed after all sub-goals are finished.",
++        "delete_goal" => "Deletes the active or indexed goal from the session plan.",
++        "create_sub_goals" => "Adds or replaces ordered sub-goals for the active session goal.",
++        "read_sub_goal" => "Reads one sub-goal by step number or the current pending sub-goal.",
++        "update_sub_goal" => "Updates a sub-goal's title, criteria, guidance, evidence, or status.",
++        "finish_sub_goal" => "Marks a sub-goal completed and returns the next pending sub-goal.",
++        "delete_sub_goal" => "Deletes a sub-goal by 1-based step number from the active goal.",
+         _ => return None,
+     })
+ }

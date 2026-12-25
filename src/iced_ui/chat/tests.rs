@@ -120,7 +120,7 @@ fn chat_layout_permissions_guide_is_read_only_and_matches_registry() {
 
     // Tall viewport ensures every row inside the scrollable guide is visible for name checks.
     app.width = 1280. * app.zoom;
-    app.height = 2400. * app.zoom;
+    app.height = 3600. * app.zoom;
     for source in [Page::Settings, Page::Context, Page::Help] {
         act(&mut app, A::Page(source));
         let layout = TestLayout::window(&app, app.main_window);
@@ -5484,14 +5484,25 @@ fn dynamic_goal_and_sub_goal_tools_manage_lifecycle_and_render_in_ui() {
     assert_eq!(added["added"], 3);
     assert_eq!(added["goal"]["total"], 3);
 
-    // UI activity snapshot dynamically renders all 3 sub-goals with #1 Running and #2 Pending.
+    // UI activity snapshot dynamically renders all 3 sub-goals; while idle (Ready) they are Pending,
+    // and while a turn is actively running (status == Running), the first incomplete sub-goal is Running.
     let cfg = kibo::agents::orchestrator::ProviderOrchestratorConfig::default();
-    let snap = app.chat.sessions[0]
+    let snap_idle = app.chat.sessions[0]
         .activity_snapshot(&cfg)
         .expect("activity snapshot should render active goal");
-    assert_eq!(snap.goal_title, "Audit checkout API");
-    assert_eq!(snap.tasks.len(), 3);
-    assert_eq!(snap.tasks[0].title, "Map checkout endpoints");
+    assert_eq!(snap_idle.goal_title, "Audit checkout API");
+    assert_eq!(snap_idle.tasks.len(), 3);
+    assert_eq!(snap_idle.tasks[0].title, "Map checkout endpoints");
+    assert_eq!(
+        snap_idle.tasks[0].state,
+        kibo::agents::orchestrator::TaskRunState::Pending
+    );
+
+    // Simulate active execution so activity_snapshot highlights the first pending sub-goal as Running.
+    app.chat.sessions[0].writing = Some(writing::Step::Section(0));
+    let snap = app.chat.sessions[0]
+        .activity_snapshot(&cfg)
+        .expect("activity snapshot should render active goal while running");
     assert_eq!(
         snap.tasks[0].state,
         kibo::agents::orchestrator::TaskRunState::Running
@@ -5500,6 +5511,7 @@ fn dynamic_goal_and_sub_goal_tools_manage_lifecycle_and_render_in_ui() {
         snap.tasks[1].state,
         kibo::agents::orchestrator::TaskRunState::Pending
     );
+    app.chat.sessions[0].writing = None;
 
     // 4. read_sub_goal (omitting step) reads current sub-goal #1.
     let sg1 = app
@@ -5538,10 +5550,13 @@ fn dynamic_goal_and_sub_goal_tools_manage_lifecycle_and_render_in_ui() {
     assert_eq!(fin1["all_sub_goals_done"], false);
     assert_eq!(fin1["next_sub_goal"]["step"], 2);
 
+    app.chat.sessions[0].writing = Some(writing::Step::Section(1));
     let snap2 = app.chat.sessions[0]
         .activity_snapshot(&cfg)
         .expect("activity snapshot should update dynamically");
     assert_eq!(snap2.tasks.len(), 2);
+    assert_eq!(snap2.done, 1);
+    assert_eq!(snap2.total, 2);
     assert_eq!(
         snap2.tasks[0].state,
         kibo::agents::orchestrator::TaskRunState::Completed
@@ -5550,6 +5565,7 @@ fn dynamic_goal_and_sub_goal_tools_manage_lifecycle_and_render_in_ui() {
         snap2.tasks[1].state,
         kibo::agents::orchestrator::TaskRunState::Running
     );
+    app.chat.sessions[0].writing = None;
 
     // 7. finish_goal still blocked while #2 is incomplete.
     let err2 = app
