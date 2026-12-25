@@ -2654,3 +2654,56 @@ fn send_to_comparer_loads_exact_single_half_across_tools_and_empty_views() {
     assert_eq!(restored.comparer_counter, 4);
     assert_eq!(restored.comparer_items.len(), 3);
 }
+
+#[test]
+fn zz_debug_render_filter_and_exit() {
+    use iced::advanced::{clipboard, mouse, renderer::Headless};
+    let render = |app: &App, name: &str| {
+        let mut r = renderer(FACE, iced::Pixels(16.));
+        let size = iced::Size::new(app.width / app.zoom, app.height / app.zoom);
+        let mut ui = iced_runtime::UserInterface::build(
+            app.window_view(app.main_window),
+            size,
+            Default::default(),
+            &mut r,
+        );
+        let theme = app.settings.store.current.theme();
+        ui.draw(
+            &mut r,
+            &theme,
+            &Default::default(),
+            mouse::Cursor::Unavailable,
+        );
+        let px = r.screenshot(
+            iced::Size::new(size.width as u32, size.height as u32),
+            1.,
+            theme.palette().background,
+        );
+        image::save_buffer(
+            format!("target/{name}.png"),
+            &px,
+            size.width as u32,
+            size.height as u32,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+        let _ = clipboard::Null;
+    };
+    for (w, h) in [(1280., 800.), (850., 560.)] {
+        let mut app = App {
+            project: project(),
+            width: w,
+            height: h,
+            ..Default::default()
+        };
+        app.go(Tab::Proxy, 1);
+        let _ = app.update(Message::Traffic(traffic::Event::Select(0)));
+        render(&app, &format!("debug-proxy-{w}"));
+        let _ = app.update(Message::Toggle(Popup::Filter));
+        render(&app, &format!("debug-filter-{w}"));
+        let _ = app.update(Message::Dismiss);
+        app.dirty = true;
+        let _ = app.update(Message::Window(Window::Exit));
+        render(&app, &format!("debug-exit-{w}"));
+    }
+}

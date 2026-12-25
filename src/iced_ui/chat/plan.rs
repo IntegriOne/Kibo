@@ -134,6 +134,16 @@ impl Plan {
         self.goals.last().filter(|g| g.phase == Phase::Running)
     }
 
+    /// Auto-renews the plan for a new goal: any unfinished goal (running,
+    /// paused, or blocked) is cancelled with `reason` so the new goal starts
+    /// without a manual cancellation step. Results already saved to target
+    /// memory stay untouched.
+    pub fn auto_cancel_active(&mut self, reason: &str) {
+        if let Some(goal) = self.goals.last_mut().filter(|g| !g.ended()) {
+            goal.transition(Phase::Cancelled, reason);
+        }
+    }
+
     pub fn command(&mut self, args: &str) -> Result<(), &'static str> {
         let (verb, rest) = args.trim().split_once(' ').unwrap_or((args.trim(), ""));
         let rest = rest.trim();
@@ -153,9 +163,7 @@ impl Plan {
                 | "complete"
                 | "fail"
         ) {
-            if self.goals.last().is_some_and(|g| !g.ended()) {
-                return Err("Finish or cancel the current goal first.");
-            }
+            self.auto_cancel_active("Superseded by a new goal (auto-renew).");
             let title = if verb == "start" { rest } else { args };
             if title.is_empty() {
                 return Err("Enter an objective.");

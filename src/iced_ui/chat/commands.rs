@@ -1331,17 +1331,15 @@ impl State {
                         s.status =
                             "Turn off Save locally before running a project workflow.".into();
                         consume = false;
-                    } else if !unsent_goal_draft
-                        && let Some(blocking) =
-                            s.record.plan.goals.last().filter(|g| !g.ended())
-                    {
-                        self.page = Page::Chat;
-                        s.status = format!(
-                            "Finish or cancel '{}' first (run /goal cancel).",
-                            blocking.title
-                        );
-                        consume = false;
                     } else {
+                        // Auto-renew: an unfinished goal is cancelled so the new
+                        // workflow starts without a manual cancellation step.
+                        if !unsent_goal_draft {
+                            s.record.plan.auto_cancel_active(&format!(
+                                "Superseded by the new workflow '{}'.",
+                                positional[0]
+                            ));
+                        }
                         let first = positional[0];
                         let target_url = positional
                             .iter()
@@ -1480,18 +1478,16 @@ impl State {
                         s.status =
                             "Turn off Save locally before starting a project workflow.".into();
                         consume = false;
-                    } else if !unsent_goal_draft
-                        && let Some(blocking) =
-                            s.record.plan.goals.last().filter(|g| !g.ended())
-                    {
-                        s.status = format!(
-                            "Finish or cancel '{}' first (run /goal cancel).",
-                            blocking.title
-                        );
-                        consume = false;
                     } else {
                         if unsent_goal_draft {
                             s.record.plan.goals.pop();
+                        } else {
+                            // Auto-renew: cancel an unfinished goal so the new
+                            // workflow starts without a manual step.
+                            s.record.plan.auto_cancel_active(&format!(
+                                "Superseded by the new workflow '{}'.",
+                                args
+                            ));
                         }
                         let goal = super::pentest::build_workflow_goal(args);
                         let preset_proc = super::pentest::find_preset(args);

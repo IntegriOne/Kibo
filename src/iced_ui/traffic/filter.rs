@@ -516,30 +516,29 @@ impl App {
         } else {
             grid.push(top).push(bottom)
         };
-        // Keep the footer visible on smaller windows, including validation errors.
-        let reserved = if panel.error.is_empty() { 130. } else { 175. };
-        let form_height = (self.height / self.zoom - reserved).max(180.);
-        let mut form = column![
-            container(scrollable(grid).height(iced::Length::Shrink)).max_height(form_height)
-        ]
-        .spacing(10);
+        // Bound the entire dialog body (including validation errors and action buttons)
+        // to the window height so the footer stays inside the white dialog container.
+        let dialog_height = (self.height / self.zoom - 96.).max(180.);
+        let mut form = column![grid].spacing(10);
         if !panel.error.is_empty() {
             form = form.push(label(&panel.error).tone(SEVERITIES[0]));
         }
-        form.push(hline())
-            .push(
-                row![
-                    btn("Show all", send(A::All(true))),
-                    (!d.script_mode).then(|| btn("Hide all", send(A::All(false)))),
-                    btn("Revert changes", send(A::Revert)),
-                    space().width(Fill),
-                    btn("Cancel", M::Dismiss),
-                    btn("Apply", send(A::Apply(false))),
-                    primary("Apply & close", send(A::Apply(true)))
-                ]
-                .spacing(7)
-                .align_y(Center),
-            )
+        form = form.push(hline()).push(
+            row![
+                btn("Show all", send(A::All(true))),
+                (!d.script_mode).then(|| btn("Hide all", send(A::All(false)))),
+                btn("Revert changes", send(A::Revert)),
+                space().width(Fill),
+                btn("Cancel", M::Dismiss),
+                btn("Apply", send(A::Apply(false))),
+                primary("Apply & close", send(A::Apply(true)))
+            ]
+            .spacing(7)
+            .align_y(Center),
+        );
+        container(scrollable(form).height(iced::Length::Shrink))
+            .max_height(dialog_height)
+            .clip(true)
             .into()
     }
 }

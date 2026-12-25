@@ -299,6 +299,36 @@ fn goal_start_syntax_keeps_only_the_objective_in_the_review_draft() {
 }
 
 #[test]
+fn starting_a_new_goal_auto_cancels_the_running_one() {
+    let mut app = open();
+    let s = active(&mut app);
+    s.workflow_active = true;
+    s.record
+        .plan
+        .goals
+        .push(plan::Goal::new_running(
+            "First mission".into(),
+            vec![],
+            vec![],
+            vec![],
+            "",
+        ));
+    enter(&mut app, "/goal start Second mission");
+
+    let plan = &active(&mut app).record.plan;
+    assert_eq!(plan.goals.len(), 2);
+    assert_eq!(plan.goals[0].title, "First mission");
+    assert_eq!(plan.goals[0].phase, plan::Phase::Cancelled);
+    assert!(
+        plan.goals[0].reason.contains("auto-renew"),
+        "{}",
+        plan.goals[0].reason
+    );
+    assert_eq!(plan.active().unwrap().title, "Second mission");
+    assert_eq!(plan.active().unwrap().phase, plan::Phase::Running);
+}
+
+#[test]
 fn goal_view_button_is_next_to_attach_and_keeps_the_composer_draft() {
     let mut app = App::default();
     app.chat.notice_remaining = 0;

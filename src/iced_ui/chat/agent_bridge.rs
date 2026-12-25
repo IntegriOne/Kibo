@@ -6824,9 +6824,11 @@ impl App {
                         .map(str::trim)
                         .filter(|t| !t.is_empty())
                         .ok_or("Missing workflow target preset name or objective.")?;
-                    if s.record.plan.goals.last().is_some_and(|g| !g.ended()) {
-                        return Err("Finish or cancel the active workflow/goal first.".into());
-                    }
+                    // Auto-renew: cancel an unfinished goal so the new workflow
+                    // starts without a manual cancellation step.
+                    s.record
+                        .plan
+                        .auto_cancel_active("Superseded by a new workflow (auto-renew).");
                     let goal = super::pentest::build_workflow_goal(target);
                     let step_count = goal.tasks.len();
                     let title = goal.title.clone();

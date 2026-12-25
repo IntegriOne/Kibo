@@ -218,6 +218,7 @@ impl App {
                     | P::Report
                     | P::OutOfScopePrompt
                     | P::ShowInBrowser
+                    | P::Filter
                     | P::Intercept(traffic::intercept::Menu::RecordIssue)
             );
             let background = if shade {
