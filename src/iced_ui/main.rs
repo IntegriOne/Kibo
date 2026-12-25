@@ -391,6 +391,12 @@ impl App {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TopTab {
+    Builtin(Tab),
+    Extension(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
     #[default]
@@ -534,6 +540,9 @@ enum Window {
 #[derive(Clone, Debug)]
 enum Message {
     Select(Tab),
+    TabDragStart(TopTab),
+    TabDragHover(TopTab),
+    TabDragEnd,
     Extension(extensions::Event),
     ScrollTabs(f32),
     Mcp(tools::mcp::Event),
@@ -1041,6 +1050,9 @@ struct App {
     project_revision: u64,
     project_epoch: u64,
     tab: Tab,
+    active_extension_tab: Option<String>,
+    tab_order: Vec<TopTab>,
+    dragging_tab: Option<TopTab>,
     pages: [usize; Tab::ALL.len()],
     status: String,
     events: EventLog,
@@ -1136,6 +1148,9 @@ impl Default for App {
             project_revision: 0,
             project_epoch: next_project_epoch(),
             tab: Tab::Dashboard,
+            active_extension_tab: None,
+            tab_order: Tab::ALL.into_iter().map(TopTab::Builtin).collect(),
+            dragging_tab: None,
             pages: [0; Tab::ALL.len()],
             status: String::new(),
             events: EventLog::default(),
@@ -1234,7 +1249,48 @@ impl App {
     fn page(&self) -> usize {
         self.pages[self.tab as usize]
     }
+    pub(crate) fn sync_extension_tabs(&mut self) {
+        let active_exts = self.extensions.top_level_tabs();
+        self.tab_order.retain(|item| match item {
+            TopTab::Builtin(_) => true,
+            TopTab::Extension(id) => active_exts.iter().any(|(eid, _)| eid == id),
+        });
+        for (ext_id, _) in &active_exts {
+            let entry = TopTab::Extension(ext_id.clone());
+            if !self.tab_order.contains(&entry) {
+                self.tab_order.push(entry);
+            }
+        }
+        if let Some(active_id) = &self.active_extension_tab
+            && !active_exts.iter().any(|(eid, _)| eid == active_id)
+        {
+            self.active_extension_tab = None;
+        }
+        if let Some(TopTab::Extension(drag_id)) = &self.dragging_tab
+            && !active_exts.iter().any(|(eid, _)| eid == drag_id)
+        {
+            self.dragging_tab = None;
+        }
+    }
+
+    fn move_top_tab(&mut self, dragged: &TopTab, target: &TopTab) {
+        if dragged == target {
+            return;
+        }
+        let Some(from) = self.tab_order.iter().position(|t| t == dragged) else {
+            return;
+        };
+        let Some(to) = self.tab_order.iter().position(|t| t == target) else {
+            return;
+        };
+        if from != to {
+            let item = self.tab_order.remove(from);
+            self.tab_order.insert(to, item);
+        }
+    }
+
     fn go(&mut self, tab: Tab, page: usize) {
+        self.active_extension_tab = None;
         if self.intercept_page() {
             self.traffic.intercept.pending_paste = None;
         }
@@ -1420,6 +1476,16 @@ impl App {
             self.auto_save_timer(),
             self.backup_timer(),
             freeze,
+            if self.dragging_tab.is_some() {
+                iced::event::listen_with(|event, _, _| match event {
+                    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                        iced::mouse::Button::Left,
+                    )) => Some(Message::TabDragEnd),
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
             window::close_requests().map(Message::Close),
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
         ])
@@ -1781,6 +1847,28 @@ impl App {
                 if tab == Tab::Chat {
                     return self.chat.load_chats(self.project_file.as_deref());
                 }
+            }
+            M::TabDragStart(top_tab) => {
+                self.dragging_tab = Some(top_tab.clone());
+                match top_tab {
+                    TopTab::Builtin(tab) => {
+                        self.go(tab, self.pages[tab as usize]);
+                        if tab == Tab::Chat {
+                            return self.chat.load_chats(self.project_file.as_deref());
+                        }
+                    }
+                    TopTab::Extension(ext_id) => {
+                        self.active_extension_tab = Some(ext_id);
+                    }
+                }
+            }
+            M::TabDragHover(target) => {
+                if let Some(dragged) = self.dragging_tab.clone() {
+                    self.move_top_tab(&dragged, &target);
+                }
+            }
+            M::TabDragEnd => {
+                self.dragging_tab = None;
             }
             M::Page(page) => self.go(self.tab, page),
             M::Go(tab, page) => {

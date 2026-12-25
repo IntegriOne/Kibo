@@ -1,3 +1,4 @@
+use crate::TopTab;
 use super::*;
 use crate::tests::{TestLayout, renderer};
 use iced::{
@@ -383,4 +384,89 @@ fn scan_history_replays_existing_project_entries_to_loaded_extension() {
     assert_eq!(app.project.issues.len(), 1);
     assert_eq!(app.project.issues[0].host, "preexisting.example");
     click(&mut app, "Remove");
+}
+
+#[test]
+fn top_tabs_support_drag_and_drop_reordering() {
+    let mut app = App::default();
+    assert_eq!(app.tab_order[0], TopTab::Builtin(Tab::Dashboard));
+    let repeater_initial = app
+        .tab_order
+        .iter()
+        .position(|t| *t == TopTab::Builtin(Tab::Repeater))
+        .expect("Repeater tab present");
+    assert!(repeater_initial > 0);
+
+    // Drag Repeater over Dashboard (leftmost position).
+    let _ = app.update(M::TabDragStart(TopTab::Builtin(Tab::Repeater)));
+    assert_eq!(app.tab, Tab::Repeater);
+    assert_eq!(app.dragging_tab, Some(TopTab::Builtin(Tab::Repeater)));
+
+    let _ = app.update(M::TabDragHover(TopTab::Builtin(Tab::Dashboard)));
+    let _ = app.update(M::TabDragEnd);
+
+    assert!(app.dragging_tab.is_none());
+    assert_eq!(app.tab_order[0], TopTab::Builtin(Tab::Repeater));
+    assert_eq!(app.tab_order[1], TopTab::Builtin(Tab::Dashboard));
+    assert_eq!(app.tab_order.len(), Tab::ALL.len());
+}
+
+#[test]
+fn loaded_ipc_extension_adds_top_level_tab_after_agents_renders_view_and_removes_on_unload() {
+    let example_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("sdk")
+        .join("examples")
+        .join("header_auditor_py");
+    if !example_dir.join("extension.json").is_file() {
+        return;
+    }
+
+    let mut app = App::default();
+    app.go(Tab::Extensions, 0);
+    pick(&mut app, example_dir.to_string_lossy().as_ref());
+    click(&mut app, "Add folder");
+
+    let ext_tab = TopTab::Extension("kibo.header-auditor".to_owned());
+    assert_eq!(
+        app.tab_order.last(),
+        Some(&ext_tab),
+        "newly loaded IPC UI extension must appear as a top-level tab after Agents"
+    );
+
+    // Wait for initial ui.render from the background IPC extension.
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(3) {
+        let _ = app.update(M::Extension(Event::Poll));
+        if app
+            .extensions
+            .host
+            .get_by_folder(&example_dir)
+            .is_some_and(|i| !i.surfaces.is_empty())
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // Select the top-level extension tab and verify its UI renders directly in the main window.
+    let _ = app.update(M::TabDragStart(ext_tab.clone()));
+    let _ = app.update(M::TabDragEnd);
+    assert_eq!(app.active_extension_tab.as_deref(), Some("kibo.header-auditor"));
+    let layout = TestLayout::window(&app, app.main_window);
+    assert!(
+        layout.has_text("Security Header Auditor"),
+        "top-level extension tab should render extension name and UI"
+    );
+
+    // Extension tab can also be dragged to the leftmost position.
+    let _ = app.update(M::TabDragStart(ext_tab.clone()));
+    let _ = app.update(M::TabDragHover(TopTab::Builtin(Tab::Dashboard)));
+    let _ = app.update(M::TabDragEnd);
+    assert_eq!(app.tab_order[0], ext_tab);
+
+    // Unloading/removing the extension removes its top-level tab and exits active_extension_tab.
+    app.go(Tab::Extensions, 0);
+    click(&mut app, "Remove");
+    assert!(!app.tab_order.contains(&ext_tab));
+    assert!(app.active_extension_tab.is_none());
 }

@@ -11,12 +11,55 @@ impl App {
     pub(super) fn view(&self) -> View<'_> {
         let width = self.width / self.zoom;
         let header = self.menu_bar();
-        let tabs = Tab::ALL.iter().fold(row![], |r, &t| {
-            let button = tab(t.label(), M::Select(t), self.tab == t);
-            if t == Tab::Proxy {
-                r.push(proxy_badge(self, button, 49.))
+        let tabs = self.tab_order.iter().fold(row![], |r, top_tab| {
+            let (caption, active, is_proxy) = match top_tab {
+                TopTab::Builtin(t) => (
+                    t.label().to_owned(),
+                    self.active_extension_tab.is_none() && self.tab == *t,
+                    *t == Tab::Proxy,
+                ),
+                TopTab::Extension(ext_id) => {
+                    let Some(ext_name) = self.extensions.extension_tab_label(ext_id) else {
+                        return r;
+                    };
+                    (
+                        ext_name.to_owned(),
+                        self.active_extension_tab.as_deref() == Some(ext_id.as_str()),
+                        false,
+                    )
+                }
+            };
+            let dragging = self.dragging_tab.as_ref() == Some(top_tab);
+            let item = container(label(caption).wrapping(text::Wrapping::None))
+                .height(33)
+                .align_y(iced::alignment::Vertical::Center)
+                .padding([0, 16]);
+            let underline = bar(if active || dragging { ACCENT } else { CLEAR }, Fill, 3);
+            let surface_bg = if dragging {
+                SELECTED
+            } else if active {
+                BG
             } else {
-                r.push(button)
+                CLEAR
+            };
+            let visual = paper(
+                iced::widget::column![item, underline].width(iced::Length::Shrink),
+                surface_bg,
+            );
+            let widget: View = mouse_area(visual)
+                .on_press(M::TabDragStart(top_tab.clone()))
+                .on_enter(M::TabDragHover(top_tab.clone()))
+                .on_release(M::TabDragEnd)
+                .interaction(if dragging {
+                    mouse::Interaction::Grabbing
+                } else {
+                    mouse::Interaction::Pointer
+                })
+                .into();
+            if is_proxy {
+                r.push(proxy_badge(self, widget, 49.))
+            } else {
+                r.push(widget)
             }
         });
         let strip = scrollable(tabs)
@@ -29,7 +72,7 @@ impl App {
         let mut tabs = row![strip].width(Fill);
         let actions_width =
             27. * (self.settings.store.current.title_actions.len() + 1) as f32 + 12.;
-        if width - actions_width < 1280. {
+        if width - actions_width < 1280. || self.tab_order.len() > Tab::ALL.len() {
             for (symbol, delta, hint) in [
                 ("‹", -240., "Scroll tabs left"),
                 ("›", 240., "Scroll tabs right"),
@@ -48,15 +91,22 @@ impl App {
         }
 
         let icons = self.title_actions();
-        let body = match self.tab {
-            Tab::Chat => self.chat_view(false),
-            Tab::Dashboard => self.dashboard(),
-            Tab::Extensions => self.extensions.view(self.page()),
-            Tab::Target | Tab::Proxy | Tab::Logger | Tab::Organizer => self.traffic_view(),
-            _ => self.tool_view(),
+        let body = if let Some(ext_id) = self.active_extension_tab.as_deref() {
+            self.extensions.extension_tab_view(ext_id)
+        } else {
+            match self.tab {
+                Tab::Chat => self.chat_view(false),
+                Tab::Dashboard => self.dashboard(),
+                Tab::Extensions => self.extensions.view(self.page()),
+                Tab::Target | Tab::Proxy | Tab::Logger | Tab::Organizer => self.traffic_view(),
+                _ => self.tool_view(),
+            }
         };
         let mut center = column![];
-        if !matches!(self.tab, Tab::Dashboard | Tab::Intruder) && !self.tab.pages().is_empty() {
+        if self.active_extension_tab.is_none()
+            && !matches!(self.tab, Tab::Dashboard | Tab::Intruder)
+            && !self.tab.pages().is_empty()
+        {
             center = center.push(self.subnav()).push(hline());
         }
         center = center.push(container(body).width(Fill).height(Fill));

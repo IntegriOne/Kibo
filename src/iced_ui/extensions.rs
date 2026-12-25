@@ -183,6 +183,7 @@ impl App {
                         self.extensions.detail = Detail::Ui;
                     }
                 }
+                self.sync_extension_tabs();
                 return self.extensions.reveal_selection();
             }
             E::Search(query) => {
@@ -202,6 +203,7 @@ impl App {
                     let removed = self.extensions.folders.remove(i);
                     self.extensions.host.unload_folder(&removed);
                     self.extensions.load_errors.remove(&removed);
+                    self.sync_extension_tabs();
                     self.extensions.selected = (i..self.extensions.folders.len())
                         .chain((0..i).rev())
                         .find(|&j| self.extensions.visible(j));
@@ -229,12 +231,14 @@ impl App {
                     } else {
                         self.load_ipc_extension(&path);
                     }
+                    self.sync_extension_tabs();
                 }
             }
             E::Restart(i) => {
                 if let Some(path) = self.extensions.folders.get(i).cloned() {
                     self.extensions.host.unload_folder(&path);
                     self.load_ipc_extension(&path);
+                    self.sync_extension_tabs();
                 }
             }
             E::ScanHistory(i) => {
@@ -257,6 +261,7 @@ impl App {
             }
             E::Poll => {
                 self.poll_extensions();
+                self.sync_extension_tabs();
             }
             E::UiAction {
                 ext_id,

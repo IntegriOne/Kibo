@@ -386,10 +386,51 @@ impl State {
         column![loaded_row, table].spacing(9).height(Fill).into()
     }
 
+    pub(crate) fn top_level_tabs(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for path in &self.folders {
+            let Some(inst) = self.host.get_by_folder(path) else {
+                continue;
+            };
+            let has_ui = inst
+                .manifest
+                .has_permission(kibo::extensions::ipc::Permission::UiTab)
+                || !inst.surfaces.is_empty();
+            if has_ui {
+                out.push((inst.manifest.id.clone(), inst.manifest.name.clone()));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn extension_tab_label(&self, ext_id: &str) -> Option<&str> {
+        self.folders.iter().find_map(|path| {
+            let inst = self.host.get_by_folder(path)?;
+            (inst.manifest.id == ext_id).then_some(inst.manifest.name.as_str())
+        })
+    }
+
+    pub(crate) fn extension_tab_view(&self, ext_id: &str) -> View<'_> {
+        let Some(idx) = self.folders.iter().position(|path| {
+            self.host
+                .get_by_folder(path)
+                .is_some_and(|inst| inst.manifest.id == ext_id)
+        }) else {
+            return framed(
+                container(muted("Extension is no longer loaded.")).padding(10),
+            );
+        };
+        self.extension_ui_for(idx)
+    }
+
     fn extension_ui(&self) -> View<'_> {
         let Some(idx) = self.selected else {
             return framed(container(muted("Select an IPC extension to view its UI.")).padding(10));
         };
+        self.extension_ui_for(idx)
+    }
+
+    fn extension_ui_for(&self, idx: usize) -> View<'_> {
         let Some(path) = self.folders.get(idx) else {
             return framed(container(muted("Select an IPC extension to view its UI.")).padding(10));
         };
