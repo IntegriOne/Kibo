@@ -3,7 +3,7 @@ use FileAction as F;
 use Message as M;
 use Popup as P;
 use iced::{
-    Center, Color, Fill,
+    Bottom, Center, Color, Fill, Left, Right, Top, mouse,
     widget::{column, *},
 };
 
@@ -119,23 +119,101 @@ impl App {
         )
         .width(Fill)
         .height(Fill);
+        let main: View = container(main)
+            .padding(1)
+            .width(Fill)
+            .height(Fill)
+            .style(|theme: &iced::Theme| {
+                let dark = theme.extended_palette().is_dark;
+                let stroke = if dark {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                } else {
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.22)
+                };
+                let rim = if dark {
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.40)
+                } else {
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.08)
+                };
+                container::Style {
+                    background: Some(rim.into()),
+                    border: iced::Border {
+                        color: stroke,
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    },
+                    shadow: iced::Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.45 } else { 0.18 }),
+                        offset: iced::Vector::new(0.0, 0.0),
+                        blur_radius: 4.0,
+                    },
+                    ..Default::default()
+                }
+            })
+            .into();
         let mut layers = stack![main];
-        if self.settings.merged_title() {
+        {
+            use mouse::Interaction as Cursor;
             use window::Direction::*;
-            for (x, y, w, h, dir) in [
-                (0., 0., width, 3., North),
-                (0., self.height / self.zoom - 3., width, 3., South),
-                (0., 0., 3., self.height / self.zoom, West),
-                (width - 3., 0., 3., self.height / self.zoom, East),
-                (width - 9., self.height / self.zoom - 9., 9., 9., SouthEast),
-            ] {
-                layers = layers.push(
-                    pin(mouse_area(space().width(w).height(h))
-                        .on_press(M::Window(Window::Resize(dir))))
-                    .x(x)
-                    .y(y),
-                );
+            const EDGE: f32 = 6.;
+            const TOP_EDGE: f32 = 5.;
+            const CORNER: f32 = 10.;
+            let edge_handle = |w: iced::Length,
+                               h: iced::Length,
+                               ax: iced::alignment::Horizontal,
+                               ay: iced::alignment::Vertical,
+                               dir: window::Direction,
+                               cursor: Cursor|
+             -> View<'static> {
+                container(
+                    mouse_area(space().width(w).height(h))
+                        .on_press(M::Window(Window::Resize(dir)))
+                        .interaction(cursor),
+                )
+                .width(Fill)
+                .height(Fill)
+                .align_x(ax)
+                .align_y(ay)
+                .into()
+            };
+            // Always provide left/right/bottom resize edges & bottom corners across Windows, Linux, and macOS.
+            // Add top edge & top corners when using the frameless merged title bar (no OS titlebar above).
+            if self.settings.merged_title() {
+                layers = layers.push(edge_handle(
+                    Fill,
+                    TOP_EDGE.into(),
+                    Left,
+                    Top,
+                    North,
+                    Cursor::ResizingVertically,
+                ));
             }
+            layers = layers
+                .push(edge_handle(Fill, EDGE.into(), Left, Bottom, South, Cursor::ResizingVertically))
+                .push(edge_handle(EDGE.into(), Fill, Left, Top, West, Cursor::ResizingHorizontally))
+                .push(edge_handle(EDGE.into(), Fill, Right, Top, East, Cursor::ResizingHorizontally));
+            if self.settings.merged_title() {
+                layers = layers
+                    .push(edge_handle(
+                        CORNER.into(),
+                        CORNER.into(),
+                        Left,
+                        Top,
+                        NorthWest,
+                        Cursor::ResizingDiagonallyDown,
+                    ))
+                    .push(edge_handle(
+                        CORNER.into(),
+                        CORNER.into(),
+                        Right,
+                        Top,
+                        NorthEast,
+                        Cursor::ResizingDiagonallyUp,
+                    ));
+            }
+            layers = layers
+                .push(edge_handle(CORNER.into(), CORNER.into(), Left, Bottom, SouthWest, Cursor::ResizingDiagonallyUp))
+                .push(edge_handle(CORNER.into(), CORNER.into(), Right, Bottom, SouthEast, Cursor::ResizingDiagonallyDown));
         }
         if let Some(P::Menu(menu)) = self.popup {
             layers = layers.push(menu.overlay(self));

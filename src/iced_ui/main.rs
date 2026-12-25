@@ -1787,13 +1787,14 @@ impl App {
                 self.popup = Some(Popup::Exit);
             }
             M::Window(action) => {
-                return window::oldest().and_then(move |id| match action {
+                let id = self.main_window;
+                return match action {
                     Window::Minimize => window::minimize(id, true),
                     Window::Maximize => window::toggle_maximize(id),
                     Window::Drag => window::drag(id),
                     Window::Resize(dir) => window::drag_resize(id, dir),
                     Window::Exit => Task::none(),
-                });
+                };
             }
             M::Hotkey(id, command) => {
                 if id == self.main_window
