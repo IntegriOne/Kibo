@@ -1334,16 +1334,19 @@ for line in sys.stdin:
               "command": "python3",
               "args": ["-u", "main.py"],
               "permissions": ["http_modify"],
-              "hook_timeout_ms": 200
+              "hook_timeout_ms": 350
             }"#,
             r#"
 import json, sys, time
 for line in sys.stdin:
     msg = json.loads(line)
-    if msg.get("method") == "hook.http_request":
+    if msg.get("method") == "kibo.init":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "log.output", "params": {"message": "hook-ready"}}) + "\n")
+        sys.stdout.flush()
+    elif msg.get("method") == "hook.http_request":
         url = msg["params"]["url"]
         if "slow" in url:
-            time.sleep(1.0)
+            time.sleep(1.2)
             continue
         sys.stdout.write(json.dumps({
             "jsonrpc": "2.0",
@@ -1358,6 +1361,11 @@ for line in sys.stdin:
         let id = host
             .load_folder(dir.path(), "Demo", "standard", Value::Null)
             .unwrap();
+        let ready = wait_until(Duration::from_secs(5), || {
+            let _ = host.poll_all();
+            host.get(&id).unwrap().output_text().contains("hook-ready")
+        });
+        assert!(ready, "expected python hook extension to finish booting before invoking hook");
         let inst = host.get(&id).unwrap();
 
         let fast = inst
