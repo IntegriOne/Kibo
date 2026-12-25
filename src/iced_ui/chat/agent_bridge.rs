@@ -856,6 +856,16 @@ impl App {
             "get_intruder_results" => self.tool_get_intruder_results(args),
             "get_intruder_result_detail" => self.tool_get_intruder_result_detail(args),
             "read_skill" => self.tool_read_skill(args),
+            "create_goal" => self.tool_create_goal(args),
+            "read_goal" => self.tool_read_goal(args),
+            "update_goal" => self.tool_update_goal(args),
+            "finish_goal" => self.tool_finish_goal(args),
+            "delete_goal" => self.tool_delete_goal(args),
+            "create_sub_goals" => self.tool_create_sub_goals(args),
+            "read_sub_goal" => self.tool_read_sub_goal(args),
+            "update_sub_goal" => self.tool_update_sub_goal(args),
+            "finish_sub_goal" => self.tool_finish_sub_goal(args),
+            "delete_sub_goal" => self.tool_delete_sub_goal(args),
             other if other.starts_with("multi_agent_v1__")
                 || matches!(
                     other,
@@ -6812,6 +6822,562 @@ impl App {
         }))
     }
 
+    fn serialize_goal_json(goal: &super::plan::Goal, goal_index: usize) -> Value {
+        let current_step = goal.first_pending_index().map(|i| i + 1);
+        let sub_goals: Vec<Value> = goal
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(i, (title, done))| {
+                let brief = goal.briefs.get(i);
+                json!({
+                    "step": i + 1,
+                    "title": title,
+                    "done": done,
+                    "is_current": current_step == Some(i + 1),
+                    "accept": brief.map(|b| b.accept.as_str()).unwrap_or(""),
+                    "read": brief.map(|b| b.read.as_str()).unwrap_or(""),
+                    "evidence": brief.map(|b| b.evidence.as_str()).unwrap_or(""),
+                })
+            })
+            .collect();
+        json!({
+            "goal_index": goal_index,
+            "title": goal.title,
+            "phase": goal.phase_str(),
+            "reason": goal.reason,
+            "decisions": goal.decisions,
+            "done": goal.done(),
+            "total": goal.tasks.len(),
+            "current_step": current_step,
+            "sub_goals": sub_goals,
+        })
+    }
+
+    fn tool_create_goal(&mut self, args: &Value) -> Result<Value, String> {
+        let title = arg_str(args, "title")
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or("Missing non-empty 'title' for create_goal.")?;
+        let reason = arg_str(args, "reason").map(str::trim).unwrap_or("");
+        let decisions: Vec<String> = args
+            .get("decisions")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let si = self.chat.index;
+        let s = &mut self.chat.sessions[si];
+        s.record
+            .plan
+            .auto_cancel_active("Superseded by a new goal.");
+        let goal = super::plan::Goal::new_running(
+            title.to_owned(),
+            Vec::new(),
+            Vec::new(),
+            decisions,
+            reason,
+        );
+        s.record.plan.goals.push(goal);
+        let goal_index = s.record.plan.goals.len();
+        s.workflow_active = true;
+        s.orchestration.dismissed_goal_index = None;
+        s.mark_goal_started();
+        let goal_json = s
+            .record
+            .plan
+            .goals
+            .last()
+            .map(|g| Self::serialize_goal_json(g, goal_index))
+            .unwrap_or(Value::Null);
+        Ok(json!({
+            "created": true,
+            "goal": goal_json,
+            "next_action": "Now call `create_sub_goals` to define the ordered sub-goals needed to achieve this goal before starting execution."
+        }))
+    }
+
+    fn tool_read_goal(&self, args: &Value) -> Result<Value, String> {
+        let include_history = args
+            .get("include_history")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let si = self.chat.index;
+        let s = &self.chat.sessions[si];
+        let active_goal = s.record.plan.current().map(|g| {
+            let idx = s.record.plan.goals.len();
+            Self::serialize_goal_json(g, idx)
+        });
+        let mut out = json!({
+            "active": active_goal.is_some(),
+            "goal": active_goal,
+            "total_goals": s.record.plan.goals.len(),
+        });
+        if include_history {
+            let history: Vec<Value> = s
+                .record
+                .plan
+                .goals
+                .iter()
+                .enumerate()
+                .map(|(i, g)| Self::serialize_goal_json(g, i + 1))
+                .collect();
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("goals".into(), Value::Array(history));
+            }
+        }
+        Ok(out)
+    }
+
+    fn tool_update_goal(&mut self, args: &Value) -> Result<Value, String> {
+        let si = self.chat.index;
+        let s = &mut self.chat.sessions[si];
+        let goal_index = s.record.plan.goals.len();
+        let g = s
+            .record
+            .plan
+            .current_mut()
+            .ok_or("No active goal to update. Call `create_goal` first.")?;
+
+        let mut updated = false;
+        if let Some(title) = arg_str(args, "title").map(str::trim).filter(|t| !t.is_empty()) {
+            g.title = title.to_owned();
+            updated = true;
+        }
+        if let Some(decision) = arg_str(args, "decision")
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            g.decisions.push(decision.to_owned());
+            updated = true;
+        }
+        let reason_override = arg_str(args, "reason").map(str::trim);
+        if let Some(phase_str) = arg_str(args, "phase") {
+            let next_phase = match phase_str {
+                "running" => super::plan::Phase::Running,
+                "paused" => super::plan::Phase::Paused,
+                "blocked" => super::plan::Phase::Blocked,
+                other => {
+                    return Err(format!(
+                        "Unsupported phase '{other}'. Use 'running', 'paused', or 'blocked'."
+                    ));
+                }
+            };
+            let note = reason_override.unwrap_or(&g.reason).to_owned();
+            if next_phase == super::plan::Phase::Running {
+                g.clear_stall();
+            }
+            g.transition(next_phase, &note);
+            updated = true;
+        } else if let Some(reason) = reason_override {
+            g.reason = reason.to_owned();
+            updated = true;
+        }
+        if !updated {
+            return Err(
+                "Provide at least one field to update: 'title', 'phase', 'reason', or 'decision'."
+                    .into(),
+            );
+        }
+        let goal_json = Self::serialize_goal_json(g, goal_index);
+        Ok(json!({
+            "updated": true,
+            "goal": goal_json,
+        }))
+    }
+
+    fn tool_finish_goal(&mut self, args: &Value) -> Result<Value, String> {
+        let summary = arg_str(args, "summary")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing non-empty 'summary' for finish_goal.")?;
+        let si = self.chat.index;
+        let s = &mut self.chat.sessions[si];
+        let goal_index = s.record.plan.goals.len();
+        let g = s
+            .record
+            .plan
+            .current_mut()
+            .ok_or("No active goal to finish.")?;
+
+        if g.tasks.is_empty() {
+            return Err(
+                "Cannot finish goal before defining and completing sub-goals. Call `create_sub_goals` first."
+                    .into(),
+            );
+        }
+        let incomplete: Vec<String> = g
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, done))| !*done)
+            .map(|(i, (title, _))| format!("#{} ({title})", i + 1))
+            .collect();
+        if !incomplete.is_empty() {
+            return Err(format!(
+                "Cannot finish goal: {} sub-goal(s) still incomplete: {}. Complete each sub-goal with `finish_sub_goal` first.",
+                incomplete.len(),
+                incomplete.join(", ")
+            ));
+        }
+
+        g.transition(super::plan::Phase::Completed, summary);
+        let goal_json = Self::serialize_goal_json(g, goal_index);
+        s.freeze_goal_usage();
+        s.workflow_active = false;
+        Ok(json!({
+            "finished": true,
+            "goal": goal_json,
+            "next_action": "All sub-goals and the goal are finished. Now write a clear summary for the user explaining what was accomplished, without mentioning internal goal or sub-goal tools."
+        }))
+    }
+
+    fn tool_delete_goal(&mut self, args: &Value) -> Result<Value, String> {
+        let si = self.chat.index;
+        let s = &mut self.chat.sessions[si];
+        if s.record.plan.goals.is_empty() {
+            return Err("No goals exist to delete.".into());
+        }
+        let idx = match arg_usize(args, "goal_index") {
+            Some(n) => {
+                let zero = n
+                    .checked_sub(1)
+                    .ok_or("goal_index must be 1 or greater.")?;
+                if zero >= s.record.plan.goals.len() {
+                    return Err(format!(
+                        "goal_index {n} is out of range (total goals: {}).",
+                        s.record.plan.goals.len()
+                    ));
+                }
+                zero
+            }
+            None => s.record.plan.goals.len() - 1,
+        };
+        let removed = s.record.plan.goals.remove(idx);
+        let reason = arg_str(args, "reason").map(str::trim).unwrap_or("");
+        if s.record.plan.current().is_none() {
+            s.freeze_goal_usage();
+            s.workflow_active = false;
+        }
+        Ok(json!({
+            "deleted": true,
+            "deleted_goal_index": idx + 1,
+            "deleted_title": removed.title,
+            "reason": reason,
+            "remaining_goals": s.record.plan.goals.len(),
+        }))
+    }
+
+    fn tool_create_sub_goals(&mut self, args: &Value) -> Result<Value, String> {
+        let arr = args
+            .get("sub_goals")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+            .ok_or("Provide a non-empty 'sub_goals' array.")?;
+        let replace = args
+            .get("replace")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut parsed: Vec<(String, super::plan::Brief)> = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| format!("sub_goals[{i}] is missing a non-empty 'title'."))?;
+            let mut brief = super::plan::Brief::manual(title);
+            if let Some(accept) = item
+                .get("accept")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                brief.accept = accept.to_owned();
+            }
+            if let Some(read) = item
+                .get("read")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                brief.read = read.to_owned();
+            }
+            parsed.push((title.to_owned(), brief));
+        }
+
+        let si = self.chat.index;
+        let s = &mut self.chat.sessions[si];
+        let goal_index = s.record.plan.goals.len();
+        let g = s
+            .record
+            .plan
+            .current_mut()
+            .ok_or("No active goal. Call `create_goal` before `create_sub_goals`.")?;
+
+        if replace {
+            g.tasks.clear();
+            g.briefs.clear();
+        } else {
+            g.align_briefs();
+        }
+        let added_count = parsed.len();
+        for (title, brief) in parsed {
+            g.tasks.push((title, false));
+            g.briefs.push(brief);
+        }
+        g.clear_stall();
+        let first_step = g.first_pending_index().map(|i| i + 1);
+        let goal_json = Self::serialize_goal_json(g, goal_index);
+        s.workflow_active = true;
+        s.orchestration.dismissed_goal_index = None;
+        Ok(json!({
+            "added": added_count,
+            "replaced": replace,
+            "goal": goal_json,
+            "next_action": match first_step {
+                Some(step) => format!("Call `read_sub_goal(step={step})` and execute sub-goal #{step} to completion, then call `finish_sub_goal(step={step})` before moving to the next sub-goal."),
+                None => "All sub-goals are completed. Call `finish_goal` now.".to_owned(),
+            }
+        }))
+    }
+
+    fn tool_read_sub_goal(&self, args: &Value) -> Result<Value, String> {
+        let si = self.chat.index;
+        let s = &self.chat.sessions[si];
+        let g = s
+            .record
+            .plan
+            .current()
+            .ok_or("No active goal. Call `create_goal` first.")?;
+        if g.tasks.is_empty() {
+            return Err(
+                "Active goal has no sub-goals yet. Call `create_sub_goals` first.".into(),
+            );
+        }
+        let first_pending = g.first_pending_index();
+        let idx = match arg_usize(args, "step") {
+            Some(step) => {
+                let zero = step.checked_sub(1).ok_or("step must be 1 or greater.")?;
+                if zero >= g.tasks.len() {
+                    return Err(format!(
+                        "Sub-goal step {step} is out of range (1..={}).",
+                        g.tasks.len()
+                    ));
+                }
+                zero
+            }
+            None => match first_pending {
+                Some(i) => i,
+                None => {
+                    return Ok(json!({
+                        "all_sub_goals_done": true,
+                        "done": g.done(),
+                        "total": g.tasks.len(),
+                        "next_action": "All sub-goals are completed. Call `finish_goal` with a summary now."
+                    }));
+                }
+            },
+        };
+        let (title, done) = &g.tasks[idx];
+        let brief = g.briefs.get(idx);
+        Ok(json!({
+            "step": idx + 1,
+            "title": title,
+            "done": done,
+            "is_current": first_pending == Some(idx),
+            "accept": brief.map(|b| b.accept.as_str()).unwrap_or(""),
+            "read": brief.map(|b| b.read.as_str()).unwrap_or(""),
+            "evidence": brief.map(|b| b.evidence.as_str()).unwrap_or(""),
+            "done_count": g.done(),
+            "total": g.tasks.len(),
+            "remaining": g.tasks.len().saturating_sub(g.done()),
+        }))
+    }
+
+    fn tool_update_sub_goal(&mut self, args: &Value) -> Result<Value, String> {
+        let step = arg_usize(args, "step").ok_or("Missing 1-based 'step' for update_sub_goal.")?;
+        let idx = step.checked_sub(1).ok_or("step must be 1 or greater.")?;
+        let si = self.chat.index;
+        let s = &mut self.chat.sessions[si];
+        let g = s
+            .record
+            .plan
+            .current_mut()
+            .ok_or("No active goal. Call `create_goal` first.")?;
+        g.align_briefs();
+        if idx >= g.tasks.len() {
+            return Err(format!(
+                "Sub-goal step {step} is out of range (1..={}).",
+                g.tasks.len()
+            ));
+        }
+
+        let mut updated = false;
+        if let Some(title) = arg_str(args, "title").map(str::trim).filter(|t| !t.is_empty()) {
+            g.tasks[idx].0 = title.to_owned();
+            updated = true;
+        }
+        if let Some(accept) = arg_str(args, "accept").map(str::trim) {
+            g.briefs[idx].accept = accept.to_owned();
+            updated = true;
+        }
+        if let Some(read) = arg_str(args, "read").map(str::trim) {
+            g.briefs[idx].read = read.to_owned();
+            updated = true;
+        }
+        if let Some(evidence) = arg_str(args, "evidence").map(str::trim) {
+            g.briefs[idx].evidence = evidence.to_owned();
+            updated = true;
+        }
+        if let Some(done) = args.get("done").and_then(Value::as_bool) {
+            if g.tasks[idx].1 != done {
+                g.tasks[idx].1 = done;
+                g.clear_stall();
+            }
+            updated = true;
+        }
+        if !updated {
+            return Err(
+                "Provide at least one field to update: 'title', 'accept', 'read', 'evidence', or 'done'."
+                    .into(),
+            );
+        }
+
+        let (title, done) = &g.tasks[idx];
+        let brief = &g.briefs[idx];
+        Ok(json!({
+            "updated": true,
+            "step": step,
+            "title": title,
+            "done": done,
+            "accept": brief.accept,
+            "read": brief.read,
+            "evidence": brief.evidence,
+            "done_count": g.done(),
+            "total": g.tasks.len(),
+        }))
+    }
+
+    fn tool_finish_sub_goal(&mut self, args: &Value) -> Result<Value, String> {
+        let si = self.chat.index;
+        let s = &mut self.chat.sessions[si];
+        let g = s
+            .record
+            .plan
+            .current_mut()
+            .ok_or("No active goal. Call `create_goal` first.")?;
+        g.align_briefs();
+        if g.tasks.is_empty() {
+            return Err(
+                "Active goal has no sub-goals yet. Call `create_sub_goals` first.".into(),
+            );
+        }
+        let idx = match arg_usize(args, "step") {
+            Some(step) => {
+                let zero = step.checked_sub(1).ok_or("step must be 1 or greater.")?;
+                if zero >= g.tasks.len() {
+                    return Err(format!(
+                        "Sub-goal step {step} is out of range (1..={}).",
+                        g.tasks.len()
+                    ));
+                }
+                zero
+            }
+            None => g
+                .first_pending_index()
+                .ok_or("All sub-goals are already finished. Call `finish_goal` now.")?,
+        };
+
+        g.tasks[idx].1 = true;
+        if let Some(evidence) = arg_str(args, "evidence")
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            g.briefs[idx].evidence = evidence.to_owned();
+        } else if g.briefs[idx].evidence.is_empty() {
+            g.briefs[idx].evidence = "Completed by agent".into();
+        }
+        g.clear_stall();
+
+        let finished_title = g.tasks[idx].0.clone();
+        let next_idx = g.first_pending_index();
+        let next_sub_goal = next_idx.map(|ni| {
+            let brief = g.briefs.get(ni);
+            json!({
+                "step": ni + 1,
+                "title": g.tasks[ni].0,
+                "accept": brief.map(|b| b.accept.as_str()).unwrap_or(""),
+                "read": brief.map(|b| b.read.as_str()).unwrap_or(""),
+            })
+        });
+        let all_done = next_idx.is_none();
+        let next_action = match next_idx {
+            Some(ni) => format!(
+                "Proceed to sub-goal #{}: {}. Complete it before moving further.",
+                ni + 1,
+                g.tasks[ni].0
+            ),
+            None => "All sub-goals are finished! Call `finish_goal(summary=...)` now, then summarize your work for the user without mentioning internal goal tools.".to_owned(),
+        };
+        Ok(json!({
+            "finished_step": idx + 1,
+            "title": finished_title,
+            "done": g.done(),
+            "total": g.tasks.len(),
+            "remaining": g.tasks.len().saturating_sub(g.done()),
+            "all_sub_goals_done": all_done,
+            "next_sub_goal": next_sub_goal,
+            "next_action": next_action,
+        }))
+    }
+
+    fn tool_delete_sub_goal(&mut self, args: &Value) -> Result<Value, String> {
+        let step = arg_usize(args, "step").ok_or("Missing 1-based 'step' for delete_sub_goal.")?;
+        let idx = step.checked_sub(1).ok_or("step must be 1 or greater.")?;
+        let si = self.chat.index;
+        let s = &mut self.chat.sessions[si];
+        let g = s
+            .record
+            .plan
+            .current_mut()
+            .ok_or("No active goal. Call `create_goal` first.")?;
+        g.align_briefs();
+        if idx >= g.tasks.len() {
+            return Err(format!(
+                "Sub-goal step {step} is out of range (1..={}).",
+                g.tasks.len()
+            ));
+        }
+        let (deleted_title, _) = g.tasks.remove(idx);
+        if idx < g.briefs.len() {
+            g.briefs.remove(idx);
+        }
+        g.clear_stall();
+        let remaining_sub_goals: Vec<Value> = g
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(i, (t, d))| json!({"step": i + 1, "title": t, "done": d}))
+            .collect();
+        Ok(json!({
+            "deleted_step": step,
+            "deleted_title": deleted_title,
+            "done": g.done(),
+            "total": g.tasks.len(),
+            "sub_goals": remaining_sub_goals,
+        }))
+    }
+
+    #[allow(dead_code)]
     fn tool_workflow_update(&mut self, args: &Value) -> Result<Value, String> {
         let action = arg_str(args, "action").ok_or("Missing workflow action.")?;
         let si = self.chat.index;

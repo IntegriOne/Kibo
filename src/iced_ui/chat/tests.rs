@@ -5441,3 +5441,165 @@ fn memory_console_dynamic_target_dropdown_ends_with_new_target_and_runs_pretty_j
     assert_eq!(out.tool_name, "save_memory");
     assert!(out.pretty_json.contains('\n'), "JSON output should be pretty-printed");
 }
+
+#[test]
+fn dynamic_goal_and_sub_goal_tools_manage_lifecycle_and_render_in_ui() {
+    let mut app = App::default();
+    app.chat.notice_remaining = 0;
+
+    // 1. create_goal starts active goal with 0 sub-goals and renders in activity_snapshot.
+    let created = app
+        .execute_sync_tool(
+            "create_goal",
+            &serde_json::json!({
+                "title": "Audit checkout API",
+                "reason": "Verify authorization and price integrity",
+                "decisions": ["Stay strictly inside authorized scope"]
+            }),
+        )
+        .expect("create_goal should succeed");
+    assert_eq!(created["created"], true);
+    assert_eq!(created["goal"]["total"], 0);
+    assert!(app.chat.sessions[0].workflow_active);
+
+    // 2. finish_goal must fail before sub-goals are defined.
+    let err = app
+        .execute_sync_tool("finish_goal", &serde_json::json!({"summary": "Too early"}))
+        .unwrap_err();
+    assert!(err.contains("create_sub_goals"), "unexpected error: {err}");
+
+    // 3. create_sub_goals populates ordered sub-goals dynamically.
+    let added = app
+        .execute_sync_tool(
+            "create_sub_goals",
+            &serde_json::json!({
+                "sub_goals": [
+                    {"title": "Map checkout endpoints", "accept": "All routes recorded"},
+                    {"title": "Test price tampering", "accept": "Baseline vs variant compared"},
+                    {"title": "Scratch sub-goal to remove"}
+                ]
+            }),
+        )
+        .expect("create_sub_goals should succeed");
+    assert_eq!(added["added"], 3);
+    assert_eq!(added["goal"]["total"], 3);
+
+    // UI activity snapshot dynamically renders all 3 sub-goals with #1 Running and #2 Pending.
+    let cfg = kibo::agents::orchestrator::ProviderOrchestratorConfig::default();
+    let snap = app.chat.sessions[0]
+        .activity_snapshot(&cfg)
+        .expect("activity snapshot should render active goal");
+    assert_eq!(snap.goal_title, "Audit checkout API");
+    assert_eq!(snap.tasks.len(), 3);
+    assert_eq!(snap.tasks[0].title, "Map checkout endpoints");
+    assert_eq!(
+        snap.tasks[0].state,
+        kibo::agents::orchestrator::TaskRunState::Running
+    );
+    assert_eq!(
+        snap.tasks[1].state,
+        kibo::agents::orchestrator::TaskRunState::Pending
+    );
+
+    // 4. read_sub_goal (omitting step) reads current sub-goal #1.
+    let sg1 = app
+        .execute_sync_tool("read_sub_goal", &serde_json::json!({}))
+        .expect("read_sub_goal should succeed");
+    assert_eq!(sg1["step"], 1);
+    assert_eq!(sg1["title"], "Map checkout endpoints");
+    assert_eq!(sg1["is_current"], true);
+
+    // 5. update_sub_goal updates title & evidence; delete_sub_goal removes step #3.
+    let upd = app
+        .execute_sync_tool(
+            "update_sub_goal",
+            &serde_json::json!({
+                "step": 1,
+                "title": "Map checkout & cart endpoints",
+                "evidence": "Found POST /api/checkout"
+            }),
+        )
+        .expect("update_sub_goal should succeed");
+    assert_eq!(upd["title"], "Map checkout & cart endpoints");
+
+    let del_sg = app
+        .execute_sync_tool("delete_sub_goal", &serde_json::json!({"step": 3}))
+        .expect("delete_sub_goal should succeed");
+    assert_eq!(del_sg["total"], 2);
+
+    // 6. finish_sub_goal marks #1 done and returns #2 as next_sub_goal; UI shifts Running to #2.
+    let fin1 = app
+        .execute_sync_tool(
+            "finish_sub_goal",
+            &serde_json::json!({"step": 1, "evidence": "Mapped 4 endpoints"}),
+        )
+        .expect("finish_sub_goal #1 should succeed");
+    assert_eq!(fin1["done"], 1);
+    assert_eq!(fin1["all_sub_goals_done"], false);
+    assert_eq!(fin1["next_sub_goal"]["step"], 2);
+
+    let snap2 = app.chat.sessions[0]
+        .activity_snapshot(&cfg)
+        .expect("activity snapshot should update dynamically");
+    assert_eq!(snap2.tasks.len(), 2);
+    assert_eq!(
+        snap2.tasks[0].state,
+        kibo::agents::orchestrator::TaskRunState::Completed
+    );
+    assert_eq!(
+        snap2.tasks[1].state,
+        kibo::agents::orchestrator::TaskRunState::Running
+    );
+
+    // 7. finish_goal still blocked while #2 is incomplete.
+    let err2 = app
+        .execute_sync_tool("finish_goal", &serde_json::json!({"summary": "Half done"}))
+        .unwrap_err();
+    assert!(err2.contains("#2"), "unexpected error: {err2}");
+
+    // 8. Finish #2 (omitting step finishes current pending), then finish_goal succeeds.
+    let fin2 = app
+        .execute_sync_tool(
+            "finish_sub_goal",
+            &serde_json::json!({"evidence": "Server rejected tampered total"}),
+        )
+        .expect("finish_sub_goal #2 should succeed");
+    assert_eq!(fin2["all_sub_goals_done"], true);
+
+    let fin_goal = app
+        .execute_sync_tool(
+            "finish_goal",
+            &serde_json::json!({"summary": "Audited checkout API; no price tampering found."}),
+        )
+        .expect("finish_goal should succeed once all sub-goals are done");
+    assert_eq!(fin_goal["finished"], true);
+    assert_eq!(fin_goal["goal"]["phase"], "completed");
+    assert!(!app.chat.sessions[0].workflow_active);
+
+    // 9. Create another goal, update_goal, read_goal, and delete_goal.
+    app.execute_sync_tool(
+        "create_goal",
+        &serde_json::json!({"title": "Temporary goal"}),
+    )
+    .unwrap();
+    let upd_g = app
+        .execute_sync_tool(
+            "update_goal",
+            &serde_json::json!({"title": "Renamed goal", "phase": "paused", "reason": "Waiting"}),
+        )
+        .unwrap();
+    assert_eq!(upd_g["goal"]["title"], "Renamed goal");
+    assert_eq!(upd_g["goal"]["phase"], "paused");
+
+    let rg = app
+        .execute_sync_tool("read_goal", &serde_json::json!({"include_history": true}))
+        .unwrap();
+    assert_eq!(rg["active"], true);
+    assert_eq!(rg["total_goals"], 2);
+
+    let del_g = app
+        .execute_sync_tool("delete_goal", &serde_json::json!({"reason": "No longer needed"}))
+        .unwrap();
+    assert_eq!(del_g["deleted"], true);
+    assert_eq!(del_g["remaining_goals"], 1);
+}

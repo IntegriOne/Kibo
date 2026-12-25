@@ -97,7 +97,7 @@ impl FailLoop {
 
     /// Clears the window when a progress-reset tool ran (state actually changed).
     pub fn reset_for(&mut self, tool: &str) -> bool {
-        const PROGRESS_RESET_TOOLS: [&str; 12] = [
+        const PROGRESS_RESET_TOOLS: [&str; 20] = [
             "add_scope_rule",
             "remove_scope_rule",
             "toggle_scope_rule",
@@ -110,6 +110,14 @@ impl FailLoop {
             "create_issue",
             "update_issue",
             "workflow_update",
+            "create_goal",
+            "update_goal",
+            "finish_goal",
+            "delete_goal",
+            "create_sub_goals",
+            "update_sub_goal",
+            "finish_sub_goal",
+            "delete_sub_goal",
         ];
         if PROGRESS_RESET_TOOLS.contains(&tool) {
             self.consecutive_failures = 0;

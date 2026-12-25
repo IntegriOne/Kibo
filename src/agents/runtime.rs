@@ -35,8 +35,8 @@ const CYCLE_HISTORY_LIMIT: usize = 64;
 const MAX_EVIDENCE_RECORDS: usize = 48;
 
 pub const RUN_BUDGET_WRAPUP_NOTICE: &str = "[SYSTEM NOTICE — workflow round budget nearly exhausted] Stop starting new discovery probes now. \
-     Verify remaining high-priority evidence, update completed checklist steps via `workflow_update`, \
-     and produce your final structured report from the verified state you already have.";
+     Verify remaining high-priority evidence, mark completed sub-goals via `finish_sub_goal` and close the goal via `finish_goal` if all sub-goals are done, \
+     and produce your final structured summary for the user without mentioning internal goal tools.";
 
 pub const REPETITION_LOOP_INTERRUPTED: &str = "[The assistant reply degenerated into a repetition loop and was stopped to protect session context.]";
 
@@ -203,6 +203,8 @@ pub fn is_repeatable_poller(tool_name: &str) -> bool {
             | "find_web_memory"
             | "search_http_proxy"
             | "search_websocket_proxy"
+            | "read_goal"
+            | "read_sub_goal"
     )
 }
 
@@ -229,6 +231,14 @@ fn is_progress_reset_tool(tool_name: &str) -> bool {
             | "update_issue"
             | "add_to_organizer"
             | "workflow_update"
+            | "create_goal"
+            | "update_goal"
+            | "finish_goal"
+            | "delete_goal"
+            | "create_sub_goals"
+            | "update_sub_goal"
+            | "finish_sub_goal"
+            | "delete_sub_goal"
             | "skill_manage"
             | "save_memory"
             | "save_web_memory"
@@ -567,7 +577,7 @@ impl VerificationLedger {
             return None;
         }
         let goal_title = active_goal_title?;
-        if total_steps == 0 || done_steps >= total_steps {
+        if total_steps > 0 && done_steps >= total_steps {
             return None;
         }
         let lower = candidate_text.to_ascii_lowercase();
@@ -590,18 +600,25 @@ impl VerificationLedger {
                     .to_owned(),
             );
         }
-        gaps.push(format!(
-            "Workflow `{goal_title}` still has {} of {} checklist step(s) incomplete.",
-            total_steps.saturating_sub(done_steps),
-            total_steps
-        ));
+        if total_steps == 0 {
+            gaps.push(format!(
+                "Goal `{goal_title}` has no sub-goals defined yet. Call `create_sub_goals` first to plan the ordered sub-goals."
+            ));
+        } else {
+            gaps.push(format!(
+                "Goal `{goal_title}` still has {} of {} sub-goal(s) incomplete.",
+                total_steps.saturating_sub(done_steps),
+                total_steps
+            ));
+        }
 
         Some(format!(
             "[System verification stop-gate (attempt {}/{})]\n\
-             Your draft answer attempted to conclude while the active pentest workflow is still running:\n\
+             Your draft answer attempted to conclude while the active goal is still running:\n\
              - {}\n\
-             Continue executing the remaining Kibo internal tools and call `workflow_update(action=\"complete_step\", step=...)` as each step is verified, \
-             or call `workflow_update(action=\"pause\" / \"complete\")` if you are genuinely blocked or finished.",
+             Use `create_sub_goals` if no sub-goals exist, work through each sub-goal sequentially with `read_sub_goal` and `finish_sub_goal`, \
+             then call `finish_goal` when all sub-goals are complete (or `update_goal(phase=\"paused\" / \"blocked\")` if genuinely blocked). \
+             Never mention internal goal/sub-goal tools to the user.",
             nudges_used + 1,
             MAX_STOP_GATE_NUDGES,
             gaps.join("\n- ")

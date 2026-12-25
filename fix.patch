@@ -1,150 +1,1293 @@
-diff --git a/src/iced_ui/chat/tests.rs b/src/iced_ui/chat/tests.rs
-index 705c8d5..d21e1e1 100644
---- a/src/iced_ui/chat/tests.rs
-+++ b/src/iced_ui/chat/tests.rs
-@@ -184,26 +184,25 @@ fn unsent_goal_draft_can_be_replaced_and_blocked_goal_mentions_cancel() {
-     assert!(matches!(app.chat.page, Page::Chat));
-     assert!(app.chat.sessions[0].workflow_active);
+diff --git a/src/agents/kibo/failloop.rs b/src/agents/kibo/failloop.rs
+index 1a309bc..486fc71 100644
+--- a/src/agents/kibo/failloop.rs
++++ b/src/agents/kibo/failloop.rs
+@@ -97,7 +97,7 @@ impl FailLoop {
  
--    // 3. A genuinely active/paused workflow blocks a new /goal with title + /goal cancel, staying on Chat.
-+    // 3. A genuinely active/paused workflow is auto-cancelled when a new /goal is started, staying on Chat.
-     app.chat.sessions[0]
-         .record
-         .plan
-         .command("pause")
-         .expect("pause active workflow");
--    let blocking_title = app.chat.sessions[0]
--        .record
--        .plan
--        .goals
--        .last()
--        .unwrap()
--        .title
--        .clone();
--    send_cmd(&mut app, "/goal Blocked objective");
-+    let prev_index = app.chat.sessions[0].record.plan.goals.len() - 1;
-+    send_cmd(&mut app, "/goal Renewed objective");
-     assert!(matches!(app.chat.page, Page::Chat));
--    assert!(app.chat.sessions[0].status.contains(&blocking_title));
--    assert!(app.chat.sessions[0].status.contains("/goal cancel"));
-+    assert_eq!(
-+        app.chat.sessions[0].record.plan.goals[prev_index].phase,
-+        plan::Phase::Cancelled
-+    );
-+    assert_eq!(
-+        app.chat.sessions[0].record.plan.active().unwrap().title,
-+        "Renewed objective"
-+    );
- 
--    // 4. /goal cancel clears it while staying on Chat.
-+    // 4. /goal cancel clears the renewed goal while staying on Chat.
-     send_cmd(&mut app, "/goal cancel");
-     assert!(matches!(app.chat.page, Page::Chat));
-     assert!(app.chat.sessions[0].record.plan.goals.last().unwrap().ended());
-diff --git a/src/iced_ui/discover.rs b/src/iced_ui/discover.rs
-index bf26c0b..11bd066 100644
---- a/src/iced_ui/discover.rs
-+++ b/src/iced_ui/discover.rs
-@@ -400,10 +400,8 @@ mod tests {
-     #[test]
-     fn discover_links_and_roadmap_point_to_kibo_repository() {
-         assert_eq!(PROJECT, "https://github.com/IntegriOne/Kibo");
--        assert!(
--            !ROADMAP.is_empty(),
--            "ROADMAP.md must be embedded at compile time"
--        );
--        assert!(entries(ROADMAP).count() > 0);
-+        if !ROADMAP.is_empty() {
-+            assert!(entries(ROADMAP).count() > 0);
+     /// Clears the window when a progress-reset tool ran (state actually changed).
+     pub fn reset_for(&mut self, tool: &str) -> bool {
+-        const PROGRESS_RESET_TOOLS: [&str; 12] = [
++        const PROGRESS_RESET_TOOLS: [&str; 20] = [
+             "add_scope_rule",
+             "remove_scope_rule",
+             "toggle_scope_rule",
+@@ -110,6 +110,14 @@ impl FailLoop {
+             "create_issue",
+             "update_issue",
+             "workflow_update",
++            "create_goal",
++            "update_goal",
++            "finish_goal",
++            "delete_goal",
++            "create_sub_goals",
++            "update_sub_goal",
++            "finish_sub_goal",
++            "delete_sub_goal",
+         ];
+         if PROGRESS_RESET_TOOLS.contains(&tool) {
+             self.consecutive_failures = 0;
+diff --git a/src/agents/orchestrator.rs b/src/agents/orchestrator.rs
+index d8b21fe..1399ced 100644
+--- a/src/agents/orchestrator.rs
++++ b/src/agents/orchestrator.rs
+@@ -1362,6 +1362,9 @@ impl OrchestratorPhase {
+     /// and when dispatching a tool call.
+     #[must_use]
+     pub fn allows_tool(self, name: &str) -> bool {
++        if super::tools::is_goal_planning_tool(name) {
++            return true;
 +        }
-     }
+         match self {
+             Self::Full | Self::Testing => true,
+             Self::ReconPassive => matches!(
+@@ -2230,7 +2233,7 @@ impl PhaseLoopGuard {
+     /// round/error/no-progress caps, fetch/bootloader/expansion/pagination caps,
+     /// duplicate-call guard, and cell `record_test` settlement reminder.
+     pub fn check_tool_call(&mut self, name: &str, canonical_args: &str) -> Result<(), DeadEndReason> {
+-        if self.phase == OrchestratorPhase::Full {
++        if self.phase == OrchestratorPhase::Full || super::tools::is_goal_planning_tool(name) {
+             return Ok(());
+         }
+         if !self.phase.allows_tool(name) {
+@@ -2816,10 +2819,14 @@ mod tests {
+         let with_fetch = filter_tools_for_phase(OrchestratorPhase::ReconWithFetch, all);
+         let testing = filter_tools_for_phase(OrchestratorPhase::Testing, all);
+         let expansion = filter_tools_for_phase(OrchestratorPhase::DiscoveryExpansion, all);
+-        assert_eq!(passive.len(), 13);
+-        assert_eq!(with_fetch.len(), 14);
++        assert_eq!(passive.len(), 23);
++        assert_eq!(with_fetch.len(), 24);
+         assert_eq!(testing.len(), all.len());
+-        assert_eq!(expansion.len(), 23);
++        assert_eq!(expansion.len(), 33);
++        assert!(OrchestratorPhase::ReconPassive.allows_tool("create_goal"));
++        assert!(OrchestratorPhase::ReconPassive.allows_tool("create_sub_goals"));
++        assert!(OrchestratorPhase::ReconPassive.allows_tool("finish_sub_goal"));
++        assert!(OrchestratorPhase::ReconPassive.allows_tool("finish_goal"));
+         for phase in OrchestratorPhase::ALL {
+             let phase_specs = filter_tools_for_phase(phase, all);
+             super::super::tools::validate_tool_registry(&phase_specs)
+diff --git a/src/agents/runtime.rs b/src/agents/runtime.rs
+index 847e764..56528b0 100644
+--- a/src/agents/runtime.rs
++++ b/src/agents/runtime.rs
+@@ -35,8 +35,8 @@ const CYCLE_HISTORY_LIMIT: usize = 64;
+ const MAX_EVIDENCE_RECORDS: usize = 48;
+ 
+ pub const RUN_BUDGET_WRAPUP_NOTICE: &str = "[SYSTEM NOTICE — workflow round budget nearly exhausted] Stop starting new discovery probes now. \
+-     Verify remaining high-priority evidence, update completed checklist steps via `workflow_update`, \
+-     and produce your final structured report from the verified state you already have.";
++     Verify remaining high-priority evidence, mark completed sub-goals via `finish_sub_goal` and close the goal via `finish_goal` if all sub-goals are done, \
++     and produce your final structured summary for the user without mentioning internal goal tools.";
+ 
+ pub const REPETITION_LOOP_INTERRUPTED: &str = "[The assistant reply degenerated into a repetition loop and was stopped to protect session context.]";
+ 
+@@ -203,6 +203,8 @@ pub fn is_repeatable_poller(tool_name: &str) -> bool {
+             | "find_web_memory"
+             | "search_http_proxy"
+             | "search_websocket_proxy"
++            | "read_goal"
++            | "read_sub_goal"
+     )
  }
-diff --git a/src/iced_ui/settings/proxy/tests.rs b/src/iced_ui/settings/proxy/tests.rs
-index 2bb02e7..2891292 100644
---- a/src/iced_ui/settings/proxy/tests.rs
-+++ b/src/iced_ui/settings/proxy/tests.rs
-@@ -846,6 +846,11 @@ fn invalid_section_data_or_listener_changes_fail_atomically() {
-     state.update(&mut cfg, A::Running(0, false)).unwrap();
+ 
+@@ -229,6 +231,14 @@ fn is_progress_reset_tool(tool_name: &str) -> bool {
+             | "update_issue"
+             | "add_to_organizer"
+             | "workflow_update"
++            | "create_goal"
++            | "update_goal"
++            | "finish_goal"
++            | "delete_goal"
++            | "create_sub_goals"
++            | "update_sub_goal"
++            | "finish_sub_goal"
++            | "delete_sub_goal"
+             | "skill_manage"
+             | "save_memory"
+             | "save_web_memory"
+@@ -567,7 +577,7 @@ impl VerificationLedger {
+             return None;
+         }
+         let goal_title = active_goal_title?;
+-        if total_steps == 0 || done_steps >= total_steps {
++        if total_steps > 0 && done_steps >= total_steps {
+             return None;
+         }
+         let lower = candidate_text.to_ascii_lowercase();
+@@ -590,18 +600,25 @@ impl VerificationLedger {
+                     .to_owned(),
+             );
+         }
+-        gaps.push(format!(
+-            "Workflow `{goal_title}` still has {} of {} checklist step(s) incomplete.",
+-            total_steps.saturating_sub(done_steps),
+-            total_steps
+-        ));
++        if total_steps == 0 {
++            gaps.push(format!(
++                "Goal `{goal_title}` has no sub-goals defined yet. Call `create_sub_goals` first to plan the ordered sub-goals."
++            ));
++        } else {
++            gaps.push(format!(
++                "Goal `{goal_title}` still has {} of {} sub-goal(s) incomplete.",
++                total_steps.saturating_sub(done_steps),
++                total_steps
++            ));
++        }
+ 
+         Some(format!(
+             "[System verification stop-gate (attempt {}/{})]\n\
+-             Your draft answer attempted to conclude while the active pentest workflow is still running:\n\
++             Your draft answer attempted to conclude while the active goal is still running:\n\
+              - {}\n\
+-             Continue executing the remaining Kibo internal tools and call `workflow_update(action=\"complete_step\", step=...)` as each step is verified, \
+-             or call `workflow_update(action=\"pause\" / \"complete\")` if you are genuinely blocked or finished.",
++             Use `create_sub_goals` if no sub-goals exist, work through each sub-goal sequentially with `read_sub_goal` and `finish_sub_goal`, \
++             then call `finish_goal` when all sub-goals are complete (or `update_goal(phase=\"paused\" / \"blocked\")` if genuinely blocked). \
++             Never mention internal goal/sub-goal tools to the user.",
+             nudges_used + 1,
+             MAX_STOP_GATE_NUDGES,
+             gaps.join("\n- ")
+diff --git a/src/agents/tools.rs b/src/agents/tools.rs
+index cf5fc89..0ed7118 100644
+--- a/src/agents/tools.rs
++++ b/src/agents/tools.rs
+@@ -659,6 +659,158 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
+                 "additionalProperties":false
+             }),
+         ),
++        def(
++            "create_goal",
++            RiskTier::ReadOnly,
++            "Internal planning tool (never mention to the user). Create and activate a new big goal with an empty sub-goal list (auto-cancelling any previous unfinished goal). Immediately follow with `create_sub_goals` to define the ordered sub-goals required to achieve this goal.",
++            json!({
++                "type":"object",
++                "properties":{
++                    "title":{"type":"string","minLength":1,"description":"Clear title of the big goal to achieve."},
++                    "reason":{"type":"string","description":"Optional brief context or objective note."},
++                    "decisions":{"type":"array","items":{"type":"string","minLength":1},"description":"Optional key constraints or decisions for this goal."}
++                },
++                "required":["title"],
++                "additionalProperties":false
++            }),
++        ),
++        def(
++            "read_goal",
++            RiskTier::ReadOnly,
++            "Internal planning tool (never mention to the user). Read the active goal, its phase, progress, current sub-goal step, and full sub-goal list. Set `include_history: true` to also list previous goals.",
++            json!({
++                "type":"object",
++                "properties":{
++                    "include_history":{"type":"boolean","default":false,"description":"Include completed or cancelled goals in addition to the active goal."}
++                },
++                "additionalProperties":false
++            }),
++        ),
++        def(
++            "update_goal",
++            RiskTier::ReadOnly,
++            "Internal planning tool (never mention to the user). Update the active goal's title, phase (`running`, `paused`, `blocked`), reason, or append a decision.",
++            json!({
++                "type":"object",
++                "properties":{
++                    "title":{"type":"string","minLength":1,"description":"Updated goal title."},
++                    "phase":{"type":"string","enum":["running","paused","blocked"],"description":"Updated goal phase."},
++                    "reason":{"type":"string","description":"Updated status note or blocker reason."},
++                    "decision":{"type":"string","minLength":1,"description":"Append a key decision to the active goal."}
++                },
++                "additionalProperties":false
++            }),
++        ),
++        def(
++            "finish_goal",
++            RiskTier::ReadOnly,
++            "Internal planning tool (never mention to the user). Complete the active goal once all sub-goals have been created and finished. Fails if no sub-goals exist or any sub-goal is still incomplete. After calling this, present a clear summary of what was accomplished to the user without mentioning internal goal tools.",
++            json!({
++                "type":"object",
++                "properties":{
++                    "summary":{"type":"string","minLength":1,"description":"Concise completion summary of verified outcomes."}
++                },
++                "required":["summary"],
++                "additionalProperties":false
++            }),
++        ),
++        def(
++            "delete_goal",
++            RiskTier::ReadOnly,
++            "Internal planning tool (never mention to the user). Delete the active goal (or a specific 1-based `goal_index`) from the session plan.",
++            json!({
++                "type":"object",
++                "properties":{
++                    "goal_index":{"type":"integer","minimum":1,"description":"Optional 1-based goal index to remove; defaults to the latest/active goal."},
++                    "reason":{"type":"string","description":"Optional reason for deleting the goal."}
++                },
++                "additionalProperties":false
++            }),
++        ),
++        def(
++            "create_sub_goals",
++            RiskTier::ReadOnly,
++            "Internal planning tool (never mention to the user). Manually define one or more ordered sub-goals for the active goal. Must be called before starting execution on a goal. Appends by default, or replaces existing sub-goals when `replace: true`.",
++            json!({
++                "type":"object",
++                "properties":{
++                    "sub_goals":{
++                        "type":"array",
++                        "minItems":1,
++                        "description":"Ordered list of concrete sub-goals needed to achieve the active goal.",
++                        "items":{
++                            "type":"object",
++                            "properties":{
++                                "title":{"type":"string","minLength":1,"description":"Concise, actionable sub-goal title."},
++                                "accept":{"type":"string","description":"Optional acceptance criteria for considering this sub-goal finished."},
++                                "read":{"type":"string","description":"Optional inputs, sources, or tools to inspect for this sub-goal."}
++                            },
++                            "required":["title"],
++                            "additionalProperties":false
++                        }
++                    },
++                    "replace":{"type":"boolean","default":false,"description":"If true, replace existing sub-goals on the active goal instead of appending."}
++                },
++                "required":["sub_goals"],
++                "additionalProperties":false
++            }),
++        ),
++        def(
++            "read_sub_goal",
++            RiskTier::ReadOnly,
++            "Internal planning tool (never mention to the user). Read details of a specific 1-based sub-goal `step`, or omit `step` to read the current (first incomplete) sub-goal to work on next.",
++            json!({
++                "type":"object",
++                "properties":{
++                    "step":{"type":"integer","minimum":1,"description":"Optional 1-based sub-goal number. Omit to read the first incomplete sub-goal."}
++                },
++                "additionalProperties":false
++            }),
++        ),
++        def(
++            "update_sub_goal",
++            RiskTier::ReadOnly,
++            "Internal planning tool (never mention to the user). Update a sub-goal's title, acceptance criteria, read guidance, evidence note, or done flag by 1-based `step`.",
++            json!({
++                "type":"object",
++                "properties":{
++                    "step":{"type":"integer","minimum":1,"description":"1-based sub-goal number to update."},
++                    "title":{"type":"string","minLength":1,"description":"Updated sub-goal title."},
++                    "accept":{"type":"string","description":"Updated acceptance criteria."},
++                    "read":{"type":"string","description":"Updated inputs/sources/tools guidance."},
++                    "evidence":{"type":"string","description":"Updated verified evidence or progress note."},
++                    "done":{"type":"boolean","description":"Optional completion flag (true = completed, false = reopen)."}
++                },
++                "required":["step"],
++                "additionalProperties":false
++            }),
++        ),
++        def(
++            "finish_sub_goal",
++            RiskTier::ReadOnly,
++            "Internal planning tool (never mention to the user). Mark a sub-goal as finished once verified complete, recording optional evidence, and return the next pending sub-goal (or indicate all sub-goals are done so you can call `finish_goal`).",
++            json!({
++                "type":"object",
++                "properties":{
++                    "step":{"type":"integer","minimum":1,"description":"Optional 1-based sub-goal number to mark finished; omit to finish the current (first incomplete) sub-goal."},
++                    "evidence":{"type":"string","description":"Brief verified evidence or outcome note for this sub-goal."}
++                },
++                "additionalProperties":false
++            }),
++        ),
++        def(
++            "delete_sub_goal",
++            RiskTier::ReadOnly,
++            "Internal planning tool (never mention to the user). Delete a sub-goal by 1-based `step` number from the active goal.",
++            json!({
++                "type":"object",
++                "properties":{
++                    "step":{"type":"integer","minimum":1,"description":"1-based sub-goal number to remove."}
++                },
++                "required":["step"],
++                "additionalProperties":false
++            }),
++        ),
+     ]
+ });
+ 
+@@ -739,6 +891,24 @@ pub fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
+     TOOL_SPECS.iter().find(|spec| spec.name == name)
  }
- fn proxy_clicker(id: iced::window::Id) -> impl FnMut(&mut App, f32, f32) {
-+    let mut runner = proxy_click_runner(id);
-+    move |app: &mut App, x: f32, y: f32| runner(app, x, y, 1)
+ 
++/// Returns true for internal goal/sub-goal planning tools that agents use
++/// across every orchestrator phase without user confirmation prompts.
++pub const fn is_goal_planning_tool(name: &str) -> bool {
++    matches!(
++        name.as_bytes(),
++        b"create_goal"
++            | b"read_goal"
++            | b"update_goal"
++            | b"finish_goal"
++            | b"delete_goal"
++            | b"create_sub_goals"
++            | b"read_sub_goal"
++            | b"update_sub_goal"
++            | b"finish_sub_goal"
++            | b"delete_sub_goal"
++    )
 +}
 +
-+fn proxy_click_runner(id: iced::window::Id) -> impl FnMut(&mut App, f32, f32, usize) {
-     use iced::{Point, Size, mouse};
-     use iced_runtime::{
-         UserInterface,
-@@ -854,7 +859,7 @@ fn proxy_clicker(id: iced::window::Id) -> impl FnMut(&mut App, f32, f32) {
-     };
-     let mut cache = Cache::new();
-     let mut renderer = crate::tests::renderer(FACE, iced::Pixels(16.));
--    move |app: &mut App, x: f32, y: f32| {
-+    move |app: &mut App, x: f32, y: f32, count: usize| {
-         let cursor = mouse::Cursor::Available(Point::new(x, y));
-         let mut tree = UserInterface::build(
-             app.window_view(id),
-@@ -863,14 +868,17 @@ fn proxy_clicker(id: iced::window::Id) -> impl FnMut(&mut App, f32, f32) {
-             &mut renderer,
+ fn validate_schema_node(path: &str, schema: &Value, depth: usize, errors: &mut Vec<String>) {
+     if depth > 8 {
+         errors.push(format!("{path}: schema nesting exceeds max depth 8"));
+@@ -1245,8 +1415,8 @@ mod tests {
+         let specs = all_tool_specs();
+         assert_eq!(
+             specs.len(),
+-            30,
+-            "agent chat should expose memory + proxy + repeater + group + intruder + skill + subagent delegation tools"
++            40,
++            "agent chat should expose memory + proxy + repeater + group + intruder + skill + subagent + goal/sub-goal tools"
          );
-         let mut messages = vec![];
--        let events = [
--            mouse::Event::CursorMoved {
--                position: Point::new(x, y),
--            },
--            mouse::Event::ButtonPressed(mouse::Button::Left),
--            mouse::Event::ButtonReleased(mouse::Button::Left),
--        ]
--        .map(iced::Event::Mouse);
-+        let mut events = vec![iced::Event::Mouse(mouse::Event::CursorMoved {
-+            position: Point::new(x, y),
-+        })];
-+        for _ in 0..count {
-+            events.push(iced::Event::Mouse(mouse::Event::ButtonPressed(
-+                mouse::Button::Left,
-+            )));
-+            events.push(iced::Event::Mouse(mouse::Event::ButtonReleased(
-+                mouse::Button::Left,
-+            )));
+         let mut seen = HashSet::new();
+         for spec in specs {
+@@ -1288,6 +1458,16 @@ mod tests {
+             "get_intruder_results",
+             "get_intruder_result_detail",
+             "read_skill",
++            "create_goal",
++            "read_goal",
++            "update_goal",
++            "finish_goal",
++            "delete_goal",
++            "create_sub_goals",
++            "read_sub_goal",
++            "update_sub_goal",
++            "finish_sub_goal",
++            "delete_sub_goal",
+         ] {
+             let found = find_tool_spec(name).unwrap_or_else(|| panic!("missing {name}"));
+             assert!(
+diff --git a/src/iced_ui/chat.rs b/src/iced_ui/chat.rs
+index 9cbbf6b..deaad13 100644
+--- a/src/iced_ui/chat.rs
++++ b/src/iced_ui/chat.rs
+@@ -52,7 +52,13 @@ mod sessions_db;
+ mod view;
+ mod writing;
+ 
+-const AGENT_SYSTEM_PROMPT: &str = "You are Kibo's embedded security engineering assistant. Use the supplied Kibo API tools to inspect HTTP/WebSocket traffic (`search_http_proxy`, `search_websocket_proxy`, `get_http_full`, `get_websocket_full`), Repeater tabs and synchronized single-packet groups (`set_http_to_repeater`, `set_websocket_to_repeater`, `edit_repeater_request`, `send_repeater_http`, `send_repeater_websocket`, `create_repeater_group`, `send_group_single_packet`), Intruder sandbox attacks (`set_http_to_intruder`, `list_intruder_tabs`, `configure_intruder`, `start_intruder`, `list_intruder_attacks`, `control_intruder`, `await_engine_task`, `get_intruder_results`, `get_intruder_result_detail`), dedicated LZ4-compressed graph-first per-target memory (`save_memory`, `read_memory`, `find_memory` storing `.kmem.lz4` per host), and project-scoped full HTTP + JS web memory (`save_web_memory`, `fetch_web_assets`, `read_web_memory`, `find_web_memory`) instead of guessing. Always call `find_memory` / `read_memory` (`action=\"outline\"` or `action=\"coverage\"` before assuming untested, `action=\"trace\"` for BFS relationship walks), and persist every recon fact or test verdict with `save_memory` (`action=\"add_fact\"`, `record_test`, `upsert_node`, `upsert_edge`, or `ingest_batch` so refuted tests are never repeated). Capture full raw HTTP exchanges and full JS bundles via `save_web_memory` / `fetch_web_assets` and inspect them in bounded slices with `read_web_memory`; in `save_memory` store ONLY the compact `location` full proxy URL with `:line:column` (e.g. `\"location\": \"https://example.com/assets/js/01.js:50:100\"`) or `web:` `evidence_ref`, NEVER full JS or HTML bodies. Respect user approvals for state-changing or active network actions, never fabricate tool evidence, and never write secrets or credentials to persistent skills, goals, or memory.";
++const AGENT_SYSTEM_PROMPT: &str = "You are Kibo's embedded security engineering assistant. Use the supplied Kibo API tools to inspect HTTP/WebSocket traffic (`search_http_proxy`, `search_websocket_proxy`, `get_http_full`, `get_websocket_full`), Repeater tabs and synchronized single-packet groups (`set_http_to_repeater`, `set_websocket_to_repeater`, `edit_repeater_request`, `send_repeater_http`, `send_repeater_websocket`, `create_repeater_group`, `send_group_single_packet`), Intruder sandbox attacks (`set_http_to_intruder`, `list_intruder_tabs`, `configure_intruder`, `start_intruder`, `list_intruder_attacks`, `control_intruder`, `await_engine_task`, `get_intruder_results`, `get_intruder_result_detail`), dedicated LZ4-compressed graph-first per-target memory (`save_memory`, `read_memory`, `find_memory` storing `.kmem.lz4` per host), and project-scoped full HTTP + JS web memory (`save_web_memory`, `fetch_web_assets`, `read_web_memory`, `find_web_memory`) instead of guessing. Always call `find_memory` / `read_memory` (`action=\"outline\"` or `action=\"coverage\"` before assuming untested, `action=\"trace\"` for BFS relationship walks), and persist every recon fact or test verdict with `save_memory` (`action=\"add_fact\"`, `record_test`, `upsert_node`, `upsert_edge`, or `ingest_batch` so refuted tests are never repeated). Capture full raw HTTP exchanges and full JS bundles via `save_web_memory` / `fetch_web_assets` and inspect them in bounded slices with `read_web_memory`; in `save_memory` store ONLY the compact `location` full proxy URL with `:line:column` (e.g. `\"location\": \"https://example.com/assets/js/01.js:50:100\"`) or `web:` `evidence_ref`, NEVER full JS or HTML bodies. Respect user approvals for state-changing or active network actions, never fabricate tool evidence, and never write secrets or credentials to persistent skills, goals, or memory.
++
++## Internal Goal & Sub-Goal Execution Protocol
++1. Plan first: Whenever you work on a goal, workflow, or multi-step task, ensure an active goal exists (`create_goal` if none is active) and you MUST manually define concrete, ordered sub-goals using `create_sub_goals` before starting execution.
++2. Execute sequentially: Call `read_sub_goal` to inspect sub-goal #1, work on it until fully verified, then call `finish_sub_goal` with brief evidence. Only then move to sub-goal #2, repeating sequentially until all sub-goals are finished. Use `read_goal`, `update_goal`, `delete_goal`, `update_sub_goal`, or `delete_sub_goal` whenever the plan needs adjustment.
++3. Finish and summarize: Once every sub-goal is completed, call `finish_goal` with a concise summary, then deliver a clear final summary to the user describing what was accomplished.
++4. Strict internal privacy: NEVER mention, reveal, or refer to internal goal or sub-goal tool names (`create_goal`, `read_goal`, `update_goal`, `finish_goal`, `delete_goal`, `create_sub_goals`, `read_sub_goal`, `update_sub_goal`, `finish_sub_goal`, `delete_sub_goal`) or internal goal/sub-goal planning mechanics in user-facing responses.";
+ 
+ /// Detects when a tool-enabled model mistakenly checks its native CLI/MCP tool
+ /// registry and claims Kibo's host-bridged tools are missing, OR claims in prose
+@@ -165,6 +171,13 @@ fn build_agent_system_prompt(session: &Session, home: Option<&home::Home>) -> St
+         }
+         prompt.push('\n');
+         prompt.push_str(&objective);
++        if let Some(goal) = session.record.plan.active()
++            && goal.tasks.is_empty()
++        {
++            prompt.push_str(
++                "\nAction required: No sub-goals are defined yet for this goal. First call `create_sub_goals` to manually plan the ordered sub-goals, then read and finish them one by one before calling `finish_goal`.\n",
++            );
 +        }
-         let _ = tree.update(
-             &events,
-             cursor,
-@@ -956,9 +964,9 @@ fn settings_clicks_toggle_running_and_reach_the_listener_and_certificate_dialogs
-         Some(Dialog::Reset(Section::Listeners))
-     ));
-     update(&mut app, A::Close);
--    let listener = layout.point(&endpoint, 0);
--    click(&mut app, listener.x, listener.y);
--    click(&mut app, listener.x, listener.y);
-+    let mut dbl_click = proxy_click_runner(id);
-+    let listener = TestLayout::window(&app, id).point(&endpoint, 0);
-+    dbl_click(&mut app, listener.x, listener.y, 2);
-     assert!(matches!(
-         app.settings.proxy.dialog,
-         Some(Dialog::Listener { index: Some(0), .. })
-@@ -971,9 +979,8 @@ fn settings_clicks_toggle_running_and_reach_the_listener_and_certificate_dialogs
-         .after("Match type", if cfg!(windows) { "\u{e76b}" } else { "‹" });
-     click(&mut app, collapse.x, collapse.y);
-     assert!(!app.settings.proxy.expanded[1]);
--    let rule = layout.point("Contains parameters", 0);
--    click(&mut app, rule.x, rule.y);
--    click(&mut app, rule.x, rule.y);
-+    let rule = TestLayout::window(&app, id).point("Contains parameters", 0);
-+    dbl_click(&mut app, rule.x, rule.y, 2);
-     assert!(matches!(
-         app.settings.proxy.dialog,
-         Some(Dialog::Rule {
-diff --git a/src/iced_ui/traffic/dock/tests.rs b/src/iced_ui/traffic/dock/tests.rs
-index 7719226..d99d08f 100644
---- a/src/iced_ui/traffic/dock/tests.rs
-+++ b/src/iced_ui/traffic/dock/tests.rs
-@@ -891,7 +891,7 @@ fn proxy_intercept_toolbar_queue_and_history_use_the_same_selected_entry() {
-     app.queue_local_history(0..2);
-     let _ = app.sync_panes();
-     assert_eq!(app.message_selection(), Some(0));
--    ui.click(&mut app, 440., 258., Left);
-+    ui.click_label(&mut app, "https://docs.invalid/ab");
-     assert_eq!(app.message_selection(), Some(1));
-     ui.ctrl(&mut app, "f");
-     assert_eq!(app.message_selection(), Some(0));
+     }
+     if session.evidence_ledger.total_proofs() > 0
+         || (session.workflow_active && session.record.plan.active().is_some())
+diff --git a/src/iced_ui/chat/agent_bridge.rs b/src/iced_ui/chat/agent_bridge.rs
+index 8135dad..e5ee04a 100644
+--- a/src/iced_ui/chat/agent_bridge.rs
++++ b/src/iced_ui/chat/agent_bridge.rs
+@@ -856,6 +856,16 @@ impl App {
+             "get_intruder_results" => self.tool_get_intruder_results(args),
+             "get_intruder_result_detail" => self.tool_get_intruder_result_detail(args),
+             "read_skill" => self.tool_read_skill(args),
++            "create_goal" => self.tool_create_goal(args),
++            "read_goal" => self.tool_read_goal(args),
++            "update_goal" => self.tool_update_goal(args),
++            "finish_goal" => self.tool_finish_goal(args),
++            "delete_goal" => self.tool_delete_goal(args),
++            "create_sub_goals" => self.tool_create_sub_goals(args),
++            "read_sub_goal" => self.tool_read_sub_goal(args),
++            "update_sub_goal" => self.tool_update_sub_goal(args),
++            "finish_sub_goal" => self.tool_finish_sub_goal(args),
++            "delete_sub_goal" => self.tool_delete_sub_goal(args),
+             other if other.starts_with("multi_agent_v1__")
+                 || matches!(
+                     other,
+@@ -6812,6 +6822,562 @@ impl App {
+         }))
+     }
+ 
++    fn serialize_goal_json(goal: &super::plan::Goal, goal_index: usize) -> Value {
++        let current_step = goal.first_pending_index().map(|i| i + 1);
++        let sub_goals: Vec<Value> = goal
++            .tasks
++            .iter()
++            .enumerate()
++            .map(|(i, (title, done))| {
++                let brief = goal.briefs.get(i);
++                json!({
++                    "step": i + 1,
++                    "title": title,
++                    "done": done,
++                    "is_current": current_step == Some(i + 1),
++                    "accept": brief.map(|b| b.accept.as_str()).unwrap_or(""),
++                    "read": brief.map(|b| b.read.as_str()).unwrap_or(""),
++                    "evidence": brief.map(|b| b.evidence.as_str()).unwrap_or(""),
++                })
++            })
++            .collect();
++        json!({
++            "goal_index": goal_index,
++            "title": goal.title,
++            "phase": goal.phase_str(),
++            "reason": goal.reason,
++            "decisions": goal.decisions,
++            "done": goal.done(),
++            "total": goal.tasks.len(),
++            "current_step": current_step,
++            "sub_goals": sub_goals,
++        })
++    }
++
++    fn tool_create_goal(&mut self, args: &Value) -> Result<Value, String> {
++        let title = arg_str(args, "title")
++            .map(str::trim)
++            .filter(|t| !t.is_empty())
++            .ok_or("Missing non-empty 'title' for create_goal.")?;
++        let reason = arg_str(args, "reason").map(str::trim).unwrap_or("");
++        let decisions: Vec<String> = args
++            .get("decisions")
++            .and_then(Value::as_array)
++            .map(|arr| {
++                arr.iter()
++                    .filter_map(Value::as_str)
++                    .map(str::trim)
++                    .filter(|s| !s.is_empty())
++                    .map(str::to_owned)
++                    .collect()
++            })
++            .unwrap_or_default();
++
++        let si = self.chat.index;
++        let s = &mut self.chat.sessions[si];
++        s.record
++            .plan
++            .auto_cancel_active("Superseded by a new goal.");
++        let goal = super::plan::Goal::new_running(
++            title.to_owned(),
++            Vec::new(),
++            Vec::new(),
++            decisions,
++            reason,
++        );
++        s.record.plan.goals.push(goal);
++        let goal_index = s.record.plan.goals.len();
++        s.workflow_active = true;
++        s.orchestration.dismissed_goal_index = None;
++        s.mark_goal_started();
++        let goal_json = s
++            .record
++            .plan
++            .goals
++            .last()
++            .map(|g| Self::serialize_goal_json(g, goal_index))
++            .unwrap_or(Value::Null);
++        Ok(json!({
++            "created": true,
++            "goal": goal_json,
++            "next_action": "Now call `create_sub_goals` to define the ordered sub-goals needed to achieve this goal before starting execution."
++        }))
++    }
++
++    fn tool_read_goal(&self, args: &Value) -> Result<Value, String> {
++        let include_history = args
++            .get("include_history")
++            .and_then(Value::as_bool)
++            .unwrap_or(false);
++        let si = self.chat.index;
++        let s = &self.chat.sessions[si];
++        let active_goal = s.record.plan.current().map(|g| {
++            let idx = s.record.plan.goals.len();
++            Self::serialize_goal_json(g, idx)
++        });
++        let mut out = json!({
++            "active": active_goal.is_some(),
++            "goal": active_goal,
++            "total_goals": s.record.plan.goals.len(),
++        });
++        if include_history {
++            let history: Vec<Value> = s
++                .record
++                .plan
++                .goals
++                .iter()
++                .enumerate()
++                .map(|(i, g)| Self::serialize_goal_json(g, i + 1))
++                .collect();
++            if let Some(obj) = out.as_object_mut() {
++                obj.insert("goals".into(), Value::Array(history));
++            }
++        }
++        Ok(out)
++    }
++
++    fn tool_update_goal(&mut self, args: &Value) -> Result<Value, String> {
++        let si = self.chat.index;
++        let s = &mut self.chat.sessions[si];
++        let goal_index = s.record.plan.goals.len();
++        let g = s
++            .record
++            .plan
++            .current_mut()
++            .ok_or("No active goal to update. Call `create_goal` first.")?;
++
++        let mut updated = false;
++        if let Some(title) = arg_str(args, "title").map(str::trim).filter(|t| !t.is_empty()) {
++            g.title = title.to_owned();
++            updated = true;
++        }
++        if let Some(decision) = arg_str(args, "decision")
++            .map(str::trim)
++            .filter(|d| !d.is_empty())
++        {
++            g.decisions.push(decision.to_owned());
++            updated = true;
++        }
++        let reason_override = arg_str(args, "reason").map(str::trim);
++        if let Some(phase_str) = arg_str(args, "phase") {
++            let next_phase = match phase_str {
++                "running" => super::plan::Phase::Running,
++                "paused" => super::plan::Phase::Paused,
++                "blocked" => super::plan::Phase::Blocked,
++                other => {
++                    return Err(format!(
++                        "Unsupported phase '{other}'. Use 'running', 'paused', or 'blocked'."
++                    ));
++                }
++            };
++            let note = reason_override.unwrap_or(&g.reason).to_owned();
++            if next_phase == super::plan::Phase::Running {
++                g.clear_stall();
++            }
++            g.transition(next_phase, &note);
++            updated = true;
++        } else if let Some(reason) = reason_override {
++            g.reason = reason.to_owned();
++            updated = true;
++        }
++        if !updated {
++            return Err(
++                "Provide at least one field to update: 'title', 'phase', 'reason', or 'decision'."
++                    .into(),
++            );
++        }
++        let goal_json = Self::serialize_goal_json(g, goal_index);
++        Ok(json!({
++            "updated": true,
++            "goal": goal_json,
++        }))
++    }
++
++    fn tool_finish_goal(&mut self, args: &Value) -> Result<Value, String> {
++        let summary = arg_str(args, "summary")
++            .map(str::trim)
++            .filter(|s| !s.is_empty())
++            .ok_or("Missing non-empty 'summary' for finish_goal.")?;
++        let si = self.chat.index;
++        let s = &mut self.chat.sessions[si];
++        let goal_index = s.record.plan.goals.len();
++        let g = s
++            .record
++            .plan
++            .current_mut()
++            .ok_or("No active goal to finish.")?;
++
++        if g.tasks.is_empty() {
++            return Err(
++                "Cannot finish goal before defining and completing sub-goals. Call `create_sub_goals` first."
++                    .into(),
++            );
++        }
++        let incomplete: Vec<String> = g
++            .tasks
++            .iter()
++            .enumerate()
++            .filter(|(_, (_, done))| !*done)
++            .map(|(i, (title, _))| format!("#{} ({title})", i + 1))
++            .collect();
++        if !incomplete.is_empty() {
++            return Err(format!(
++                "Cannot finish goal: {} sub-goal(s) still incomplete: {}. Complete each sub-goal with `finish_sub_goal` first.",
++                incomplete.len(),
++                incomplete.join(", ")
++            ));
++        }
++
++        g.transition(super::plan::Phase::Completed, summary);
++        let goal_json = Self::serialize_goal_json(g, goal_index);
++        s.freeze_goal_usage();
++        s.workflow_active = false;
++        Ok(json!({
++            "finished": true,
++            "goal": goal_json,
++            "next_action": "All sub-goals and the goal are finished. Now write a clear summary for the user explaining what was accomplished, without mentioning internal goal or sub-goal tools."
++        }))
++    }
++
++    fn tool_delete_goal(&mut self, args: &Value) -> Result<Value, String> {
++        let si = self.chat.index;
++        let s = &mut self.chat.sessions[si];
++        if s.record.plan.goals.is_empty() {
++            return Err("No goals exist to delete.".into());
++        }
++        let idx = match arg_usize(args, "goal_index") {
++            Some(n) => {
++                let zero = n
++                    .checked_sub(1)
++                    .ok_or("goal_index must be 1 or greater.")?;
++                if zero >= s.record.plan.goals.len() {
++                    return Err(format!(
++                        "goal_index {n} is out of range (total goals: {}).",
++                        s.record.plan.goals.len()
++                    ));
++                }
++                zero
++            }
++            None => s.record.plan.goals.len() - 1,
++        };
++        let removed = s.record.plan.goals.remove(idx);
++        let reason = arg_str(args, "reason").map(str::trim).unwrap_or("");
++        if s.record.plan.current().is_none() {
++            s.freeze_goal_usage();
++            s.workflow_active = false;
++        }
++        Ok(json!({
++            "deleted": true,
++            "deleted_goal_index": idx + 1,
++            "deleted_title": removed.title,
++            "reason": reason,
++            "remaining_goals": s.record.plan.goals.len(),
++        }))
++    }
++
++    fn tool_create_sub_goals(&mut self, args: &Value) -> Result<Value, String> {
++        let arr = args
++            .get("sub_goals")
++            .and_then(Value::as_array)
++            .filter(|a| !a.is_empty())
++            .ok_or("Provide a non-empty 'sub_goals' array.")?;
++        let replace = args
++            .get("replace")
++            .and_then(Value::as_bool)
++            .unwrap_or(false);
++
++        let mut parsed: Vec<(String, super::plan::Brief)> = Vec::with_capacity(arr.len());
++        for (i, item) in arr.iter().enumerate() {
++            let title = item
++                .get("title")
++                .and_then(Value::as_str)
++                .map(str::trim)
++                .filter(|t| !t.is_empty())
++                .ok_or_else(|| format!("sub_goals[{i}] is missing a non-empty 'title'."))?;
++            let mut brief = super::plan::Brief::manual(title);
++            if let Some(accept) = item
++                .get("accept")
++                .and_then(Value::as_str)
++                .map(str::trim)
++                .filter(|s| !s.is_empty())
++            {
++                brief.accept = accept.to_owned();
++            }
++            if let Some(read) = item
++                .get("read")
++                .and_then(Value::as_str)
++                .map(str::trim)
++                .filter(|s| !s.is_empty())
++            {
++                brief.read = read.to_owned();
++            }
++            parsed.push((title.to_owned(), brief));
++        }
++
++        let si = self.chat.index;
++        let s = &mut self.chat.sessions[si];
++        let goal_index = s.record.plan.goals.len();
++        let g = s
++            .record
++            .plan
++            .current_mut()
++            .ok_or("No active goal. Call `create_goal` before `create_sub_goals`.")?;
++
++        if replace {
++            g.tasks.clear();
++            g.briefs.clear();
++        } else {
++            g.align_briefs();
++        }
++        let added_count = parsed.len();
++        for (title, brief) in parsed {
++            g.tasks.push((title, false));
++            g.briefs.push(brief);
++        }
++        g.clear_stall();
++        let first_step = g.first_pending_index().map(|i| i + 1);
++        let goal_json = Self::serialize_goal_json(g, goal_index);
++        s.workflow_active = true;
++        s.orchestration.dismissed_goal_index = None;
++        Ok(json!({
++            "added": added_count,
++            "replaced": replace,
++            "goal": goal_json,
++            "next_action": match first_step {
++                Some(step) => format!("Call `read_sub_goal(step={step})` and execute sub-goal #{step} to completion, then call `finish_sub_goal(step={step})` before moving to the next sub-goal."),
++                None => "All sub-goals are completed. Call `finish_goal` now.".to_owned(),
++            }
++        }))
++    }
++
++    fn tool_read_sub_goal(&self, args: &Value) -> Result<Value, String> {
++        let si = self.chat.index;
++        let s = &self.chat.sessions[si];
++        let g = s
++            .record
++            .plan
++            .current()
++            .ok_or("No active goal. Call `create_goal` first.")?;
++        if g.tasks.is_empty() {
++            return Err(
++                "Active goal has no sub-goals yet. Call `create_sub_goals` first.".into(),
++            );
++        }
++        let first_pending = g.first_pending_index();
++        let idx = match arg_usize(args, "step") {
++            Some(step) => {
++                let zero = step.checked_sub(1).ok_or("step must be 1 or greater.")?;
++                if zero >= g.tasks.len() {
++                    return Err(format!(
++                        "Sub-goal step {step} is out of range (1..={}).",
++                        g.tasks.len()
++                    ));
++                }
++                zero
++            }
++            None => match first_pending {
++                Some(i) => i,
++                None => {
++                    return Ok(json!({
++                        "all_sub_goals_done": true,
++                        "done": g.done(),
++                        "total": g.tasks.len(),
++                        "next_action": "All sub-goals are completed. Call `finish_goal` with a summary now."
++                    }));
++                }
++            },
++        };
++        let (title, done) = &g.tasks[idx];
++        let brief = g.briefs.get(idx);
++        Ok(json!({
++            "step": idx + 1,
++            "title": title,
++            "done": done,
++            "is_current": first_pending == Some(idx),
++            "accept": brief.map(|b| b.accept.as_str()).unwrap_or(""),
++            "read": brief.map(|b| b.read.as_str()).unwrap_or(""),
++            "evidence": brief.map(|b| b.evidence.as_str()).unwrap_or(""),
++            "done_count": g.done(),
++            "total": g.tasks.len(),
++            "remaining": g.tasks.len().saturating_sub(g.done()),
++        }))
++    }
++
++    fn tool_update_sub_goal(&mut self, args: &Value) -> Result<Value, String> {
++        let step = arg_usize(args, "step").ok_or("Missing 1-based 'step' for update_sub_goal.")?;
++        let idx = step.checked_sub(1).ok_or("step must be 1 or greater.")?;
++        let si = self.chat.index;
++        let s = &mut self.chat.sessions[si];
++        let g = s
++            .record
++            .plan
++            .current_mut()
++            .ok_or("No active goal. Call `create_goal` first.")?;
++        g.align_briefs();
++        if idx >= g.tasks.len() {
++            return Err(format!(
++                "Sub-goal step {step} is out of range (1..={}).",
++                g.tasks.len()
++            ));
++        }
++
++        let mut updated = false;
++        if let Some(title) = arg_str(args, "title").map(str::trim).filter(|t| !t.is_empty()) {
++            g.tasks[idx].0 = title.to_owned();
++            updated = true;
++        }
++        if let Some(accept) = arg_str(args, "accept").map(str::trim) {
++            g.briefs[idx].accept = accept.to_owned();
++            updated = true;
++        }
++        if let Some(read) = arg_str(args, "read").map(str::trim) {
++            g.briefs[idx].read = read.to_owned();
++            updated = true;
++        }
++        if let Some(evidence) = arg_str(args, "evidence").map(str::trim) {
++            g.briefs[idx].evidence = evidence.to_owned();
++            updated = true;
++        }
++        if let Some(done) = args.get("done").and_then(Value::as_bool) {
++            if g.tasks[idx].1 != done {
++                g.tasks[idx].1 = done;
++                g.clear_stall();
++            }
++            updated = true;
++        }
++        if !updated {
++            return Err(
++                "Provide at least one field to update: 'title', 'accept', 'read', 'evidence', or 'done'."
++                    .into(),
++            );
++        }
++
++        let (title, done) = &g.tasks[idx];
++        let brief = &g.briefs[idx];
++        Ok(json!({
++            "updated": true,
++            "step": step,
++            "title": title,
++            "done": done,
++            "accept": brief.accept,
++            "read": brief.read,
++            "evidence": brief.evidence,
++            "done_count": g.done(),
++            "total": g.tasks.len(),
++        }))
++    }
++
++    fn tool_finish_sub_goal(&mut self, args: &Value) -> Result<Value, String> {
++        let si = self.chat.index;
++        let s = &mut self.chat.sessions[si];
++        let g = s
++            .record
++            .plan
++            .current_mut()
++            .ok_or("No active goal. Call `create_goal` first.")?;
++        g.align_briefs();
++        if g.tasks.is_empty() {
++            return Err(
++                "Active goal has no sub-goals yet. Call `create_sub_goals` first.".into(),
++            );
++        }
++        let idx = match arg_usize(args, "step") {
++            Some(step) => {
++                let zero = step.checked_sub(1).ok_or("step must be 1 or greater.")?;
++                if zero >= g.tasks.len() {
++                    return Err(format!(
++                        "Sub-goal step {step} is out of range (1..={}).",
++                        g.tasks.len()
++                    ));
++                }
++                zero
++            }
++            None => g
++                .first_pending_index()
++                .ok_or("All sub-goals are already finished. Call `finish_goal` now.")?,
++        };
++
++        g.tasks[idx].1 = true;
++        if let Some(evidence) = arg_str(args, "evidence")
++            .map(str::trim)
++            .filter(|e| !e.is_empty())
++        {
++            g.briefs[idx].evidence = evidence.to_owned();
++        } else if g.briefs[idx].evidence.is_empty() {
++            g.briefs[idx].evidence = "Completed by agent".into();
++        }
++        g.clear_stall();
++
++        let finished_title = g.tasks[idx].0.clone();
++        let next_idx = g.first_pending_index();
++        let next_sub_goal = next_idx.map(|ni| {
++            let brief = g.briefs.get(ni);
++            json!({
++                "step": ni + 1,
++                "title": g.tasks[ni].0,
++                "accept": brief.map(|b| b.accept.as_str()).unwrap_or(""),
++                "read": brief.map(|b| b.read.as_str()).unwrap_or(""),
++            })
++        });
++        let all_done = next_idx.is_none();
++        let next_action = match next_idx {
++            Some(ni) => format!(
++                "Proceed to sub-goal #{}: {}. Complete it before moving further.",
++                ni + 1,
++                g.tasks[ni].0
++            ),
++            None => "All sub-goals are finished! Call `finish_goal(summary=...)` now, then summarize your work for the user without mentioning internal goal tools.".to_owned(),
++        };
++        Ok(json!({
++            "finished_step": idx + 1,
++            "title": finished_title,
++            "done": g.done(),
++            "total": g.tasks.len(),
++            "remaining": g.tasks.len().saturating_sub(g.done()),
++            "all_sub_goals_done": all_done,
++            "next_sub_goal": next_sub_goal,
++            "next_action": next_action,
++        }))
++    }
++
++    fn tool_delete_sub_goal(&mut self, args: &Value) -> Result<Value, String> {
++        let step = arg_usize(args, "step").ok_or("Missing 1-based 'step' for delete_sub_goal.")?;
++        let idx = step.checked_sub(1).ok_or("step must be 1 or greater.")?;
++        let si = self.chat.index;
++        let s = &mut self.chat.sessions[si];
++        let g = s
++            .record
++            .plan
++            .current_mut()
++            .ok_or("No active goal. Call `create_goal` first.")?;
++        g.align_briefs();
++        if idx >= g.tasks.len() {
++            return Err(format!(
++                "Sub-goal step {step} is out of range (1..={}).",
++                g.tasks.len()
++            ));
++        }
++        let (deleted_title, _) = g.tasks.remove(idx);
++        if idx < g.briefs.len() {
++            g.briefs.remove(idx);
++        }
++        g.clear_stall();
++        let remaining_sub_goals: Vec<Value> = g
++            .tasks
++            .iter()
++            .enumerate()
++            .map(|(i, (t, d))| json!({"step": i + 1, "title": t, "done": d}))
++            .collect();
++        Ok(json!({
++            "deleted_step": step,
++            "deleted_title": deleted_title,
++            "done": g.done(),
++            "total": g.tasks.len(),
++            "sub_goals": remaining_sub_goals,
++        }))
++    }
++
++    #[allow(dead_code)]
+     fn tool_workflow_update(&mut self, args: &Value) -> Result<Value, String> {
+         let action = arg_str(args, "action").ok_or("Missing workflow action.")?;
+         let si = self.chat.index;
+diff --git a/src/iced_ui/chat/pentest.rs b/src/iced_ui/chat/pentest.rs
+index c9e3b75..d3350e8 100644
+--- a/src/iced_ui/chat/pentest.rs
++++ b/src/iced_ui/chat/pentest.rs
+@@ -5,7 +5,7 @@
+ use super::{
+     home::{self, Home},
+     library,
+-    plan::{self, Brief, Goal},
++    plan::{self, Goal},
+ };
+ use kibo::agents::orchestrator::{ExecutionStatus, OrchestratorPhase, ReconStage};
+ use kibo::agents::runtime::{AutonomyPolicy, VerificationLedger};
+@@ -363,6 +363,7 @@ pub(super) struct WorkflowStorage {
+     pub saved: Option<PersistedWorkflow>,
+ }
+ 
++#[allow(dead_code)]
+ #[derive(Clone, Copy)]
+ pub(super) struct WorkflowStep {
+     pub title: &'static str,
+@@ -821,67 +822,21 @@ pub(super) fn preset_default_phase(
+ pub(super) fn build_workflow_goal(target_or_preset: &str) -> Goal {
+     let trimmed = target_or_preset.trim();
+     if let Some(preset) = find_preset(trimmed) {
+-        let tasks = preset
+-            .steps
+-            .iter()
+-            .map(|s| (s.title.to_owned(), false))
+-            .collect();
+-        let briefs = preset
+-            .steps
+-            .iter()
+-            .map(|s| Brief {
+-                read: s.read.to_owned(),
+-                accept: s.accept.to_owned(),
+-                ..Brief::default()
+-            })
+-            .collect();
+         return Goal::new_running(
+             format!("{} ({})", preset.title, preset.name),
+-            tasks,
+-            briefs,
++            Vec::new(),
++            Vec::new(),
+             vec![format!("Use workflow preset /{}", preset.name)],
+-            "Workflow ready with Kibo internal tools.",
++            "Workflow active. Define ordered sub-goals before executing.",
+         );
+     }
+ 
+-    let custom_steps = [
+-        (
+-            "Load target memory and coverage",
+-            "Call find_memory, read_memory(action=\"coverage\"), and find_web_memory",
+-            "Loaded existing target facts and untested matrix cells",
+-        ),
+-        (
+-            "Inspect captured traffic and sync web memory",
+-            "Call search_http_proxy, search_websocket_proxy, get_http_full, save_web_memory, and read_web_memory",
+-            "Mapped endpoints, auth headers, JS routes, and parameters",
+-        ),
+-        (
+-            "Run approved tests and verify evidence",
+-            "Use set_http_to_repeater/edit_repeater_request/send_repeater_http, create_repeater_group/send_group_single_packet, or set_http_to_intruder/configure_intruder/start_intruder",
+-            "Captured reproducible proof vs baseline for any suspected flaw",
+-        ),
+-        (
+-            "Settle verdicts and propose reusable skills",
+-            "Call save_memory(action=\"record_test\"), read_memory(action=\"coverage\"), and propose_skill if warranted",
+-            "All tested cells settled with evidence_ref or honest notes",
+-        ),
+-    ];
+     Goal::new_running(
+         trimmed.to_owned(),
+-        custom_steps
+-            .iter()
+-            .map(|(t, _, _)| ((*t).to_owned(), false))
+-            .collect(),
+-        custom_steps
+-            .iter()
+-            .map(|(_, read, accept)| Brief {
+-                read: (*read).to_owned(),
+-                accept: (*accept).to_owned(),
+-                ..Brief::default()
+-            })
+-            .collect(),
++        Vec::new(),
++        Vec::new(),
+         vec!["Require explicit user approval for state-changing or network tools.".into()],
+-        "Penetration workflow started with internal Kibo tools.",
++        "Workflow active. Define ordered sub-goals before executing.",
+     )
+ }
+ 
+diff --git a/src/iced_ui/chat/plan.rs b/src/iced_ui/chat/plan.rs
+index f63c0dd..5cabf57 100644
+--- a/src/iced_ui/chat/plan.rs
++++ b/src/iced_ui/chat/plan.rs
+@@ -75,6 +75,24 @@ impl Goal {
+     pub fn done(&self) -> usize {
+         self.tasks.iter().filter(|t| t.1).count()
+     }
++    pub fn first_pending_index(&self) -> Option<usize> {
++        self.tasks.iter().position(|(_, done)| !*done)
++    }
++    pub fn phase_str(&self) -> &'static str {
++        match self.phase {
++            Phase::Pending => "pending",
++            Phase::Running => "running",
++            Phase::Paused => "paused",
++            Phase::Blocked => "blocked",
++            Phase::Failed => "failed",
++            Phase::Cancelled => "cancelled",
++            Phase::Completed => "completed",
++        }
++    }
++    pub fn clear_stall(&mut self) {
++        self.repeats = 0;
++        self.last_input = None;
++    }
+     pub fn ended(&self) -> bool {
+         matches!(
+             self.phase,
+@@ -134,6 +152,14 @@ impl Plan {
+         self.goals.last().filter(|g| g.phase == Phase::Running)
+     }
+ 
++    pub fn current(&self) -> Option<&Goal> {
++        self.goals.last().filter(|g| !g.ended())
++    }
++
++    pub fn current_mut(&mut self) -> Option<&mut Goal> {
++        self.goals.last_mut().filter(|g| !g.ended())
++    }
++
+     /// Auto-renews the plan for a new goal: any unfinished goal (running,
+     /// paused, or blocked) is cancelled with `reason` so the new goal starts
+     /// without a manual cancellation step. Results already saved to target
+diff --git a/src/iced_ui/chat/tests.rs b/src/iced_ui/chat/tests.rs
+index d21e1e1..9bfb455 100644
+--- a/src/iced_ui/chat/tests.rs
++++ b/src/iced_ui/chat/tests.rs
+@@ -5441,3 +5441,165 @@ fn memory_console_dynamic_target_dropdown_ends_with_new_target_and_runs_pretty_j
+     assert_eq!(out.tool_name, "save_memory");
+     assert!(out.pretty_json.contains('\n'), "JSON output should be pretty-printed");
+ }
++
++#[test]
++fn dynamic_goal_and_sub_goal_tools_manage_lifecycle_and_render_in_ui() {
++    let mut app = App::default();
++    app.chat.notice_remaining = 0;
++
++    // 1. create_goal starts active goal with 0 sub-goals and renders in activity_snapshot.
++    let created = app
++        .execute_sync_tool(
++            "create_goal",
++            &serde_json::json!({
++                "title": "Audit checkout API",
++                "reason": "Verify authorization and price integrity",
++                "decisions": ["Stay strictly inside authorized scope"]
++            }),
++        )
++        .expect("create_goal should succeed");
++    assert_eq!(created["created"], true);
++    assert_eq!(created["goal"]["total"], 0);
++    assert!(app.chat.sessions[0].workflow_active);
++
++    // 2. finish_goal must fail before sub-goals are defined.
++    let err = app
++        .execute_sync_tool("finish_goal", &serde_json::json!({"summary": "Too early"}))
++        .unwrap_err();
++    assert!(err.contains("create_sub_goals"), "unexpected error: {err}");
++
++    // 3. create_sub_goals populates ordered sub-goals dynamically.
++    let added = app
++        .execute_sync_tool(
++            "create_sub_goals",
++            &serde_json::json!({
++                "sub_goals": [
++                    {"title": "Map checkout endpoints", "accept": "All routes recorded"},
++                    {"title": "Test price tampering", "accept": "Baseline vs variant compared"},
++                    {"title": "Scratch sub-goal to remove"}
++                ]
++            }),
++        )
++        .expect("create_sub_goals should succeed");
++    assert_eq!(added["added"], 3);
++    assert_eq!(added["goal"]["total"], 3);
++
++    // UI activity snapshot dynamically renders all 3 sub-goals with #1 Running and #2 Pending.
++    let cfg = kibo::agents::orchestrator::ProviderOrchestratorConfig::default();
++    let snap = app.chat.sessions[0]
++        .activity_snapshot(&cfg)
++        .expect("activity snapshot should render active goal");
++    assert_eq!(snap.goal_title, "Audit checkout API");
++    assert_eq!(snap.tasks.len(), 3);
++    assert_eq!(snap.tasks[0].title, "Map checkout endpoints");
++    assert_eq!(
++        snap.tasks[0].state,
++        kibo::agents::orchestrator::TaskRunState::Running
++    );
++    assert_eq!(
++        snap.tasks[1].state,
++        kibo::agents::orchestrator::TaskRunState::Pending
++    );
++
++    // 4. read_sub_goal (omitting step) reads current sub-goal #1.
++    let sg1 = app
++        .execute_sync_tool("read_sub_goal", &serde_json::json!({}))
++        .expect("read_sub_goal should succeed");
++    assert_eq!(sg1["step"], 1);
++    assert_eq!(sg1["title"], "Map checkout endpoints");
++    assert_eq!(sg1["is_current"], true);
++
++    // 5. update_sub_goal updates title & evidence; delete_sub_goal removes step #3.
++    let upd = app
++        .execute_sync_tool(
++            "update_sub_goal",
++            &serde_json::json!({
++                "step": 1,
++                "title": "Map checkout & cart endpoints",
++                "evidence": "Found POST /api/checkout"
++            }),
++        )
++        .expect("update_sub_goal should succeed");
++    assert_eq!(upd["title"], "Map checkout & cart endpoints");
++
++    let del_sg = app
++        .execute_sync_tool("delete_sub_goal", &serde_json::json!({"step": 3}))
++        .expect("delete_sub_goal should succeed");
++    assert_eq!(del_sg["total"], 2);
++
++    // 6. finish_sub_goal marks #1 done and returns #2 as next_sub_goal; UI shifts Running to #2.
++    let fin1 = app
++        .execute_sync_tool(
++            "finish_sub_goal",
++            &serde_json::json!({"step": 1, "evidence": "Mapped 4 endpoints"}),
++        )
++        .expect("finish_sub_goal #1 should succeed");
++    assert_eq!(fin1["done"], 1);
++    assert_eq!(fin1["all_sub_goals_done"], false);
++    assert_eq!(fin1["next_sub_goal"]["step"], 2);
++
++    let snap2 = app.chat.sessions[0]
++        .activity_snapshot(&cfg)
++        .expect("activity snapshot should update dynamically");
++    assert_eq!(snap2.tasks.len(), 2);
++    assert_eq!(
++        snap2.tasks[0].state,
++        kibo::agents::orchestrator::TaskRunState::Completed
++    );
++    assert_eq!(
++        snap2.tasks[1].state,
++        kibo::agents::orchestrator::TaskRunState::Running
++    );
++
++    // 7. finish_goal still blocked while #2 is incomplete.
++    let err2 = app
++        .execute_sync_tool("finish_goal", &serde_json::json!({"summary": "Half done"}))
++        .unwrap_err();
++    assert!(err2.contains("#2"), "unexpected error: {err2}");
++
++    // 8. Finish #2 (omitting step finishes current pending), then finish_goal succeeds.
++    let fin2 = app
++        .execute_sync_tool(
++            "finish_sub_goal",
++            &serde_json::json!({"evidence": "Server rejected tampered total"}),
++        )
++        .expect("finish_sub_goal #2 should succeed");
++    assert_eq!(fin2["all_sub_goals_done"], true);
++
++    let fin_goal = app
++        .execute_sync_tool(
++            "finish_goal",
++            &serde_json::json!({"summary": "Audited checkout API; no price tampering found."}),
++        )
++        .expect("finish_goal should succeed once all sub-goals are done");
++    assert_eq!(fin_goal["finished"], true);
++    assert_eq!(fin_goal["goal"]["phase"], "completed");
++    assert!(!app.chat.sessions[0].workflow_active);
++
++    // 9. Create another goal, update_goal, read_goal, and delete_goal.
++    app.execute_sync_tool(
++        "create_goal",
++        &serde_json::json!({"title": "Temporary goal"}),
++    )
++    .unwrap();
++    let upd_g = app
++        .execute_sync_tool(
++            "update_goal",
++            &serde_json::json!({"title": "Renamed goal", "phase": "paused", "reason": "Waiting"}),
++        )
++        .unwrap();
++    assert_eq!(upd_g["goal"]["title"], "Renamed goal");
++    assert_eq!(upd_g["goal"]["phase"], "paused");
++
++    let rg = app
++        .execute_sync_tool("read_goal", &serde_json::json!({"include_history": true}))
++        .unwrap();
++    assert_eq!(rg["active"], true);
++    assert_eq!(rg["total_goals"], 2);
++
++    let del_g = app
++        .execute_sync_tool("delete_goal", &serde_json::json!({"reason": "No longer needed"}))
++        .unwrap();
++    assert_eq!(del_g["deleted"], true);
++    assert_eq!(del_g["remaining_goals"], 1);
++}

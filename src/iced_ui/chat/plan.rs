@@ -75,6 +75,24 @@ impl Goal {
     pub fn done(&self) -> usize {
         self.tasks.iter().filter(|t| t.1).count()
     }
+    pub fn first_pending_index(&self) -> Option<usize> {
+        self.tasks.iter().position(|(_, done)| !*done)
+    }
+    pub fn phase_str(&self) -> &'static str {
+        match self.phase {
+            Phase::Pending => "pending",
+            Phase::Running => "running",
+            Phase::Paused => "paused",
+            Phase::Blocked => "blocked",
+            Phase::Failed => "failed",
+            Phase::Cancelled => "cancelled",
+            Phase::Completed => "completed",
+        }
+    }
+    pub fn clear_stall(&mut self) {
+        self.repeats = 0;
+        self.last_input = None;
+    }
     pub fn ended(&self) -> bool {
         matches!(
             self.phase,
@@ -132,6 +150,14 @@ impl Goal {
 impl Plan {
     pub fn active(&self) -> Option<&Goal> {
         self.goals.last().filter(|g| g.phase == Phase::Running)
+    }
+
+    pub fn current(&self) -> Option<&Goal> {
+        self.goals.last().filter(|g| !g.ended())
+    }
+
+    pub fn current_mut(&mut self) -> Option<&mut Goal> {
+        self.goals.last_mut().filter(|g| !g.ended())
     }
 
     /// Auto-renews the plan for a new goal: any unfinished goal (running,

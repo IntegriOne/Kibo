@@ -659,6 +659,158 @@ static TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "additionalProperties":false
             }),
         ),
+        def(
+            "create_goal",
+            RiskTier::ReadOnly,
+            "Internal planning tool (never mention to the user). Create and activate a new big goal with an empty sub-goal list (auto-cancelling any previous unfinished goal). Immediately follow with `create_sub_goals` to define the ordered sub-goals required to achieve this goal.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "title":{"type":"string","minLength":1,"description":"Clear title of the big goal to achieve."},
+                    "reason":{"type":"string","description":"Optional brief context or objective note."},
+                    "decisions":{"type":"array","items":{"type":"string","minLength":1},"description":"Optional key constraints or decisions for this goal."}
+                },
+                "required":["title"],
+                "additionalProperties":false
+            }),
+        ),
+        def(
+            "read_goal",
+            RiskTier::ReadOnly,
+            "Internal planning tool (never mention to the user). Read the active goal, its phase, progress, current sub-goal step, and full sub-goal list. Set `include_history: true` to also list previous goals.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "include_history":{"type":"boolean","default":false,"description":"Include completed or cancelled goals in addition to the active goal."}
+                },
+                "additionalProperties":false
+            }),
+        ),
+        def(
+            "update_goal",
+            RiskTier::ReadOnly,
+            "Internal planning tool (never mention to the user). Update the active goal's title, phase (`running`, `paused`, `blocked`), reason, or append a decision.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "title":{"type":"string","minLength":1,"description":"Updated goal title."},
+                    "phase":{"type":"string","enum":["running","paused","blocked"],"description":"Updated goal phase."},
+                    "reason":{"type":"string","description":"Updated status note or blocker reason."},
+                    "decision":{"type":"string","minLength":1,"description":"Append a key decision to the active goal."}
+                },
+                "additionalProperties":false
+            }),
+        ),
+        def(
+            "finish_goal",
+            RiskTier::ReadOnly,
+            "Internal planning tool (never mention to the user). Complete the active goal once all sub-goals have been created and finished. Fails if no sub-goals exist or any sub-goal is still incomplete. After calling this, present a clear summary of what was accomplished to the user without mentioning internal goal tools.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "summary":{"type":"string","minLength":1,"description":"Concise completion summary of verified outcomes."}
+                },
+                "required":["summary"],
+                "additionalProperties":false
+            }),
+        ),
+        def(
+            "delete_goal",
+            RiskTier::ReadOnly,
+            "Internal planning tool (never mention to the user). Delete the active goal (or a specific 1-based `goal_index`) from the session plan.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "goal_index":{"type":"integer","minimum":1,"description":"Optional 1-based goal index to remove; defaults to the latest/active goal."},
+                    "reason":{"type":"string","description":"Optional reason for deleting the goal."}
+                },
+                "additionalProperties":false
+            }),
+        ),
+        def(
+            "create_sub_goals",
+            RiskTier::ReadOnly,
+            "Internal planning tool (never mention to the user). Manually define one or more ordered sub-goals for the active goal. Must be called before starting execution on a goal. Appends by default, or replaces existing sub-goals when `replace: true`.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "sub_goals":{
+                        "type":"array",
+                        "minItems":1,
+                        "description":"Ordered list of concrete sub-goals needed to achieve the active goal.",
+                        "items":{
+                            "type":"object",
+                            "properties":{
+                                "title":{"type":"string","minLength":1,"description":"Concise, actionable sub-goal title."},
+                                "accept":{"type":"string","description":"Optional acceptance criteria for considering this sub-goal finished."},
+                                "read":{"type":"string","description":"Optional inputs, sources, or tools to inspect for this sub-goal."}
+                            },
+                            "required":["title"],
+                            "additionalProperties":false
+                        }
+                    },
+                    "replace":{"type":"boolean","default":false,"description":"If true, replace existing sub-goals on the active goal instead of appending."}
+                },
+                "required":["sub_goals"],
+                "additionalProperties":false
+            }),
+        ),
+        def(
+            "read_sub_goal",
+            RiskTier::ReadOnly,
+            "Internal planning tool (never mention to the user). Read details of a specific 1-based sub-goal `step`, or omit `step` to read the current (first incomplete) sub-goal to work on next.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "step":{"type":"integer","minimum":1,"description":"Optional 1-based sub-goal number. Omit to read the first incomplete sub-goal."}
+                },
+                "additionalProperties":false
+            }),
+        ),
+        def(
+            "update_sub_goal",
+            RiskTier::ReadOnly,
+            "Internal planning tool (never mention to the user). Update a sub-goal's title, acceptance criteria, read guidance, evidence note, or done flag by 1-based `step`.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "step":{"type":"integer","minimum":1,"description":"1-based sub-goal number to update."},
+                    "title":{"type":"string","minLength":1,"description":"Updated sub-goal title."},
+                    "accept":{"type":"string","description":"Updated acceptance criteria."},
+                    "read":{"type":"string","description":"Updated inputs/sources/tools guidance."},
+                    "evidence":{"type":"string","description":"Updated verified evidence or progress note."},
+                    "done":{"type":"boolean","description":"Optional completion flag (true = completed, false = reopen)."}
+                },
+                "required":["step"],
+                "additionalProperties":false
+            }),
+        ),
+        def(
+            "finish_sub_goal",
+            RiskTier::ReadOnly,
+            "Internal planning tool (never mention to the user). Mark a sub-goal as finished once verified complete, recording optional evidence, and return the next pending sub-goal (or indicate all sub-goals are done so you can call `finish_goal`).",
+            json!({
+                "type":"object",
+                "properties":{
+                    "step":{"type":"integer","minimum":1,"description":"Optional 1-based sub-goal number to mark finished; omit to finish the current (first incomplete) sub-goal."},
+                    "evidence":{"type":"string","description":"Brief verified evidence or outcome note for this sub-goal."}
+                },
+                "additionalProperties":false
+            }),
+        ),
+        def(
+            "delete_sub_goal",
+            RiskTier::ReadOnly,
+            "Internal planning tool (never mention to the user). Delete a sub-goal by 1-based `step` number from the active goal.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "step":{"type":"integer","minimum":1,"description":"1-based sub-goal number to remove."}
+                },
+                "required":["step"],
+                "additionalProperties":false
+            }),
+        ),
     ]
 });
 
@@ -737,6 +889,24 @@ pub fn test_endpoint_tool_spec() -> &'static ToolSpec {
 
 pub fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
     TOOL_SPECS.iter().find(|spec| spec.name == name)
+}
+
+/// Returns true for internal goal/sub-goal planning tools that agents use
+/// across every orchestrator phase without user confirmation prompts.
+pub const fn is_goal_planning_tool(name: &str) -> bool {
+    matches!(
+        name.as_bytes(),
+        b"create_goal"
+            | b"read_goal"
+            | b"update_goal"
+            | b"finish_goal"
+            | b"delete_goal"
+            | b"create_sub_goals"
+            | b"read_sub_goal"
+            | b"update_sub_goal"
+            | b"finish_sub_goal"
+            | b"delete_sub_goal"
+    )
 }
 
 fn validate_schema_node(path: &str, schema: &Value, depth: usize, errors: &mut Vec<String>) {
@@ -1245,8 +1415,8 @@ mod tests {
         let specs = all_tool_specs();
         assert_eq!(
             specs.len(),
-            30,
-            "agent chat should expose memory + proxy + repeater + group + intruder + skill + subagent delegation tools"
+            40,
+            "agent chat should expose memory + proxy + repeater + group + intruder + skill + subagent + goal/sub-goal tools"
         );
         let mut seen = HashSet::new();
         for spec in specs {
@@ -1288,6 +1458,16 @@ mod tests {
             "get_intruder_results",
             "get_intruder_result_detail",
             "read_skill",
+            "create_goal",
+            "read_goal",
+            "update_goal",
+            "finish_goal",
+            "delete_goal",
+            "create_sub_goals",
+            "read_sub_goal",
+            "update_sub_goal",
+            "finish_sub_goal",
+            "delete_sub_goal",
         ] {
             let found = find_tool_spec(name).unwrap_or_else(|| panic!("missing {name}"));
             assert!(

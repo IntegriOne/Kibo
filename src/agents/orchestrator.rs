@@ -1362,6 +1362,9 @@ impl OrchestratorPhase {
     /// and when dispatching a tool call.
     #[must_use]
     pub fn allows_tool(self, name: &str) -> bool {
+        if super::tools::is_goal_planning_tool(name) {
+            return true;
+        }
         match self {
             Self::Full | Self::Testing => true,
             Self::ReconPassive => matches!(
@@ -2230,7 +2233,7 @@ impl PhaseLoopGuard {
     /// round/error/no-progress caps, fetch/bootloader/expansion/pagination caps,
     /// duplicate-call guard, and cell `record_test` settlement reminder.
     pub fn check_tool_call(&mut self, name: &str, canonical_args: &str) -> Result<(), DeadEndReason> {
-        if self.phase == OrchestratorPhase::Full {
+        if self.phase == OrchestratorPhase::Full || super::tools::is_goal_planning_tool(name) {
             return Ok(());
         }
         if !self.phase.allows_tool(name) {
@@ -2816,10 +2819,14 @@ mod tests {
         let with_fetch = filter_tools_for_phase(OrchestratorPhase::ReconWithFetch, all);
         let testing = filter_tools_for_phase(OrchestratorPhase::Testing, all);
         let expansion = filter_tools_for_phase(OrchestratorPhase::DiscoveryExpansion, all);
-        assert_eq!(passive.len(), 13);
-        assert_eq!(with_fetch.len(), 14);
+        assert_eq!(passive.len(), 23);
+        assert_eq!(with_fetch.len(), 24);
         assert_eq!(testing.len(), all.len());
-        assert_eq!(expansion.len(), 23);
+        assert_eq!(expansion.len(), 33);
+        assert!(OrchestratorPhase::ReconPassive.allows_tool("create_goal"));
+        assert!(OrchestratorPhase::ReconPassive.allows_tool("create_sub_goals"));
+        assert!(OrchestratorPhase::ReconPassive.allows_tool("finish_sub_goal"));
+        assert!(OrchestratorPhase::ReconPassive.allows_tool("finish_goal"));
         for phase in OrchestratorPhase::ALL {
             let phase_specs = filter_tools_for_phase(phase, all);
             super::super::tools::validate_tool_registry(&phase_specs)
