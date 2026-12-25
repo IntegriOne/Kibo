@@ -708,11 +708,7 @@ impl canvas::Program<M> for FilterFunnel {
         _: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let color = if theme.extended_palette().is_dark {
-            iced::Color::from_rgb8(176, 182, 192)
-        } else {
-            iced::Color::from_rgb8(96, 104, 118)
-        };
+        let color = theme.palette().text.scale_alpha(0.72);
         let funnel = canvas::Path::new(|b| {
             b.move_to(iced::Point::new(1.5, 2.2));
             b.line_to(iced::Point::new(11.5, 2.2));
@@ -1136,38 +1132,17 @@ impl App {
         .padding([4, 10])
         .width(Fill)
         .style(|theme: &iced::Theme, status| {
-            let dark = theme.extended_palette().is_dark;
-            let bg = match status {
-                button::Status::Hovered => {
-                    if dark {
-                        iced::Color::from_rgb8(46, 48, 52)
-                    } else {
-                        iced::Color::from_rgb8(236, 239, 244)
-                    }
-                }
-                _ => {
-                    if dark {
-                        iced::Color::from_rgb8(38, 40, 44)
-                    } else {
-                        iced::Color::from_rgb8(244, 246, 249)
-                    }
-                }
-            };
-            let border_color = if dark {
-                iced::Color::from_rgb8(70, 74, 82)
+            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let bg = if hot {
+                surface(theme, SELECTED)
             } else {
-                iced::Color::from_rgb8(204, 210, 220)
-            };
-            let text_color = if dark {
-                iced::Color::from_rgb8(216, 220, 226)
-            } else {
-                iced::Color::from_rgb8(48, 54, 64)
+                surface(theme, HEAD)
             };
             button::Style {
                 background: Some(bg.into()),
-                text_color,
+                text_color: theme.palette().text,
                 border: iced::Border {
-                    color: border_color,
+                    color: surface(theme, LINE),
                     width: 1.0,
                     radius: 4.0.into(),
                 },

@@ -197,6 +197,9 @@ impl App {
         let mut app = Self::default();
         app.load_settings();
         app.tools.mcp.restore(app.settings.store.mcp);
+        if let Some(err) = app.tools.mcp.error_message() {
+            app.status = format!("MCP server error: {err}");
+        }
         app.init_suite();
         if let Some(home) = user_home() {
             kibo::core::debug::keep_errors_on_disk(&home);
@@ -1531,7 +1534,11 @@ impl App {
             return self.sequence_action(action);
         }
         if let Message::Mcp(event @ tools::mcp::Event::Stopped) = message {
-            return self.tools.mcp.update(event);
+            let task = self.tools.mcp.update(event);
+            if let Some(err) = self.tools.mcp.error_message() {
+                self.status = format!("MCP server error: {err}");
+            }
+            return task;
         }
         // Keep edits and project switches out of a file transaction.
         if matches!(
@@ -1707,6 +1714,9 @@ impl App {
                 }
                 if let Some(running) = self.tools.mcp.take_pending_task_running() {
                     self.paused = !running;
+                }
+                if let Some(err) = self.tools.mcp.error_message() {
+                    self.status = format!("MCP server error: {err}");
                 }
                 let pending_calls = self.tools.mcp.drain_pending_agent_calls();
                 if pending_calls.is_empty() {

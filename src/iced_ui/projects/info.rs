@@ -112,7 +112,11 @@ impl App {
             "This session has not been saved as a project.".into()
         };
         column![rows,hline(),
-            label(format!("Stored messages: {}. {file}",human(total))),
+            label(format!(
+                "Profile: {}. Stored messages: {}. {file}",
+                self.project.profile.label(),
+                human(total)
+            )),
             label("The table counts UTF-8 bytes in saved HTTP and WebSocket text, plus the original bytes of any messages attached to findings. The project file also stores notes, drafts and other workspace data."),
             row![space().width(Fill),btn("Close",M::Dismiss)]
         ].spacing(12).into()

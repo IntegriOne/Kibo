@@ -188,6 +188,7 @@ impl App {
                 .label(if s.off { "Filter off" } else { "Filter on" })
                 .text_size(13)
                 .size(16)
+                .style(themed_toggler_style)
                 .on_toggle(|v| send(A::Enabled(v))),
             control(
                 glyph("\u{e897}", "?", 17.),

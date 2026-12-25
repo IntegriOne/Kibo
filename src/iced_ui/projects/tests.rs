@@ -1098,3 +1098,135 @@ async fn direct_save_writes_active_osrust_without_opening_picker() {
     let saved = Project::load(&path).unwrap();
     assert_eq!(saved.drafts, vec!["Direct save draft"]);
 }
+
+#[tokio::test]
+async fn project_profiles_seed_organizer_collections_and_persist_on_disk() {
+    use kibo::core::ProjectProfile;
+
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("bounty-target.osrust");
+    let mut app = App::default();
+    app.choose_project(None);
+    send(
+        &mut app,
+        E::File(Mode::New, file.to_string_lossy().into_owned()),
+    );
+    send(&mut app, E::Profile(ProjectProfile::BugBounty));
+    advance(&mut app).await;
+
+    assert_eq!(app.project.profile, ProjectProfile::BugBounty);
+    assert_eq!(
+        app.project.organizer_collections,
+        vec!["Recon", "JS & Assets", "Candidates", "Submitted"]
+    );
+    let reopened = Project::load(&file).unwrap();
+    assert_eq!(reopened.profile, ProjectProfile::BugBounty);
+    assert_eq!(
+        reopened.organizer_collections,
+        vec!["Recon", "JS & Assets", "Candidates", "Submitted"]
+    );
+
+    // Temporary project also respects the selected profile.
+    app.choose_project(None);
+    send(&mut app, E::Select(Mode::Temporary));
+    send(&mut app, E::Profile(ProjectProfile::Pentester));
+    advance(&mut app).await;
+    assert_eq!(app.project.profile, ProjectProfile::Pentester);
+    assert_eq!(
+        app.project.organizer_collections,
+        vec!["Auth", "IDOR", "Business Logic", "Confirmed", "Evidence"]
+    );
+
+    let sec = Project::with_profile(ProjectProfile::SecurityEngineer);
+    assert_eq!(sec.profile, ProjectProfile::SecurityEngineer);
+    assert_eq!(
+        sec.organizer_collections,
+        vec!["Regression", "API Security", "Release Review", "Fixed"]
+    );
+
+    let std = Project::with_profile(ProjectProfile::Standard);
+    assert_eq!(std.profile, ProjectProfile::Standard);
+    assert!(std.organizer_collections.is_empty());
+}
+
+#[tokio::test]
+async fn switch_recent_auto_saves_dirty_disk_project_and_protects_dirty_temporary() {
+    let dir = tempdir().unwrap();
+    let alpha = dir.path().join("alpha.osrust");
+    let beta = dir.path().join("beta.osrust");
+    Project {
+        drafts: vec!["Alpha initial".into()],
+        ..Default::default()
+    }
+    .create(&alpha)
+    .unwrap();
+    Project {
+        drafts: vec!["Beta saved".into()],
+        ..Default::default()
+    }
+    .create(&beta)
+    .unwrap();
+
+    let mut app = App::default();
+    // Open beta first, then alpha, so both are in recent history with alpha active.
+    app.choose_project(Some(&beta));
+    advance(&mut app).await;
+    app.choose_project(Some(&alpha));
+    advance(&mut app).await;
+    assert_eq!(app.name, "alpha");
+    assert_eq!(app.projects.current.as_deref(), Some(alpha.as_path()));
+
+    // Modify alpha (dirty disk project) and 1-click switch to beta via menu event.
+    app.project.drafts[0] = "Alpha edited before switch".into();
+    app.mark_dirty();
+    let beta_idx = app
+        .projects
+        .recent
+        .entries
+        .iter()
+        .position(|e| e.path == beta)
+        .unwrap();
+    let task = app.update(M::Project(E::SwitchRecent(beta_idx)));
+    complete_file_task(&mut app, task).await;
+
+    // Switching auto-saved alpha to disk and loaded beta seamlessly.
+    assert!(app.popup.is_none());
+    assert_eq!(app.name, "beta");
+    assert_eq!(app.project.drafts, vec!["Beta saved"]);
+    assert_eq!(
+        Project::load(&alpha).unwrap().drafts,
+        vec!["Alpha edited before switch"]
+    );
+
+    // Clean switch back to alpha happens directly with zero modal.
+    let alpha_idx = app
+        .projects
+        .recent
+        .entries
+        .iter()
+        .position(|e| e.path == alpha)
+        .unwrap();
+    let task = app.update(M::Project(E::SwitchRecent(alpha_idx)));
+    complete_file_task(&mut app, task).await;
+    assert!(app.popup.is_none());
+    assert_eq!(app.name, "alpha");
+
+    // Switching away from a dirty Temporary Project opens the chooser instead of discarding.
+    app.choose_project(None);
+    advance(&mut app).await;
+    assert_eq!(app.name, "Temporary Project");
+    app.project.drafts.push("Unsaved temporary note".into());
+    app.mark_dirty();
+    let beta_idx = app
+        .projects
+        .recent
+        .entries
+        .iter()
+        .position(|e| e.path == beta)
+        .unwrap();
+    let task = app.update(M::Project(E::SwitchRecent(beta_idx)));
+    complete_file_task(&mut app, task).await;
+    assert_eq!(app.popup, Some(Popup::ChooseProject));
+    assert_eq!(app.projects.form.path().unwrap().unwrap(), beta);
+    assert_eq!(app.project.drafts, vec!["Unsaved temporary note"]);
+}

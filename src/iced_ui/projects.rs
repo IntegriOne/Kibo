@@ -67,11 +67,13 @@ pub enum Sort {
 pub enum Event {
     Manage(manage::Action),
     Select(Mode),
+    Profile(kibo::core::ProjectProfile),
     Name(String),
     File(Mode, String),
     Browse(Mode),
     Browsed(Mode, Option<PathBuf>),
     Recent(usize),
+    SwitchRecent(usize),
     Order(Sort),
     Pause(bool),
     Discard(bool),
@@ -85,6 +87,7 @@ use Event as E;
 #[derive(Default)]
 struct Form {
     mode: Mode,
+    profile: kibo::core::ProjectProfile,
     name: String,
     new_file: String,
     open_file: String,
@@ -196,6 +199,7 @@ pub(super) struct State {
     form: Form,
     recent: recent::History,
     current: Option<PathBuf>,
+    pub(super) pending_switch: Option<PathBuf>,
     manage: manage::Dialog,
     pub backup: backup::State,
     pub help: help::State,
@@ -210,9 +214,62 @@ impl State {
             settings::Store::path().map(|p| p.with_file_name("iced-recent.json")),
         );
     }
+
+    pub(super) fn is_current_recent(&self, index: usize) -> bool {
+        self.recent
+            .entries
+            .get(index)
+            .is_some_and(|e| self.current.as_deref() == Some(e.path.as_path()))
+    }
+
+    pub(super) fn recent_switch_entries(&self) -> Vec<(usize, String)> {
+        let mut counts = std::collections::HashMap::<String, usize>::new();
+        let stems: Vec<String> = self
+            .recent
+            .entries
+            .iter()
+            .map(|entry| {
+                let stem = entry
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| entry.name())
+                    .to_owned();
+                *counts.entry(stem.to_lowercase()).or_default() += 1;
+                stem
+            })
+            .collect();
+        self.recent
+            .entries
+            .iter()
+            .zip(stems)
+            .enumerate()
+            .map(|(i, (entry, stem))| {
+                let duplicate = counts.get(&stem.to_lowercase()).copied().unwrap_or(0) > 1;
+                let label = if duplicate {
+                    if let Some(parent) = entry
+                        .path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        format!("{stem} ({parent})")
+                    } else {
+                        stem
+                    }
+                } else {
+                    stem
+                };
+                (i, label)
+            })
+            .collect()
+    }
     pub fn clear_form(&mut self) {
         self.form = Form::default();
         self.current = None;
+        self.pending_switch = None;
         self.backup.change_project();
         self.manage = Default::default();
         self.help = Default::default();
@@ -346,6 +403,9 @@ impl App {
         if let E::Manage(action) = event {
             return self.manage_project(action);
         }
+        if let E::SwitchRecent(index) = event {
+            return self.switch_recent_project(index);
+        }
         if !self.projects.welcome && self.popup != Some(Popup::ChooseProject) {
             return Task::none();
         }
@@ -360,8 +420,14 @@ impl App {
                 self.popup = None;
                 self.projects.form = Form::default();
             }
-            E::Exit | E::Manage(_) | E::Browsed(..) => {}
+            E::Exit | E::Manage(_) | E::Browsed(..) | E::SwitchRecent(_) => {}
             E::Select(mode) => form.select(mode),
+            E::Profile(profile) => {
+                form.profile = profile;
+                if form.mode == Mode::Open {
+                    form.select(Mode::New);
+                }
+            }
             E::Name(name) => form.set_name(name),
             E::File(mode, file) => form.set_file(mode, file),
             E::Browse(mode) => {
@@ -419,12 +485,49 @@ impl App {
             );
         }
         Ok(match form.path()? {
-            None => self.finish_project_start(Project::default(), None, false, None),
+            None => self.finish_project_start(Project::with_profile(form.profile), None, false, None),
             Some(path) if form.mode == Mode::Open => {
                 self.load_disk_project(path, ProjectLoad::FromChooser { pause: form.pause })
             }
-            Some(path) => self.load_disk_project(path, ProjectLoad::Create),
+            Some(path) => self.load_disk_project(path, ProjectLoad::Create(form.profile)),
         })
+    }
+
+    fn switch_recent_project(&mut self, index: usize) -> Task<M> {
+        use super::files::{ProjectFilePhase, ProjectLoad};
+        if self.project_file_phase != ProjectFilePhase::Idle || self.auto_saving {
+            return Task::none();
+        }
+        let Some(target) = self
+            .projects
+            .recent
+            .entries
+            .get(index)
+            .map(|e| e.path.clone())
+        else {
+            return Task::none();
+        };
+        if self.projects.current.as_deref() == Some(target.as_path()) {
+            self.popup = None;
+            self.status = format!("Already open: {}", self.name);
+            return Task::none();
+        }
+        if self.has_intercept_edits() {
+            self.choose_project(Some(&target));
+            return Task::none();
+        }
+        if self.dirty {
+            if self.auto_save_target().is_some() {
+                self.popup = None;
+                self.projects.pending_switch = Some(target);
+                self.status = "Saving current project before switching…".into();
+                return self.run_auto_save(false);
+            }
+            self.choose_project(Some(&target));
+            return Task::none();
+        }
+        self.popup = None;
+        self.load_disk_project(target, ProjectLoad::Direct)
     }
 
     pub(super) fn finish_project_start(

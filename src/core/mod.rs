@@ -137,8 +137,73 @@ pub struct HistoryColumn {
     pub source: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectProfile {
+    #[default]
+    Standard,
+    BugBounty,
+    Pentester,
+    SecurityEngineer,
+}
+
+impl ProjectProfile {
+    pub const ALL: [Self; 4] = [
+        Self::Standard,
+        Self::BugBounty,
+        Self::Pentester,
+        Self::SecurityEngineer,
+    ];
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::Standard
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::BugBounty => "Bug Bounty",
+            Self::Pentester => "Pentester",
+            Self::SecurityEngineer => "Security Engineer",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Standard => "Blank workspace with default proxy and tool settings.",
+            Self::BugBounty => "Pre-seeded Organizer folders (Recon, JS & Assets, Candidates, Submitted) for bounty hunting.",
+            Self::Pentester => "Pre-seeded Organizer folders (Auth, IDOR, Business Logic, Confirmed, Evidence) for engagements.",
+            Self::SecurityEngineer => "Pre-seeded Organizer folders (Regression, API Security, Release Review, Fixed) for AppSec reviews.",
+        }
+    }
+
+    pub fn default_collections(self) -> &'static [&'static str] {
+        match self {
+            Self::Standard => &[],
+            Self::BugBounty => &["Recon", "JS & Assets", "Candidates", "Submitted"],
+            Self::Pentester => &["Auth", "IDOR", "Business Logic", "Confirmed", "Evidence"],
+            Self::SecurityEngineer => &["Regression", "API Security", "Release Review", "Fixed"],
+        }
+    }
+
+    pub fn apply_defaults(self, project: &mut Project) {
+        project.profile = self;
+        for &name in self.default_collections() {
+            if !project
+                .organizer_collections
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                project.organizer_collections.push(name.to_owned());
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Project {
+    #[serde(default, skip_serializing_if = "ProjectProfile::is_default")]
+    pub profile: ProjectProfile,
     pub entries: Vec<Entry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_columns: Vec<HistoryColumn>,
@@ -247,6 +312,12 @@ pub struct Project {
 }
 
 impl Project {
+    pub fn with_profile(profile: ProjectProfile) -> Self {
+        let mut project = Self::default();
+        profile.apply_defaults(&mut project);
+        project
+    }
+
     // Opening a legacy project alone must not change its saved metadata.
     pub fn ensure_draft_numbers(&mut self) {
         let p = self;

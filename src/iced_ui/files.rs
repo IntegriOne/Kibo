@@ -59,7 +59,7 @@ pub(super) enum ProjectFilePhase {
 pub(super) enum ProjectLoad {
     Direct,
     FromChooser { pause: bool },
-    Create,
+    Create(kibo::core::ProjectProfile),
 }
 
 fn save_destination(path: &Path) -> Result<PathBuf> {
@@ -651,6 +651,11 @@ impl App {
                 return self.finish_session();
             }
         }
+        if let Some(target) = self.projects.pending_switch.take()
+            && (ok || !same_project)
+        {
+            return self.load_disk_project(target, ProjectLoad::Direct);
+        }
         Task::none()
     }
 
@@ -690,7 +695,7 @@ impl App {
     pub(super) fn load_disk_project(&mut self, path: PathBuf, mode: ProjectLoad) -> Task<Message> {
         self.project_file_phase = ProjectFilePhase::Loading(mode);
         let defaults = self.settings.interception_defaults();
-        self.status = if mode == ProjectLoad::Create {
+        self.status = if matches!(mode, ProjectLoad::Create(_)) {
             "Creating project…"
         } else {
             "Opening project…"
@@ -702,14 +707,12 @@ impl App {
                     kibo::core::resource_pool::ThreadClass::Io,
                     "ui-files-open-project",
                     move || {
-                    let project = if mode == ProjectLoad::Create {
+                    let project = if let ProjectLoad::Create(profile) = mode {
                         if path.try_exists().map_err(|err| err.to_string())? {
                             return Err("That file already exists. Choose another name or open it as an existing project.".into());
                         }
-                        let project = Project {
-                            proxy_interception: Some(defaults),
-                            ..Project::default()
-                        };
+                        let mut project = Project::with_profile(profile);
+                        project.proxy_interception = Some(defaults);
                         project.create(&path).map_err(|err| err.to_string())?;
                         project
                     } else {
@@ -750,7 +753,7 @@ impl App {
                         return self.finish_project_start(
                             Arc::unwrap_or_clone(project),
                             Some(path),
-                            mode != ProjectLoad::Create,
+                            !matches!(mode, ProjectLoad::Create(_)),
                             pause,
                         );
                     }

@@ -151,7 +151,7 @@ index 98eeb58..120bcca 100644
                          );
                      }
 diff --git a/src/iced_ui/main.rs b/src/iced_ui/main.rs
-index 3315559..5ef535e 100644
+index beaa979..4c8019d 100644
 --- a/src/iced_ui/main.rs
 +++ b/src/iced_ui/main.rs
 @@ -197,6 +197,9 @@ impl App {
@@ -184,9 +184,9 @@ index 3315559..5ef535e 100644
 +                if let Some(err) = self.tools.mcp.error_message() {
 +                    self.status = format!("MCP server error: {err}");
 +                }
-                 return task;
-             }
-             M::AttackRun(id, event) => return self.attack_event(id, event),
+                 let pending_calls = self.tools.mcp.drain_pending_agent_calls();
+                 if pending_calls.is_empty() {
+                     return task;
 diff --git a/src/iced_ui/menubar.rs b/src/iced_ui/menubar.rs
 index a8de0e2..b77d09f 100644
 --- a/src/iced_ui/menubar.rs
@@ -650,18 +650,18 @@ index 0f64a22..00d4265 100644
              .spacing(6)
          ]
 diff --git a/src/iced_ui/tools/mcp.rs b/src/iced_ui/tools/mcp.rs
-index 5d058ae..9af562b 100644
+index b787082..da9ceca 100644
 --- a/src/iced_ui/tools/mcp.rs
 +++ b/src/iced_ui/tools/mcp.rs
-@@ -13,6 +13,7 @@ use kibo::{
- use std::sync::{Arc, Mutex};
+@@ -14,6 +14,7 @@ use std::collections::HashMap;
+ use std::sync::{Arc, Mutex, mpsc};
  
  const DEFAULT_PORT: u16 = 9877;
 +pub(crate) const PORT_SCAN_RANGE: u16 = 1000;
  
  #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
  #[serde(default, deny_unknown_fields)]
-@@ -33,8 +34,7 @@ impl Default for Startup {
+@@ -34,8 +35,7 @@ impl Default for Startup {
  #[derive(Debug, Clone)]
  pub enum Event {
      Port(String),
@@ -671,7 +671,7 @@ index 5d058ae..9af562b 100644
      Stopped,
      CopyToken,
      FullAccess(bool),
-@@ -53,6 +53,8 @@ pub struct Panel {
+@@ -55,6 +55,8 @@ pub struct Panel {
      bridge: Option<Arc<bridge::DesktopMcpBridge>>,
      context: Option<Arc<SuiteContext>>,
      stopping: bool,
@@ -680,7 +680,7 @@ index 5d058ae..9af562b 100644
      error: Option<String>,
      last: Arc<Mutex<String>>,
      full_access: bool,
-@@ -73,6 +75,8 @@ impl Default for Panel {
+@@ -77,6 +79,8 @@ impl Default for Panel {
              bridge: None,
              context: None,
              stopping: false,
@@ -689,7 +689,7 @@ index 5d058ae..9af562b 100644
              error: None,
              last: Arc::default(),
              full_access: false,
-@@ -95,15 +99,17 @@ impl Drop for Panel {
+@@ -101,15 +105,17 @@ impl Drop for Panel {
  }
  
  impl Panel {
@@ -711,7 +711,7 @@ index 5d058ae..9af562b 100644
      }
  
      fn start_selected_port(&mut self) {
-@@ -113,6 +119,31 @@ impl Panel {
+@@ -119,6 +125,31 @@ impl Panel {
          }
      }
  
@@ -741,9 +741,9 @@ index 5d058ae..9af562b 100644
 +    }
 +
      pub fn subscription(&self, visible: bool) -> Subscription<M> {
-         if visible && self.server.is_some() {
-             iced::time::every(std::time::Duration::from_millis(500)).map(|_| M::Ignore)
-@@ -166,79 +197,128 @@ impl Panel {
+         if self.server.is_some() && self.bridge.is_some() {
+             iced::time::every(std::time::Duration::from_millis(50))
+@@ -203,79 +234,128 @@ impl Panel {
          }
      }
  
@@ -914,7 +914,7 @@ index 5d058ae..9af562b 100644
              }
              Event::AllowHttp(on) => {
                  self.allow_http = on;
-@@ -270,25 +350,13 @@ impl Panel {
+@@ -307,25 +387,13 @@ impl Panel {
                      .collect();
                  self.apply_policy_live();
              }
@@ -945,7 +945,7 @@ index 5d058ae..9af562b 100644
              Event::CopyToken if self.full_access => {
                  if let Some(server) = &self.server {
                      return iced::clipboard::write(server.token().to_owned());
-@@ -301,30 +369,30 @@ impl Panel {
+@@ -338,30 +406,30 @@ impl Panel {
  
      pub fn view(&self) -> View<'_> {
          let running = self.server.is_some();
@@ -993,7 +993,7 @@ index 5d058ae..9af562b 100644
          ]
          .spacing(14)
          .align_y(Center)
-@@ -337,8 +405,24 @@ impl Panel {
+@@ -374,8 +442,24 @@ impl Panel {
          ]
          .width(Fill)
          .spacing(10);
@@ -1019,7 +1019,7 @@ index 5d058ae..9af562b 100644
          }
          if let Some(server) = &self.server {
              let endpoint = server.endpoint();
-@@ -380,11 +464,11 @@ impl Panel {
+@@ -417,11 +501,11 @@ impl Panel {
          }
          content = content
              .push(hline())
@@ -1033,7 +1033,7 @@ index 5d058ae..9af562b 100644
                      .size(14),
              );
          if self.full_access {
-@@ -438,10 +522,14 @@ impl Panel {
+@@ -475,10 +559,14 @@ impl Panel {
                  "Changes state"
              };
              content = content.push(
@@ -1052,7 +1052,7 @@ index 5d058ae..9af562b 100644
              );
          }
          let body = container(content.max_width(840)).center_x(Fill).padding(16);
-@@ -462,28 +550,56 @@ mod tests {
+@@ -499,28 +587,56 @@ mod tests {
      };
  
      #[test]
@@ -1118,7 +1118,7 @@ index 5d058ae..9af562b 100644
          let dir = tempfile::tempdir().unwrap();
          let path = dir.path().join("settings.json");
          let mut store = crate::settings::Store::default();
-@@ -499,15 +615,15 @@ mod tests {
+@@ -536,15 +652,15 @@ mod tests {
          restored.restore(crate::settings::Store::load(&path).unwrap().mcp);
          assert_eq!(restored.server.as_ref().unwrap().port(), port);
          assert!(restored.bridge.is_none() && !restored.full_access);
@@ -1141,7 +1141,7 @@ index 5d058ae..9af562b 100644
      }
  
      #[test]
-@@ -535,11 +651,12 @@ mod tests {
+@@ -572,11 +688,12 @@ mod tests {
              );
              let mut layout = TestLayout::default();
              ui.operate(&renderer, &mut layout);
@@ -1156,7 +1156,7 @@ index 5d058ae..9af562b 100644
              ] {
                  let bounds = layout.rect(name, 0);
                  assert!(
-@@ -630,15 +747,16 @@ mod tests {
+@@ -667,15 +784,16 @@ mod tests {
          let denied = rpc("tools/call", json!({"name":"get_http_traffics"}));
          assert_eq!(denied["isError"], true);
          assert!(panel.last.lock().unwrap().contains("(denied)"));
@@ -1179,10 +1179,10 @@ index 5d058ae..9af562b 100644
      }
  
      #[tokio::test]
-@@ -690,6 +808,5 @@ mod tests {
-             )["isError"]
-                 .is_null()
-         );
+@@ -767,6 +885,5 @@ mod tests {
+         }
+         let res = handle.join().unwrap();
+         assert!(res["isError"].is_null(), "unexpected MCP error: {res}");
 -        let _ = panel.update(Event::Toggle);
      }
  }

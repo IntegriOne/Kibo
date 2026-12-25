@@ -47,9 +47,28 @@ pub(super) fn filter_button<'a>(summary: String, action: M) -> View<'a> {
     let line = row![glyph("\u{e71c}", "▽", 14.), caption]
         .spacing(6)
         .align_y(Center);
-    control(line, action, HEAD)
+    button(line)
+        .on_press(action)
         .padding([4, 8])
         .width(Fill)
+        .style(|theme: &iced::Theme, status| {
+            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let bg = if hot {
+                surface(theme, SELECTED)
+            } else {
+                surface(theme, HEAD)
+            };
+            button::Style {
+                background: Some(bg.into()),
+                text_color: theme.palette().text,
+                border: iced::Border {
+                    color: surface(theme, LINE),
+                    width: 1.0,
+                    radius: 3.0.into(),
+                },
+                ..Default::default()
+            }
+        })
         .into()
 }
 pub(super) fn more() -> View<'static> {
@@ -184,7 +203,8 @@ impl App {
             .on_toggle(|on| M::Traffic(E::Logging(on)))
             .text_size(13)
             .size(15)
-            .spacing(9);
+            .spacing(9)
+            .style(themed_toggler_style);
         let help = control(glyph("\u{e897}", "?", 18.), M::Toggle(Popup::Logger), CLEAR).padding(2);
         let row = row![
             filter_button(summary, M::Toggle(Popup::Logger)),
@@ -205,6 +225,7 @@ impl App {
             label("Logging controls whether new imports and local listener summaries appear in Logger. Proxy history logging is configured in Proxy settings."),
             label(format!("{} exchanges in the project. {} skipped while logging was off.",self.project.entries.len(),skipped)),
             toggler(!log.paused).label(if log.paused{"Logging off"}else{"Logging on"}).size(16).text_size(14)
+                .style(themed_toggler_style)
                 .on_toggle(|v|M::Traffic(E::Logging(v)))
         ].spacing(12);
         if skipped != 0 {
@@ -348,6 +369,7 @@ impl App {
                     .label("Filter on")
                     .text_size(13)
                     .size(16)
+                    .style(themed_toggler_style)
                     .on_toggle(|v| M::Traffic(E::ProxyFilter(v))),
             );
             if let Some(c) = counts

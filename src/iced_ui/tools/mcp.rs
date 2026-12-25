@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
 
 const DEFAULT_PORT: u16 = 9877;
+pub(crate) const PORT_SCAN_RANGE: u16 = 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -34,8 +35,7 @@ impl Default for Startup {
 #[derive(Debug, Clone)]
 pub enum Event {
     Port(String),
-    AutoStart(bool),
-    Toggle,
+    ApplyPort,
     Stopped,
     CopyToken,
     FullAccess(bool),
@@ -55,6 +55,8 @@ pub struct Panel {
     bridge: Option<Arc<bridge::DesktopMcpBridge>>,
     context: Option<Arc<SuiteContext>>,
     stopping: bool,
+    pending_restart: bool,
+    port_notice: Option<String>,
     error: Option<String>,
     last: Arc<Mutex<String>>,
     full_access: bool,
@@ -77,6 +79,8 @@ impl Default for Panel {
             bridge: None,
             context: None,
             stopping: false,
+            pending_restart: false,
+            port_notice: None,
             error: None,
             last: Arc::default(),
             full_access: false,
@@ -101,15 +105,17 @@ impl Drop for Panel {
 }
 
 impl Panel {
-    pub(crate) fn restore(&mut self, startup: Startup) {
+    pub(crate) fn restore(&mut self, mut startup: Startup) {
         if self.server.is_some() || self.stopping || self.full_access {
             return;
         }
+        startup.enabled = true;
+        if startup.port < 1024 {
+            startup.port = DEFAULT_PORT;
+        }
         self.startup = startup;
         self.port = startup.port.to_string();
-        if startup.enabled {
-            self.start_selected_port();
-        }
+        self.start_selected_port();
     }
 
     fn start_selected_port(&mut self) {
@@ -117,6 +123,31 @@ impl Panel {
             Ok(port @ 1024..) => self.start(port),
             _ => self.error = Some("Enter a port from 1024 to 65535.".into()),
         }
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    fn restart_server(&mut self) -> Task<M> {
+        if let Some(server) = self.server.take() {
+            self.bridge = None;
+            self.stopping = true;
+            self.pending_restart = true;
+            return Task::perform(
+                async move {
+                    kibo::core::resource_pool::spawn_blocking_managed(
+                        kibo::core::resource_pool::ThreadClass::Io,
+                        "ui-mcp-close",
+                        move || server.close(),
+                    )
+                    .await
+                },
+                |_| M::Mcp(Event::Stopped),
+            );
+        }
+        self.start_selected_port();
+        Task::none()
     }
 
     pub fn subscription(&self, visible: bool) -> Subscription<M> {
@@ -203,79 +234,128 @@ impl Panel {
         }
     }
 
-    fn start(&mut self, port: u16) {
+    fn start(&mut self, base_port: u16) {
+        self.start_in_range(base_port, PORT_SCAN_RANGE);
+    }
+
+    fn start_in_range(&mut self, base_port: u16, scan_range: u16) {
         self.last = Arc::default();
         let last = Arc::clone(&self.last);
-        let listener = Arc::new(move |tool: &str, allowed: bool| {
+        let listener: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(move |tool: &str, allowed: bool| {
             let verdict = if allowed { "allowed" } else { "denied" };
             let now = chrono::Local::now();
             if let Ok(mut value) = last.lock() {
                 *value = format!("{tool} ({verdict}) at {}", now.format("%H:%M:%S"));
             }
         });
-        let started = if self.full_access {
-            let ctx = match self.context.clone() {
-                Some(c) => c,
+        let full_ctx = if self.full_access {
+            match self.context.clone() {
+                Some(c) => Some(c),
                 None => match SuiteContext::new(Arc::default()) {
                     Ok(c) => {
                         let arc = Arc::new(c);
                         self.context = Some(Arc::clone(&arc));
-                        arc
+                        Some(arc)
                     }
                     Err(err) => {
                         self.error = Some(format!("Could not start: {err}"));
                         return;
                     }
                 },
-            };
-            let b = Arc::new(bridge::DesktopMcpBridge::new(
-                Arc::clone(&ctx),
-                self.cached_scope.clone(),
-            ));
-            b.set_upstream_proxies(self.cached_proxies.clone());
-            b.set_organizer_items(self.cached_organizer.clone());
-            b.set_allow_active_http(self.allow_http);
-            b.set_auto_approve_targets(self.policy.auto_approve_targets.clone());
-            match McpServer::bind(ctx, port, Arc::clone(&b) as Arc<dyn McpBridge>) {
-                Ok(server) => {
-                    server.set_access_policy(self.policy.clone());
-                    server.set_tool_call_listener(listener);
-                    self.bridge = Some(b);
-                    Ok(server)
-                }
-                Err(e) => Err(e),
             }
         } else {
-            self.bridge = None;
-            McpServer::bind_text_tools(port, listener)
+            None
         };
-        match started {
-            Ok(server) => {
-                self.error = None;
-                self.port = server.port().to_string();
-                if !self.full_access {
-                    self.startup.port = server.port();
+        let max_offset = if base_port == 0 { 0 } else { scan_range };
+        let mut last_busy = false;
+        for offset in 0..=max_offset {
+            let Some(candidate) = base_port.checked_add(offset) else {
+                break;
+            };
+            let started = if let Some(ctx) = &full_ctx {
+                let b = Arc::new(bridge::DesktopMcpBridge::new(
+                    Arc::clone(ctx),
+                    self.cached_scope.clone(),
+                ));
+                b.set_upstream_proxies(self.cached_proxies.clone());
+                b.set_organizer_items(self.cached_organizer.clone());
+                b.set_allow_active_http(self.allow_http);
+                b.set_auto_approve_targets(self.policy.auto_approve_targets.clone());
+                match McpServer::bind(
+                    Arc::clone(ctx),
+                    candidate,
+                    Arc::clone(&b) as Arc<dyn McpBridge>,
+                ) {
+                    Ok(server) => {
+                        server.set_access_policy(self.policy.clone());
+                        server.set_tool_call_listener(Arc::clone(&listener));
+                        self.bridge = Some(b);
+                        Ok(server)
+                    }
+                    Err(e) => Err(e),
                 }
-                self.server = Some(server);
+            } else {
+                self.bridge = None;
+                McpServer::bind_text_tools(candidate, Arc::clone(&listener))
+            };
+            match started {
+                Ok(server) => {
+                    let actual = server.port();
+                    self.error = None;
+                    self.port_notice = (base_port != 0 && actual != base_port).then(|| {
+                        format!(
+                            "Port {base_port} was in use; automatically switched to port {actual}."
+                        )
+                    });
+                    self.port = actual.to_string();
+                    if !self.full_access {
+                        self.startup.port = actual;
+                    }
+                    self.server = Some(server);
+                    return;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && base_port != 0 => {
+                    last_busy = true;
+                    continue;
+                }
+                Err(err) => {
+                    self.error = Some(format!("Could not start: {err}"));
+                    return;
+                }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
-                self.error = Some(format!("Port {port} is in use. Choose another port."));
-            }
-            Err(err) => self.error = Some(format!("Could not start: {err}")),
+        }
+        if last_busy {
+            let end = base_port.saturating_add(max_offset);
+            self.port_notice = None;
+            self.error = Some(format!(
+                "All MCP ports in range {base_port}..={end} are in use. Enter another port and click Restart."
+            ));
         }
     }
 
     pub fn update(&mut self, event: Event) -> Task<M> {
-        let idle = self.server.is_none() && !self.stopping;
         match event {
-            Event::Port(s) if idle && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit()) => {
+            Event::Port(s)
+                if !self.stopping && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit()) =>
+            {
                 self.port = s;
                 self.error = None;
             }
-            Event::AutoStart(enabled) => self.startup.enabled = enabled,
-            Event::FullAccess(on) if idle => {
-                self.full_access = on;
-                self.error = None;
+            Event::ApplyPort if !self.stopping => {
+                if self.port.parse::<u16>().is_ok_and(|p| p >= 1024) {
+                    self.error = None;
+                    return self.restart_server();
+                }
+                self.error = Some("Enter a port from 1024 to 65535.".into());
+            }
+            Event::FullAccess(on) if !self.stopping => {
+                if self.full_access != on {
+                    self.full_access = on;
+                    self.error = None;
+                    if self.server.is_some() {
+                        return self.restart_server();
+                    }
+                }
             }
             Event::AllowHttp(on) => {
                 self.allow_http = on;
@@ -307,25 +387,13 @@ impl Panel {
                     .collect();
                 self.apply_policy_live();
             }
-            Event::Toggle if !self.stopping => {
-                if let Some(server) = self.server.take() {
-                    self.bridge = None;
-                    self.stopping = true;
-                    return Task::perform(
-                        async move {
-                            kibo::core::resource_pool::spawn_blocking_managed(
-                                kibo::core::resource_pool::ThreadClass::Io,
-                                "ui-mcp-close",
-                                move || server.close(),
-                            )
-                            .await
-                        },
-                        |_| M::Mcp(Event::Stopped),
-                    );
+            Event::Stopped => {
+                self.stopping = false;
+                if self.pending_restart {
+                    self.pending_restart = false;
+                    self.start_selected_port();
                 }
-                self.start_selected_port();
             }
-            Event::Stopped => self.stopping = false,
             Event::CopyToken if self.full_access => {
                 if let Some(server) = &self.server {
                     return iced::clipboard::write(server.token().to_owned());
@@ -338,30 +406,30 @@ impl Panel {
 
     pub fn view(&self) -> View<'_> {
         let running = self.server.is_some();
-        let idle = !running && !self.stopping;
-        let status = if self.stopping {
+        let editable = !self.stopping;
+        let status = if self.stopping && self.pending_restart {
+            "Restarting…"
+        } else if self.stopping {
             "Stopping…"
         } else if running {
             "Running"
         } else {
             "Stopped"
         };
+        let port_row = row![
+            label("Port"),
+            field("", &self.port, |s| M::Mcp(Event::Port(s)))
+                .on_input_maybe(editable.then_some(|s| M::Mcp(Event::Port(s))))
+                .on_submit_maybe(editable.then_some(M::Mcp(Event::ApplyPort)))
+                .width(72),
+            btn("Restart", M::Ignore)
+                .on_press_maybe(editable.then_some(M::Mcp(Event::ApplyPort))),
+        ]
+        .spacing(8)
+        .align_y(Center);
         let controls = row![
-            row![
-                label("Port"),
-                field("", &self.port, |s| M::Mcp(Event::Port(s)))
-                    .on_input_maybe(idle.then_some(|s| M::Mcp(Event::Port(s))))
-                    .on_submit_maybe(idle.then_some(M::Mcp(Event::Toggle)))
-                    .width(72),
-                btn(if running { "Stop" } else { "Start" }, M::Ignore)
-                    .on_press_maybe((!self.stopping).then_some(M::Mcp(Event::Toggle))),
-            ]
-            .spacing(8)
-            .align_y(Center),
-            checkbox(self.startup.enabled)
-                .label("Start text tools with Kibo")
-                .on_toggle(|on| M::Mcp(Event::AutoStart(on)))
-                .size(14),
+            port_row,
+            label("Auto-started with Kibo · auto-increments up to +1000 if busy").size(12),
         ]
         .spacing(14)
         .align_y(Center)
@@ -374,8 +442,24 @@ impl Panel {
         ]
         .width(Fill)
         .spacing(10);
+        if let Some(notice) = &self.port_notice {
+            content = content.push(label(notice).size(12));
+        }
         if let Some(error) = &self.error {
-            content = content.push(label(error));
+            content = content.push(
+                container(label(error).tone(SEVERITIES[0]))
+                    .padding([8, 10])
+                    .width(Fill)
+                    .style(|theme: &iced::Theme| container::Style {
+                        background: Some(surface(theme, BG).into()),
+                        border: iced::Border {
+                            color: SEVERITIES[0],
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+            );
         }
         if let Some(server) = &self.server {
             let endpoint = server.endpoint();
@@ -417,11 +501,11 @@ impl Panel {
         }
         content = content
             .push(hline())
-            .push(bold(format!("Project tools ({})", total - local)))
+            .push(bold(format!("Project & Agent tools ({})", total - local)))
             .push(
                 checkbox(self.full_access)
                     .label("Project access (token required)")
-                    .on_toggle_maybe(idle.then_some(|on| M::Mcp(Event::FullAccess(on))))
+                    .on_toggle_maybe(editable.then_some(|on| M::Mcp(Event::FullAccess(on))))
                     .size(14),
             );
         if self.full_access {
@@ -475,10 +559,14 @@ impl Panel {
                 "Changes state"
             };
             content = content.push(
-                row![mono(tool.name).size(13).width(300), label(access).size(12)]
-                    .spacing(12)
-                    .align_y(Center)
-                    .wrap(),
+                row![
+                    mono(tool.name).size(13).width(240),
+                    label(access).size(11.5).width(92),
+                    label(tool.description).size(12).width(Fill),
+                ]
+                .spacing(10)
+                .align_y(Center)
+                .wrap(),
             );
         }
         let body = container(content.max_width(840)).center_x(Fill).padding(16);
@@ -499,19 +587,29 @@ mod tests {
     };
 
     #[test]
-    fn invalid_and_busy_ports_never_change_the_project_or_start_the_service() {
+    fn invalid_ports_are_rejected_and_busy_ports_auto_increment() {
         let mut app = App::default();
-        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        for port in [
-            "1023".to_owned(),
-            "65536".to_owned(),
-            busy.local_addr().unwrap().port().to_string(),
-        ] {
+        for port in ["1023".to_owned(), "65536".to_owned()] {
             let _ = app.update(M::Mcp(Event::Port(port)));
-            let _ = app.update(M::Mcp(Event::Toggle));
+            let _ = app.update(M::Mcp(Event::ApplyPort));
             assert!(app.tools.mcp.server.is_none());
             assert!(app.tools.mcp.error.is_some());
             assert_eq!(app.settings.store.mcp.port, DEFAULT_PORT);
+            assert!(!app.dirty);
+        }
+        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        if busy_port <= u16::MAX - PORT_SCAN_RANGE {
+            let _ = app.update(M::Mcp(Event::Port(busy_port.to_string())));
+            let _ = app.update(M::Mcp(Event::ApplyPort));
+            let active = app.tools.mcp.server.as_ref().unwrap().port();
+            assert!(
+                active > busy_port && active <= busy_port.saturating_add(PORT_SCAN_RANGE),
+                "expected fallback port in ({busy_port}..={}), got {active}",
+                busy_port.saturating_add(PORT_SCAN_RANGE)
+            );
+            assert!(app.tools.mcp.port_notice.is_some());
+            assert!(app.tools.mcp.error.is_none());
             assert!(!app.dirty);
         }
         let _ = app.update(M::Mcp(Event::Port("65535".into())));
@@ -520,7 +618,25 @@ mod tests {
     }
 
     #[test]
-    fn local_settings_restore_the_port_without_project_access() {
+    fn exhausted_port_range_notifies_user_and_restart_recovers() {
+        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        let mut panel = Panel::default();
+        panel.start_in_range(busy_port, 0);
+        assert!(panel.server.is_none());
+        let err = panel.error_message().expect("must report exhausted range");
+        assert!(err.contains("in use"));
+        assert!(err.contains("Restart"));
+
+        drop(busy);
+        let _ = panel.update(Event::Port(busy_port.to_string()));
+        let _ = panel.update(Event::ApplyPort);
+        assert!(panel.server.is_some());
+        assert!(panel.error_message().is_none());
+    }
+
+    #[test]
+    fn local_settings_always_auto_start_without_project_access() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let mut store = crate::settings::Store::default();
@@ -536,15 +652,15 @@ mod tests {
         restored.restore(crate::settings::Store::load(&path).unwrap().mcp);
         assert_eq!(restored.server.as_ref().unwrap().port(), port);
         assert!(restored.bridge.is_none() && !restored.full_access);
-        let _ = restored.update(Event::AutoStart(false));
-        store.mcp = restored.startup;
-        store.save(&path).unwrap();
         drop(restored);
 
-        let mut stopped = Panel::default();
-        stopped.restore(crate::settings::Store::load(&path).unwrap().mcp);
-        assert_eq!(stopped.port, port.to_string());
-        assert!(stopped.server.is_none() && stopped.error.is_none());
+        // Even legacy settings with enabled=false auto-start on launch.
+        store.mcp.enabled = false;
+        store.save(&path).unwrap();
+        let mut auto_started = Panel::default();
+        auto_started.restore(crate::settings::Store::load(&path).unwrap().mcp);
+        assert!(auto_started.server.is_some());
+        assert!(auto_started.startup.enabled);
     }
 
     #[test]
@@ -572,11 +688,12 @@ mod tests {
             );
             let mut layout = TestLayout::default();
             ui.operate(&renderer, &mut layout);
+            assert!(!view.has_exact("Start"));
+            assert!(!view.has_exact("Stop"));
             for name in [
                 "Running",
-                "Stop",
+                "Restart",
                 "Copy endpoint",
-                "Start text tools with Kibo",
             ] {
                 let bounds = layout.rect(name, 0);
                 assert!(
@@ -667,15 +784,16 @@ mod tests {
         let denied = rpc("tools/call", json!({"name":"get_http_traffics"}));
         assert_eq!(denied["isError"], true);
         assert!(panel.last.lock().unwrap().contains("(denied)"));
-        let _ = panel.update(Event::Port("1024".into()));
-        assert_eq!(panel.port, port.to_string());
-        let mut stream = iced_runtime::task::into_stream(panel.update(Event::Toggle)).unwrap();
-        assert!(panel.stopping);
+        // Switching FullAccess while running restarts the server automatically.
+        let mut stream =
+            iced_runtime::task::into_stream(panel.update(Event::FullAccess(true))).unwrap();
+        assert!(panel.stopping && panel.pending_restart);
         while let Some(iced_runtime::Action::Output(M::Mcp(e))) = stream.next().await {
             let _ = panel.update(e);
         }
-        assert!(!panel.stopping && panel.server.is_none());
-        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+        assert!(!panel.stopping && !panel.pending_restart);
+        assert!(panel.server.is_some());
+        assert!(panel.full_access);
     }
 
     #[tokio::test]
@@ -767,6 +885,5 @@ mod tests {
         }
         let res = handle.join().unwrap();
         assert!(res["isError"].is_null(), "unexpected MCP error: {res}");
-        let _ = panel.update(Event::Toggle);
     }
 }

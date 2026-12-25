@@ -35,6 +35,7 @@ pub struct Menu {
 enum Branch {
     User,
     Project,
+    SwitchProject,
     Size,
     CopyConfig,
     NewTabBehavior,
@@ -133,6 +134,21 @@ impl Branch {
                 item("Load project scope", M::Settings(S::ScopeFile(false))).after_line(),
                 item("Save project scope", M::Settings(S::ScopeFile(true))),
             ],
+            Self::SwitchProject => {
+                let recent = app.projects.recent_switch_entries();
+                let mut out: Vec<Item> = if recent.is_empty() {
+                    vec![item("(No recent projects)", M::Ignore)]
+                } else {
+                    recent
+                        .into_iter()
+                        .map(|(i, label)| {
+                            item(label, M::Project(projects::Event::SwitchRecent(i)))
+                        })
+                        .collect()
+                };
+                out.push(item("Open project chooser…", M::File(F::New)).after_line());
+                out
+            }
             Self::Size => {
                 let zoom = app.settings.store.current.zoom;
                 vec![
@@ -233,7 +249,8 @@ impl Menu {
                 item("Exit", M::Window(Window::Exit)).after_line(),
             ],
             1 => vec![
-                branch("Project settings", Branch::Project),
+                branch("Switch project", Branch::SwitchProject),
+                branch("Project settings", Branch::Project).after_line(),
                 item("Rename", M::Toggle(Popup::RenameProject)),
                 item("Save copy", M::Toggle(Popup::CopyProject)),
                 item("Import project file", M::File(F::Open)),
@@ -417,6 +434,10 @@ impl Menu {
             {
                 line = line.push(label("✓"));
             } else if matches!(
+                entry.action,
+                M::Project(projects::Event::SwitchRecent(idx))
+                    if app.projects.is_current_recent(idx)
+            ) || matches!(
                 entry.action,
                 M::Settings(settings::Event::Change(settings::Change::IntruderNewTab(v)))
                     if v == app.settings.store.current.intruder_new_tab
@@ -628,5 +649,35 @@ mod tests {
         assert_eq!(proxy.shortcut(&app), "Ctrl+0");
         assert_eq!(sizes[0].shortcut(&app), "Ctrl+=");
         assert_eq!(sizes[2].shortcut(&app), "");
+    }
+
+    #[test]
+    fn project_menu_exposes_switch_project_branch_with_recent_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("client-a").join("engagement.osrust");
+        let second = dir.path().join("client-b").join("engagement.osrust");
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+        Project::default().create(&first).unwrap();
+        Project::default().create(&second).unwrap();
+
+        let mut app = App::default();
+        let index = HEADINGS.iter().position(|h| h.0 == "Project").unwrap();
+        let menu = Menu::new(index);
+        assert!(menu.items().iter().any(|i| i.name == "Switch project"));
+
+        let empty_items = Branch::SwitchProject.items(&app);
+        assert_eq!(empty_items[0].name, "(No recent projects)");
+        assert_eq!(empty_items[1].name, "Open project chooser…");
+
+        app.projects.record(&first);
+        app.projects.record(&second);
+        let items = Branch::SwitchProject.items(&app);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].name, "engagement (client-b)");
+        assert_eq!(items[1].name, "engagement (client-a)");
+        assert_eq!(items[2].name, "Open project chooser…");
+        assert!(app.projects.is_current_recent(0));
+        assert!(!app.projects.is_current_recent(1));
     }
 }

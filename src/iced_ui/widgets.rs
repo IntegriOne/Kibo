@@ -274,6 +274,52 @@ pub fn primary<'a>(name: impl text::IntoFragment<'a>, msg: Message) -> Button<'a
     });
     control(caption, msg, ACCENT).padding([6, 16])
 }
+
+pub fn themed_toggler_style(
+    theme: &iced::Theme,
+    status: iced::widget::toggler::Status,
+) -> iced::widget::toggler::Style {
+    use iced::widget::toggler::Status;
+    let primary = theme.palette().primary;
+    let (is_toggled, hovered, disabled) = match status {
+        Status::Active { is_toggled } => (is_toggled, false, false),
+        Status::Hovered { is_toggled } => (is_toggled, true, false),
+        Status::Disabled { is_toggled } => (is_toggled, false, true),
+    };
+    let background = if is_toggled {
+        if hovered {
+            primary.scale_alpha(0.88)
+        } else if disabled {
+            primary.scale_alpha(0.5)
+        } else {
+            primary
+        }
+    } else if hovered {
+        surface(theme, SELECTED)
+    } else {
+        surface(theme, HEAD)
+    };
+    let foreground = if is_toggled {
+        on_accent(primary)
+    } else {
+        theme.palette().text.scale_alpha(if disabled { 0.45 } else { 0.72 })
+    };
+    iced::widget::toggler::Style {
+        background: background.into(),
+        background_border_width: 1.0,
+        background_border_color: if is_toggled {
+            primary
+        } else {
+            surface(theme, LINE)
+        },
+        foreground: foreground.into(),
+        foreground_border_width: 0.0,
+        foreground_border_color: CLEAR,
+        text_color: Some(theme.palette().text),
+        border_radius: None,
+        padding_ratio: 0.14,
+    }
+}
 pub fn tab<'a>(name: impl text::IntoFragment<'a>, msg: Message, active: bool) -> View<'a> {
     let item = container(label(name).wrapping(text::Wrapping::None))
         .height(33)
